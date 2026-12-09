@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
   studioMode: false,
   lookaheadEnabled: false,
   lookaheadDelaySec: 10,
+  lookaheadSpeed: 2,
   stepMs: 250,
   longStepMs: 1200,
   tailWindowSec: 3.5,
@@ -50,6 +51,7 @@ const DEFAULT_SESSION = {
   viewerTime: null,
   leadPaused: false,
   viewerPaused: false,
+  leadCaptureSpeed: 1,
   lookaheadBuffering: false,
   lookaheadDelaySec: 10,
   lookaheadUrl: '',
@@ -163,6 +165,12 @@ function clampLookaheadDelay(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) return 10;
   return Math.max(5, Math.min(20, Math.round(num)));
+}
+
+function clampLookaheadSpeed(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 2;
+  return Math.max(0.5, Math.min(4, num));
 }
 
 function buildOffscreenConfig(settings, forceStudio = false) {
@@ -305,6 +313,7 @@ async function startCapture({ tabId, tabTitle, streamId }) {
       viewerTime: null,
       leadPaused: false,
       viewerPaused: false,
+      leadCaptureSpeed: 1,
       lookaheadBuffering: false,
       lookaheadUrl: '',
       usingCache: false,
@@ -329,6 +338,7 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
 
   const settings = await getSettings();
   const delaySec = clampLookaheadDelay(settings.lookaheadDelaySec);
+  const lookaheadSpeed = clampLookaheadSpeed(settings.lookaheadSpeed);
   const startTime = Number.isFinite(Number(initialTime)) ? Math.max(0, Number(initialTime)) : 0;
   const normalizedMediaKey =
     typeof mediaKey === 'string' && mediaKey.trim() ? mediaKey.trim() : null;
@@ -346,6 +356,7 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
     viewerTime: startTime,
     leadPaused: false,
     viewerPaused: true,
+    leadCaptureSpeed: lookaheadSpeed,
     lookaheadBuffering: true,
     lookaheadDelaySec: delaySec,
     lookaheadUrl: tabUrl || '',
@@ -371,6 +382,7 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
       streamId,
       tabId,
       passthroughAudio: false,
+      captureSpeed: lookaheadSpeed,
       config: buildOffscreenConfig(settings, true)
     });
 
@@ -387,6 +399,7 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
       type: 'LEAD_CONTROL',
       action: 'init',
       leadDelaySec: delaySec,
+      playbackRate: lookaheadSpeed,
       initialTime: startTime,
       autoPlay: true
     });
@@ -530,6 +543,7 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
       viewerTime: null,
       leadPaused: false,
       viewerPaused: false,
+      leadCaptureSpeed: 1,
       lookaheadBuffering: false,
       lookaheadUrl: '',
       usingCache: false,
@@ -622,13 +636,16 @@ async function resyncLeadTab() {
 
   const leadTabId = session.leadTabId;
   const viewerTabId = session.viewerTabId;
+  const settings = await getSettings();
   const delaySec = clampLookaheadDelay(session.lookaheadDelaySec);
+  const lookaheadSpeed = clampLookaheadSpeed(settings.lookaheadSpeed);
   const targetTime = Number.isFinite(session.viewerTime) ? Math.max(0, session.viewerTime) : 0;
 
   await chrome.storage.session.set({
     lookaheadBuffering: true,
     leadTime: targetTime,
     leadPaused: false,
+    leadCaptureSpeed: lookaheadSpeed,
     viewerPaused: true,
     lastSubtitle: null,
     lastError: ''
@@ -646,6 +663,7 @@ async function resyncLeadTab() {
   }
   await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
 
+  await sendToOffscreen({ type: 'OFFSCREEN_SET_SPEED', speed: lookaheadSpeed });
   await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
   await sendToOffscreen({ type: 'OFFSCREEN_SEEK', currentTime: targetTime });
 
@@ -673,6 +691,7 @@ async function resyncLeadTab() {
     type: 'LEAD_CONTROL',
     action: 'init',
     leadDelaySec: delaySec,
+    playbackRate: lookaheadSpeed,
     initialTime: targetTime,
     autoPlay: true
   });
@@ -809,6 +828,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       viewerTime: null,
       leadPaused: false,
       viewerPaused: false,
+      leadCaptureSpeed: 1,
       lookaheadBuffering: false,
       lookaheadUrl: '',
       usingCache: false,
@@ -1188,20 +1208,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const rawTime = Number(message.currentTime);
           const leadTime = Number.isFinite(rawTime) ? Math.max(0, rawTime) : null;
           const leadPaused = Boolean(message.paused);
-          const rawRate = Number(message.playbackRate);
-          const playbackRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
+          const rawActualRate = Number(message.actualPlaybackRate ?? message.playbackRate);
+          const actualRate = Number.isFinite(rawActualRate) && rawActualRate > 0 ? rawActualRate : 1;
+          const rawCaptureSpeed = Number(message.captureSpeed);
+          const captureSpeed =
+            Number.isFinite(rawCaptureSpeed) && rawCaptureSpeed > 0 ? rawCaptureSpeed : 1;
+          const serverPlaybackRate = actualRate / captureSpeed;
           const incomingMediaKey =
             typeof message.mediaKey === 'string' && message.mediaKey.trim()
               ? message.mediaKey.trim()
               : null;
 
           const prevLeadTime = session.leadTime;
+          const prevCaptureSpeed = Number(session.leadCaptureSpeed) || 1;
           const resolvedMediaKey = session.activeMediaKey || incomingMediaKey;
           const sessionPatch = {
             leadTime,
             leadPaused,
             activeMediaTime: leadTime
           };
+
+          if (Math.abs(captureSpeed - prevCaptureSpeed) > 0.01) {
+            sessionPatch.leadCaptureSpeed = captureSpeed;
+            await sendToOffscreen({
+              type: 'OFFSCREEN_SET_SPEED',
+              speed: captureSpeed
+            });
+          }
 
           if (incomingMediaKey && !session.activeMediaKey) {
             sessionPatch.activeMediaKey = incomingMediaKey;
@@ -1231,7 +1264,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             leadTime !== null
           ) {
             const dt = leadTime - prevLeadTime;
-            if (dt >= 0.25 && dt <= 3.5) {
+            const maxSpanDt = Math.max(3.5, 3.5 * actualRate);
+            if (dt >= 0.25 && dt <= maxSpanDt) {
               const settings = await getSettings();
               const updatedCache = await markCoveredSpan(
                 resolvedMediaKey,
@@ -1255,7 +1289,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               type: 'OFFSCREEN_MEDIA_SYNC',
               currentTime: leadTime,
               paused: leadPaused,
-              playbackRate,
+              playbackRate: serverPlaybackRate,
               duration: message.duration ?? null
             });
           }

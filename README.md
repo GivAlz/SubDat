@@ -19,7 +19,7 @@ No cloud API keys, no audio leaves your machine, and the Chrome extension automa
 - **Broadcast 2-line × 42-char rolling subtitles + `.srt` export:** The fullscreen-safe Shadow DOM overlay formats live and committed speech into broadcast-style 2-line × 42-character cues and exports clean `.srt` (plus plain `.txt`) transcripts from the popup.
 - **Video time sync & instant IndexedDB cached replay:** Automatically tracks playback time, speed, pause, and seeks on **Netflix**, **Disney+**, **Prime Video**, **YouTube**, and any **HTML5 `<video>`** element. Committed cues are cached locally in IndexedDB per `(title, language)`; seeking back or rewatching replays cached subtitles at 0 ms latency while muting redundant ASR inference.
 - **Offline cached playback & `.srt` import:** Rewatch previously transcribed videos with **Play Cached Subtitles (Offline)** — no local ASR server needed — or import any `.srt` file directly into the per-title IndexedDB cache.
-- **Optional Muted Lookahead (Studio Delay) mode:** Repurposes the active tab as a muted, shrunk (`160×90`) low-bitrate lead tab transcribing ~10 s ahead in **Studio Long-Chunk Mode**, while a foreground viewer tab renders 100% finalized, zero-jitter subtitles from IndexedDB.
+- **Optional Muted Lookahead (Studio Delay) mode:** Repurposes the active tab as a muted `2×` background service tab (`12×12` video behind a full-page white cover, `preservesPitch = false` slowed back to `1×` 16 kHz PCM in the AudioWorklet) that builds a 10 s **Studio Long-Chunk Mode** buffer in ~5 s, while a foreground viewer tab renders 100% finalized, zero-jitter subtitles from IndexedDB.
 - **Local speaker diarization (WeSpeaker CAM++):** Partitions turns on pauses and sentence boundaries, clusters speakers locally per session (preserving learned speaker centroids across seeks), and renders distinct **speaker colors** and `- ` **dialogue dashes** on rapid speaker turns in both the live overlay and `.srt` export.
 
 ---
@@ -119,12 +119,12 @@ Server options:
 
 ### Optional Muted Lookahead (Studio Delay) Mode
 
-For maximum subtitle accuracy with zero live-edge jitter, check **Lookahead delay (~10 s) — clean long chunks** in the popup before clicking **Start Studio Lookahead**:
+For maximum subtitle accuracy with zero live-edge jitter, check **Lookahead delay (~10 s buffer, 2× capture) — clean long chunks** in the popup before clicking **Start Studio Lookahead**:
 
-1. **Muted low-bitrate lead tab:** Your current tab becomes the muted lead tab (`tabCapture` without speaker passthrough). RTSubs shrinks its `<video>` to `160×90` (`opacity: 0.01`, keeping playback active) so ABR players (Netflix, Disney+, Prime Video, YouTube) drop to the lowest video bitrate while sending full audio into the local ASR server in **Studio Long-Chunk Mode** (`studioMode: true`, `studioChunkSec: 10`).
-2. **Foreground viewer tab:** RTSubs opens the same URL in a foreground viewer tab, holds it paused while displaying live warm-up progress (`Buffering studio lookahead (4 / 10 s)...`), and automatically resumes playback once the 10 s cushion is built — rendering 100% definitive, zero-jitter cached subtitles as studio chunks finalize.
+1. **Muted `2×` service lead tab:** Your current tab becomes the muted lead tab (`tabCapture` without speaker passthrough). RTSubs shrinks its `<video>` to `12×12` (`opacity: 0.01`, keeping playback active behind a full-page white service tab cover) so ABR players (Netflix, Disney+, Prime Video, YouTube) drop to the lowest video bitrate, runs playback at `2×` speed with `preservesPitch = false`, and resamples the captured audio cleanly back down to `1×` 16 kHz PCM in the AudioWorklet before streaming into the local ASR server in **Studio Long-Chunk Mode** (`studioMode: true`, `studioChunkSec: 10`).
+2. **Foreground viewer tab:** RTSubs opens the same URL in a foreground viewer tab, holds it paused for ~5 s while the `2×` lead tab builds the 10 s cushion (`Buffering studio lookahead at 2.0× (4 / 10 s)...`), and automatically resumes playback once ready — rendering 100% definitive, zero-jitter cached subtitles as studio chunks finalize.
 3. **Sync, seeks & language re-sync:** Pausing or drifting throttles the lead tab automatically (`+4 s` / `+12 s` hysteresis); seeking to an already-cached timestamp plays immediately while seeking ahead re-buffers cleanly. If you change the player's audio language after starting, click **Re-sync lead tab (language)** in the popup to reload and re-align the lead tab.
-4. **Trade-offs & permissions:** Adds a ~10 s warm-up on start and uncached seeks, and uses a second concurrent playback stream on services like Netflix/Disney+. Major streaming sites are pre-authorized; other websites request a one-time site permission on click.
+4. **Trade-offs & permissions:** Adds a ~5 s warm-up on start and uncached seeks (building the 10 s subtitle buffer at `2×` speed), and uses a second concurrent playback stream on services like Netflix/Disney+. Major streaming sites are pre-authorized; other websites request a one-time site permission on click.
 
 ---
 

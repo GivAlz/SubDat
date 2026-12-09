@@ -497,13 +497,17 @@ function renderSession() {
         Number.isFinite(session.leadTime) && Number.isFinite(session.viewerTime)
           ? Math.max(0, Math.floor(session.leadTime - session.viewerTime))
           : 0;
+      const speedLabel =
+        Number.isFinite(session.leadCaptureSpeed) && session.leadCaptureSpeed > 1.05
+          ? ` at ${Number(session.leadCaptureSpeed).toFixed(1)}×`
+          : '';
       if (session.wsState === 'reconnecting') {
         els.statusBanner.textContent = 'Reconnecting to local ASR server...';
       } else if (session.lookaheadBuffering) {
         els.statusBanner.textContent =
-          `Buffering studio lookahead (${Math.min(delaySec, cushion)} / ${delaySec} s)...`;
+          `Buffering studio lookahead${speedLabel} (${Math.min(delaySec, cushion)} / ${delaySec} s)...`;
       } else {
-        els.statusBanner.textContent = `Studio Lookahead (+${cushion} s ahead) for${tabLabel}`;
+        els.statusBanner.textContent = `Studio Lookahead (+${cushion} s ahead${speedLabel}) for${tabLabel}`;
       }
     } else if (session.wsState === 'connected') {
       els.statusBanner.textContent = `Subtitling${tabLabel}`;

@@ -30,10 +30,10 @@
       <div id="lookahead-box" class="lookahead-box">
         <label class="checkbox-field lookahead-toggle" for="lookahead-toggle">
           <input id="lookahead-toggle" type="checkbox" aria-describedby="lookahead-note">
-          <span>Lookahead delay (~10 s) — clean long chunks</span>
+          <span>Lookahead delay (~10 s buffer, 2× capture) — clean long chunks</span>
         </label>
         <p id="lookahead-note" class="lookahead-note" hidden>
-          Opens a muted low-res background tab 10 s ahead for definitive long-chunk subtitles. Adds ~10 s warm-up on start/seek and uses an extra stream on Netflix/Disney+.
+          Opens a muted background service tab at 2× speed (tiny 12×12 video behind a white cover) to build a 10 s subtitle buffer in ~5 s warm-up. Uses an extra concurrent stream on Netflix/Disney+.
         </p>
       </div>
 

@@ -1,9 +1,12 @@
 /**
  * RTSubs Lookahead Lead-Tab Controller (content script).
  * Runs inside the muted lead tab during Lookahead (Studio Delay) mode:
- * - Shrinks <video> elements to 160x90 (opacity: 0.01, never display: none) so
+ * - Shrinks <video> elements to 12x12 (opacity: 0.01, never display: none) so
  *   ABR streaming players drop to the lowest video bitrate while keeping audio.
- * - Shows a minimal Shadow DOM info banner so the user knows not to close it.
+ * - Runs playback at 2x speed with preservesPitch = false so the AudioWorklet
+ *   can resample cleanly back to 1x 16 kHz PCM and build the buffer in ~5 s.
+ * - Renders a full-page white Shadow DOM service cover so the tab is clearly
+ *   identified as an RTSubs service tab.
  * - Streams LEAD_MEDIA_SYNC updates (~500 ms + playback events) to align ASR
  *   timestamps cleanly to the lead tab's video.currentTime.
  * - Executes LEAD_CONTROL commands (init, seek, pause, play, restore).
@@ -17,18 +20,19 @@
   const SYNC_THROTTLE_MS = 500;
   const WATCHDOG_MS = 500;
   const MUTATION_DEBOUNCE_MS = 250;
+  const MAX_RATE_RETRIES_PER_SEC = 3;
 
   const SHRINK_CSS = `
     video {
       position: fixed !important;
       inset-block-end: 8px !important;
       inset-inline-end: 8px !important;
-      inline-size: 160px !important;
-      block-size: 90px !important;
-      min-inline-size: 0 !important;
-      min-block-size: 0 !important;
-      max-inline-size: 160px !important;
-      max-block-size: 90px !important;
+      width: 12px !important;
+      height: 12px !important;
+      min-width: 12px !important;
+      min-height: 12px !important;
+      max-width: 12px !important;
+      max-height: 12px !important;
       opacity: 0.01 !important;
       pointer-events: none !important;
       z-index: 0 !important;
@@ -37,8 +41,13 @@
 
   const injectedStyles = new Set();
   let bannerHostEl = null;
-  let bannerTextEl = null;
+  let coverSubtitleEl = null;
+  let coverStatusEl = null;
+  let statusRafId = null;
   let leadDelaySec = 10;
+  let targetPlaybackRate = 2.0;
+  let rateRetryWindowStart = 0;
+  let rateRetryCount = 0;
   let boundVideo = null;
   let videoHandlers = null;
   let domObserver = null;
@@ -87,6 +96,60 @@
     injectedStyles.add(styleEl);
   }
 
+  function clampPlaybackRate(rate) {
+    const parsed = Number(rate);
+    if (!Number.isFinite(parsed) || parsed <= 0) return 2.0;
+    return Math.max(0.5, Math.min(4.0, parsed));
+  }
+
+  function formatSpeedLabel(rate) {
+    const rounded = Math.round(rate * 10) / 10;
+    return Number.isInteger(rounded) ? `${rounded}` : rounded.toFixed(1);
+  }
+
+  function formatClockTime(sec) {
+    const total = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    const mm = String(minutes).padStart(2, '0');
+    const ss = String(seconds).padStart(2, '0');
+    return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function applyLeadPlaybackSettings(video) {
+    if (!video || !video.isConnected || restored) return;
+    try {
+      if ('preservesPitch' in video) video.preservesPitch = false;
+      if ('webkitPreservesPitch' in video) video.webkitPreservesPitch = false;
+      if ('mozPreservesPitch' in video) video.mozPreservesPitch = false;
+      if (Math.abs(video.playbackRate - targetPlaybackRate) > 0.01) {
+        video.playbackRate = targetPlaybackRate;
+      }
+    } catch {
+      // Ignore player restrictions on playbackRate / preservesPitch
+    }
+  }
+
+  function guardedReapplyPlaybackSettings(video) {
+    if (!video || !video.isConnected || restored) return;
+    const pitchPreserved =
+      ('preservesPitch' in video && video.preservesPitch !== false) ||
+      ('webkitPreservesPitch' in video && video.webkitPreservesPitch !== false) ||
+      ('mozPreservesPitch' in video && video.mozPreservesPitch !== false);
+    const rateMismatch = Math.abs(video.playbackRate - targetPlaybackRate) > 0.01;
+    if (!pitchPreserved && !rateMismatch) return;
+
+    const now = performance.now();
+    if (now - rateRetryWindowStart >= 1000) {
+      rateRetryWindowStart = now;
+      rateRetryCount = 0;
+    }
+    if (rateRetryCount >= MAX_RATE_RETRIES_PER_SEC) return;
+    rateRetryCount += 1;
+    applyLeadPlaybackSettings(video);
+  }
+
   function ensureBanner() {
     if (restored) return;
     if (bannerHostEl && document.contains(bannerHostEl)) {
@@ -101,10 +164,8 @@
     bannerHostEl.id = BANNER_HOST_ID;
     Object.assign(bannerHostEl.style, {
       position: 'fixed',
-      insetBlockStart: '0',
-      insetInline: '0',
-      zIndex: '2147483647',
-      pointerEvents: 'none'
+      inset: '0',
+      zIndex: '2147483647'
     });
 
     const shadow = bannerHostEl.attachShadow({ mode: 'open' });
@@ -112,47 +173,101 @@
       <style>
         :host {
           all: initial;
-          font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          font-family: system-ui, -apple-system, sans-serif;
         }
-        .banner {
+        .cover {
+          position: fixed;
+          inset: 0;
+          background: #ffffff;
+          color: #0f172a;
+          z-index: 2147483647;
           display: flex;
+          flex-direction: column;
           align-items: center;
           justify-content: center;
           gap: 10px;
-          padding-block: 10px;
-          padding-inline: 16px;
-          background: rgba(15, 23, 42, 0.94);
-          color: #f1f5f9;
-          border-block-end: 1px solid rgba(45, 212, 191, 0.45);
+          font-family: system-ui, -apple-system, sans-serif;
+          text-align: center;
+          padding: 24px;
+          box-sizing: border-box;
+        }
+        .title {
+          margin: 0;
+          font-size: 22px;
+          font-weight: 600;
+          line-height: 1.3;
+          letter-spacing: -0.01em;
+          color: #0f172a;
+        }
+        .subtitle {
+          margin: 0;
+          max-width: 520px;
+          font-size: 14px;
+          font-weight: 400;
+          line-height: 1.5;
+          color: #475569;
+        }
+        .status-line {
+          margin: 6px 0 0;
+          padding: 6px 14px;
+          border-radius: 999px;
+          background: #f1f5f9;
+          color: #0f766e;
           font-size: 13px;
           font-weight: 500;
+          font-variant-numeric: tabular-nums;
           line-height: 1.4;
-          box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-        }
-        .dot {
-          inline-size: 8px;
-          block-size: 8px;
-          border-radius: 50%;
-          background: #2dd4bf;
-          flex-shrink: 0;
         }
       </style>
-      <div class="banner" role="status" aria-live="polite">
-        <span class="dot" aria-hidden="true"></span>
-        <span class="banner-text"></span>
+      <div class="cover" role="status" aria-live="polite">
+        <h1 class="title">This is a service tab for RTSubs</h1>
+        <p class="subtitle"></p>
+        <p class="status-line"></p>
       </div>
     `;
 
-    bannerTextEl = shadow.querySelector('.banner-text');
+    coverSubtitleEl = shadow.querySelector('.subtitle');
+    coverStatusEl = shadow.querySelector('.status-line');
     updateBannerText();
     (document.documentElement || document.body)?.appendChild(bannerHostEl);
+    startStatusLoop();
   }
 
   function updateBannerText() {
-    if (!bannerTextEl) return;
-    const sec = Math.max(1, Math.round(leadDelaySec || 10));
-    bannerTextEl.textContent =
-      `RTSubs Lookahead — transcribing ${sec}s ahead for your main viewing tab. Do not close.`;
+    if (coverSubtitleEl) {
+      const speedText = formatSpeedLabel(targetPlaybackRate);
+      coverSubtitleEl.textContent =
+        `Transcribing audio ahead at ${speedText}× speed for your main viewing tab. Keep this tab open — audio is muted here.`;
+    }
+    if (!coverStatusEl) return;
+
+    const video = boundVideo && boundVideo.isConnected ? boundVideo : null;
+    if (!video) {
+      coverStatusEl.textContent = 'Waiting for video...';
+      return;
+    }
+
+    const clock = formatClockTime(video.currentTime);
+    if (video.paused) {
+      coverStatusEl.textContent = `Paused (buffer full) · ${clock}`;
+    } else {
+      const rate =
+        Number.isFinite(video.playbackRate) && video.playbackRate > 0
+          ? video.playbackRate
+          : targetPlaybackRate;
+      coverStatusEl.textContent = `Active · ${rate.toFixed(1)}× · ${clock}`;
+    }
+  }
+
+  function startStatusLoop() {
+    if (restored || statusRafId !== null || typeof requestAnimationFrame !== 'function') return;
+    const tick = () => {
+      statusRafId = null;
+      if (restored) return;
+      updateBannerText();
+      statusRafId = requestAnimationFrame(tick);
+    };
+    statusRafId = requestAnimationFrame(tick);
   }
 
   function collectVideos(root, results = [], depth = 0) {
@@ -327,16 +442,26 @@
 
     const mediaKey = deriveMediaKey(window.location.href, true);
     const currentTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
-    const playbackRate =
+    const actualPlaybackRate =
       Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
+    const preservesPitch = Boolean(video.preservesPitch ?? video.webkitPreservesPitch ?? true);
+    const captureSpeed =
+      (video.preservesPitch === false || video.webkitPreservesPitch === false)
+        ? actualPlaybackRate
+        : 1.0;
     const duration = Number.isFinite(video.duration) ? video.duration : null;
+
+    updateBannerText();
 
     sendRuntimeMessage({
       type: 'LEAD_MEDIA_SYNC',
       mediaKey,
       currentTime,
       paused: Boolean(video.paused),
-      playbackRate,
+      playbackRate: actualPlaybackRate,
+      actualPlaybackRate,
+      preservesPitch,
+      captureSpeed,
       duration
     });
   }
@@ -370,6 +495,7 @@
       onPlay: () => {
         if (boundVideo !== video || restored) return;
         pendingPlay = false;
+        applyLeadPlaybackSettings(video);
         sendLeadSync(video, true);
       },
       onPause: () => {
@@ -378,10 +504,12 @@
       },
       onSeeked: () => {
         if (boundVideo !== video || restored) return;
+        applyLeadPlaybackSettings(video);
         sendLeadSync(video, true);
       },
       onRateChange: () => {
         if (boundVideo !== video || restored) return;
+        guardedReapplyPlaybackSettings(video);
         sendLeadSync(video, true);
       },
       onTimeUpdate: () => {
@@ -390,6 +518,7 @@
       },
       onReady: () => {
         if (boundVideo !== video || restored) return;
+        applyLeadPlaybackSettings(video);
         applyPendingControls(video);
         sendLeadSync(video, true);
       }
@@ -404,6 +533,7 @@
     video.addEventListener('loadedmetadata', handlers.onReady);
     video.addEventListener('canplay', handlers.onReady);
 
+    applyLeadPlaybackSettings(video);
     applyPendingControls(video);
     sendLeadSync(video, true);
   }
@@ -431,6 +561,11 @@
     pendingSeekTime = null;
     pendingPlay = false;
 
+    if (statusRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(statusRafId);
+      statusRafId = null;
+    }
+
     if (domObserver) {
       domObserver.disconnect();
       domObserver = null;
@@ -443,7 +578,19 @@
       clearInterval(watchdogTimer);
       watchdogTimer = null;
     }
+
+    const videoToRestore = boundVideo || findActiveVideo();
     detachVideo();
+    if (videoToRestore && videoToRestore.isConnected) {
+      try {
+        if ('preservesPitch' in videoToRestore) videoToRestore.preservesPitch = true;
+        if ('webkitPreservesPitch' in videoToRestore) videoToRestore.webkitPreservesPitch = true;
+        if ('mozPreservesPitch' in videoToRestore) videoToRestore.mozPreservesPitch = true;
+        videoToRestore.playbackRate = 1.0;
+      } catch {
+        // Ignore playback restore errors
+      }
+    }
 
     for (const styleEl of injectedStyles) {
       try {
@@ -460,7 +607,8 @@
     if (bannerHostEl) {
       bannerHostEl.remove();
       bannerHostEl = null;
-      bannerTextEl = null;
+      coverSubtitleEl = null;
+      coverStatusEl = null;
     }
 
     chrome.runtime.onMessage.removeListener(onRuntimeMessage);
@@ -486,6 +634,10 @@
       leadDelaySec = Math.max(5, Math.min(20, Number(message.leadDelaySec)));
       updateBannerText();
     }
+    if (Number.isFinite(Number(message.playbackRate))) {
+      targetPlaybackRate = clampPlaybackRate(message.playbackRate);
+      updateBannerText();
+    }
 
     const video = boundVideo && boundVideo.isConnected ? boundVideo : findActiveVideo();
     if (video && video !== boundVideo) {
@@ -495,6 +647,9 @@
     if (action === 'init') {
       const targetTime = Number(message.initialTime);
       const wantsPlay = message.autoPlay !== false;
+      if (video) {
+        applyLeadPlaybackSettings(video);
+      }
       if (Number.isFinite(targetTime) && targetTime >= 0) {
         if (video && video.readyState >= 1) {
           if (Math.abs((video.currentTime || 0) - targetTime) > 1.2) {
@@ -524,6 +679,9 @@
     if (action === 'seek') {
       const targetTime = Number(message.time);
       const wantsPlay = message.autoPlay !== false;
+      if (video) {
+        applyLeadPlaybackSettings(video);
+      }
       if (Number.isFinite(targetTime) && targetTime >= 0) {
         if (video && video.readyState >= 1) {
           try {
@@ -562,10 +720,11 @@
 
     if (action === 'play') {
       pendingPlay = true;
-      if (video && video.readyState >= 1) {
-        safePlay(video);
-      }
       if (video) {
+        applyLeadPlaybackSettings(video);
+        if (video.readyState >= 1) {
+          safePlay(video);
+        }
         sendLeadSync(video, true);
       }
       sendResponse({ ok: true });

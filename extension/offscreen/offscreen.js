@@ -21,7 +21,14 @@ let lastLevelSentAt = 0;
 let flushResolver = null;
 let lastMediaSync = null;
 let asrMuted = false;
+let currentCaptureSpeed = 1.0;
 const pendingAsrEvents = new Set();
+
+function clampCaptureSpeed(speed) {
+  const parsed = Number(speed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 1.0;
+  return Math.max(0.5, Math.min(4.0, parsed));
+}
 
 function toWebSocketUrl(httpOrWsUrl) {
   const trimmed = (httpOrWsUrl || 'http://127.0.0.1:8765').trim().replace(/\/+$/, '');
@@ -279,6 +286,7 @@ async function stopCaptureInternal(notifyEnded = false) {
   currentTabId = null;
   lastMediaSync = null;
   asrMuted = false;
+  currentCaptureSpeed = 1.0;
 
   if (notifyEnded && endedTabId != null) {
     await notifyServiceWorker({
@@ -288,12 +296,19 @@ async function stopCaptureInternal(notifyEnded = false) {
   }
 }
 
-async function startCapture({ streamId, tabId, config, passthroughAudio = true }) {
+async function startCapture({
+  streamId,
+  tabId,
+  config,
+  passthroughAudio = true,
+  captureSpeed = 1.0
+}) {
   await stopCaptureInternal(false);
 
   intentionalStop = false;
   currentTabId = tabId;
   currentConfig = { ...config };
+  currentCaptureSpeed = clampCaptureSpeed(captureSpeed);
   const shouldPassthrough =
     passthroughAudio !== undefined
       ? Boolean(passthroughAudio)
@@ -342,10 +357,12 @@ async function startCapture({ streamId, tabId, config, passthroughAudio = true }
     numberOfOutputs: 0
   });
 
+  workletNode.port.postMessage({ type: 'SET_SPEED', speed: currentCaptureSpeed });
+
   workletNode.port.onmessage = (event) => {
     if (intentionalStop) return;
     const { pcm, rms } = event.data;
-    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65536) {
+    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 131072) {
       ws.send(pcm);
     }
 
@@ -424,6 +441,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             type: 'seek',
             currentTime
           }));
+        }
+        sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_SET_SPEED') {
+        currentCaptureSpeed = clampCaptureSpeed(message.speed);
+        if (workletNode) {
+          workletNode.port.postMessage({ type: 'SET_SPEED', speed: currentCaptureSpeed });
         }
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_MUTE_ASR') {
