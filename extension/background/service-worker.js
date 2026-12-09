@@ -8,6 +8,8 @@ import {
   getTitleCache,
   upsertCue,
   markCoveredSpan,
+  replaceTitleCache,
+  parseSrtToCues,
   clearTitleCache
 } from './subtitle-cache.js';
 
@@ -34,6 +36,7 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_SESSION = {
   captureState: 'idle', // 'idle' | 'starting' | 'capturing' | 'stopping'
+  captureMode: 'live', // 'live' | 'cache-only'
   activeTabId: null,
   activeTabTitle: '',
   activeMediaKey: null,
@@ -58,10 +61,13 @@ async function getSession() {
   return { ...DEFAULT_SESSION, ...stored };
 }
 
-async function updateBadge(captureState, wsState) {
+async function updateBadge(captureState, wsState, captureMode = 'live') {
   try {
     if (captureState === 'capturing') {
-      if (wsState === 'error' || wsState === 'reconnecting') {
+      if (captureMode === 'cache-only') {
+        await chrome.action.setBadgeText({ text: 'SRT' });
+        await chrome.action.setBadgeBackgroundColor({ color: '#2563EB' });
+      } else if (wsState === 'error' || wsState === 'reconnecting') {
         await chrome.action.setBadgeText({ text: '!' });
         await chrome.action.setBadgeBackgroundColor({ color: '#D97706' });
       } else {
@@ -151,6 +157,7 @@ async function startCapture({ tabId, tabTitle, streamId }) {
 
   await chrome.storage.session.set({
     captureState: 'starting',
+    captureMode: 'live',
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
     activeMediaKey: null,
@@ -161,7 +168,7 @@ async function startCapture({ tabId, tabTitle, streamId }) {
     wsState: 'connecting',
     lastSubtitle: null
   });
-  await updateBadge('starting', 'connecting');
+  await updateBadge('starting', 'connecting', 'live');
 
   try {
     const settings = await getSettings();
@@ -181,16 +188,18 @@ async function startCapture({ tabId, tabTitle, streamId }) {
 
     await chrome.storage.session.set({
       captureState: 'capturing',
+      captureMode: 'live',
       activeTabId: tabId,
       activeTabTitle: tabTitle || '',
       lastError: ''
     });
-    await updateBadge('capturing', 'connecting');
+    await updateBadge('capturing', 'connecting', 'live');
 
     await sendToTab(tabId, {
       type: 'OVERLAY_CONFIG',
       settings,
-      status: 'listening'
+      status: 'listening',
+      cacheOnly: false
     });
 
     return { ok: true };
@@ -199,6 +208,7 @@ async function startCapture({ tabId, tabTitle, streamId }) {
     await closeOffscreenDocument();
     await chrome.storage.session.set({
       captureState: 'idle',
+      captureMode: 'live',
       activeTabId: null,
       activeTabTitle: '',
       activeMediaKey: null,
@@ -208,9 +218,66 @@ async function startCapture({ tabId, tabTitle, streamId }) {
       wsState: 'disconnected',
       lastError: message
     });
-    await updateBadge('idle', 'disconnected');
+    await updateBadge('idle', 'disconnected', 'live');
     return { ok: false, error: message };
   }
+}
+
+async function startCacheOnly({ tabId, tabTitle, mediaKey }) {
+  const session = await getSession();
+  if (session.captureState === 'starting' || session.captureState === 'stopping') {
+    return { ok: false, error: 'Capture transition already in progress.' };
+  }
+
+  const normalizedMediaKey = typeof mediaKey === 'string' ? mediaKey.trim() : '';
+  if (!normalizedMediaKey) {
+    return { ok: false, error: 'No video detected for cached subtitle playback.' };
+  }
+
+  const settings = await getSettings();
+  const cache = await getTitleCache(normalizedMediaKey, settings.language);
+  if (!Array.isArray(cache.cues) || cache.cues.length === 0) {
+    return { ok: false, error: 'No cached subtitles found for this video and language.' };
+  }
+
+  if (session.captureState === 'capturing') {
+    await stopCapture();
+  }
+
+  await chrome.storage.session.set({
+    captureState: 'capturing',
+    captureMode: 'cache-only',
+    activeTabId: tabId,
+    activeTabTitle: tabTitle || '',
+    activeMediaKey: normalizedMediaKey,
+    activeMediaTime: null,
+    usingCache: true,
+    cachedCueCount: cache.cues.length,
+    wsState: 'disconnected',
+    lastError: '',
+    lastSubtitle: null,
+    audioRms: 0,
+    transcript: cache.cues.slice(-MAX_TRANSCRIPT_ITEMS)
+  });
+  await updateBadge('capturing', 'disconnected', 'cache-only');
+
+  await sendToTab(tabId, {
+    type: 'OVERLAY_CONFIG',
+    settings,
+    status: 'ready',
+    cacheOnly: true
+  });
+
+  await sendToTab(tabId, {
+    type: 'CACHE_LOADED',
+    mediaKey: normalizedMediaKey,
+    language: settings.language,
+    cues: cache.cues,
+    coveredRanges: cache.coveredRanges,
+    cacheOnly: true
+  });
+
+  return { ok: true, cueCount: cache.cues.length };
 }
 
 async function stopCapture() {
@@ -220,10 +287,11 @@ async function stopCapture() {
   }
 
   const prevTabId = session.activeTabId;
+  const wasCacheOnly = session.captureMode === 'cache-only';
   await chrome.storage.session.set({ captureState: 'stopping' });
 
   try {
-    if (await hasOffscreenDocument()) {
+    if (!wasCacheOnly && (await hasOffscreenDocument())) {
       try {
         await chrome.runtime.sendMessage({ target: 'offscreen', type: 'OFFSCREEN_STOP' });
       } catch {
@@ -237,13 +305,14 @@ async function stopCapture() {
   } finally {
     await chrome.storage.session.set({
       captureState: 'idle',
+      captureMode: 'live',
       activeTabId: null,
       activeTabTitle: '',
       usingCache: false,
       wsState: 'disconnected',
       audioRms: 0
     });
-    await updateBadge('idle', 'disconnected');
+    await updateBadge('idle', 'disconnected', 'live');
     await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
   }
 
@@ -405,6 +474,104 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'START_CACHE_ONLY': {
+          const result = await startCacheOnly(message);
+          await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+          sendResponse(result);
+          break;
+        }
+
+        case 'PROBE_TAB_CACHE': {
+          const settings = await getSettings();
+          const language = message.language || settings.language;
+          const mediaKey =
+            typeof message.mediaKey === 'string' && message.mediaKey.trim()
+              ? message.mediaKey.trim()
+              : null;
+          if (!mediaKey) {
+            sendResponse({
+              ok: true,
+              mediaKey: null,
+              language,
+              cueCount: 0,
+              title: '',
+              updatedAt: 0
+            });
+            break;
+          }
+          const cache = await getTitleCache(mediaKey, language);
+          sendResponse({
+            ok: true,
+            mediaKey,
+            language: cache.language,
+            cueCount: cache.cues.length,
+            title: cache.title,
+            updatedAt: cache.updatedAt
+          });
+          break;
+        }
+
+        case 'IMPORT_SRT': {
+          const mediaKey =
+            typeof message.mediaKey === 'string' && message.mediaKey.trim()
+              ? message.mediaKey.trim()
+              : null;
+          if (!mediaKey) {
+            sendResponse({ ok: false, error: 'Could not determine a video key for this tab.' });
+            break;
+          }
+          const parsedCues = parseSrtToCues(message.srtText || '');
+          if (parsedCues.length === 0) {
+            sendResponse({ ok: false, error: 'No valid subtitle cues found in the .srt file.' });
+            break;
+          }
+
+          const [settings, session] = await Promise.all([getSettings(), getSession()]);
+          const language = message.language || settings.language;
+          const record = await replaceTitleCache(
+            mediaKey,
+            language,
+            message.title || session.activeTabTitle || '',
+            parsedCues
+          );
+
+          const sessionPatch = {
+            transcript: record.cues.slice(-MAX_TRANSCRIPT_ITEMS),
+            cachedCueCount: record.cues.length,
+            lastError: ''
+          };
+          if (!session.activeMediaKey || session.activeMediaKey === mediaKey) {
+            sessionPatch.activeMediaKey = mediaKey;
+          }
+          await chrome.storage.session.set(sessionPatch);
+
+          const targetTabId = message.tabId ?? session.activeTabId;
+          if (targetTabId != null) {
+            const isCacheOnly =
+              session.captureState === 'capturing' &&
+              session.captureMode === 'cache-only' &&
+              session.activeTabId === targetTabId;
+            await sendToTab(targetTabId, {
+              type: 'CACHE_LOADED',
+              mediaKey,
+              language: record.language,
+              cues: record.cues,
+              coveredRanges: record.coveredRanges,
+              ...(isCacheOnly ? { cacheOnly: true } : {})
+            });
+          }
+
+          await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+          sendResponse({
+            ok: true,
+            mediaKey,
+            language: record.language,
+            cueCount: record.cues.length,
+            coveredRangesCount: record.coveredRanges.length
+          });
+          break;
+        }
+
         case 'STOP_CAPTURE': {
           const result = await stopCapture();
           sendResponse(result);
@@ -421,14 +588,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           const session = await getSession();
           if (session.captureState === 'capturing') {
-            await sendToOffscreen({
-              type: 'OFFSCREEN_UPDATE_CONFIG',
-              config: updated
-            });
+            const isCacheOnly = session.captureMode === 'cache-only';
+            if (!isCacheOnly) {
+              await sendToOffscreen({
+                type: 'OFFSCREEN_UPDATE_CONFIG',
+                config: updated
+              });
+            }
             if (session.activeTabId != null) {
               await sendToTab(session.activeTabId, {
                 type: 'OVERLAY_CONFIG',
-                settings: updated
+                settings: updated,
+                ...(isCacheOnly ? { cacheOnly: true } : {})
               });
             }
 
@@ -437,7 +608,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await chrome.storage.session.set({
                 transcript: cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
                 cachedCueCount: cache.cues.length,
-                usingCache: false,
+                usingCache: isCacheOnly,
                 lastSubtitle: null
               });
               if (session.activeTabId != null) {
@@ -447,11 +618,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   mediaKey: session.activeMediaKey,
                   language: updated.language,
                   cues: cache.cues,
-                  coveredRanges: cache.coveredRanges
+                  coveredRanges: cache.coveredRanges,
+                  ...(isCacheOnly ? { cacheOnly: true } : {})
                 });
               }
-              await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
-              await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
+              if (!isCacheOnly) {
+                await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+                await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
+              }
               await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
             }
           }
@@ -470,6 +644,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
 
+          const isCacheOnly = session.captureMode === 'cache-only';
           const mediaKey =
             typeof message.mediaKey === 'string' && message.mediaKey.trim()
               ? message.mediaKey.trim()
@@ -487,13 +662,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await chrome.storage.session.set({
                 activeMediaKey: mediaKey,
                 activeMediaTime: currentTime,
-                usingCache: false,
+                usingCache: isCacheOnly,
                 cachedCueCount: cache.cues.length,
                 transcript: cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
                 lastSubtitle: null
               });
 
-              if (session.activeMediaKey) {
+              if (!isCacheOnly && session.activeMediaKey) {
                 await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
                 await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
               }
@@ -503,7 +678,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 mediaKey,
                 language: settings.language,
                 cues: cache.cues,
-                coveredRanges: cache.coveredRanges
+                coveredRanges: cache.coveredRanges,
+                ...(isCacheOnly ? { cacheOnly: true } : {})
               });
             } else {
               await chrome.storage.session.set({
@@ -512,7 +688,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 usingCache: false,
                 cachedCueCount: 0
               });
-              if (session.usingCache) {
+              if (!isCacheOnly && session.usingCache) {
                 await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
               }
             }
@@ -521,6 +697,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             await chrome.storage.session.set({ activeMediaTime: currentTime });
 
             if (
+              !isCacheOnly &&
               mediaKey &&
               !paused &&
               !session.usingCache &&
@@ -547,7 +724,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
           }
 
-          if (currentTime !== null) {
+          if (!isCacheOnly && currentTime !== null) {
             await sendToOffscreen({
               type: 'OFFSCREEN_MEDIA_SYNC',
               currentTime,
@@ -578,10 +755,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             activeMediaTime: currentTime,
             lastSubtitle: null
           });
-          await sendToOffscreen({
-            type: 'OFFSCREEN_SEEK',
-            currentTime
-          });
+          if (session.captureMode !== 'cache-only') {
+            await sendToOffscreen({
+              type: 'OFFSCREEN_SEEK',
+              currentTime
+            });
+          }
           sendResponse({ ok: true });
           break;
         }
@@ -593,15 +772,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
 
-          const usingCache = Boolean(message.usingCache);
+          const isCacheOnly = session.captureMode === 'cache-only';
+          const usingCache = isCacheOnly ? true : Boolean(message.usingCache);
           await chrome.storage.session.set({
             usingCache,
             ...(usingCache ? { lastSubtitle: null } : {})
           });
-          await sendToOffscreen({
-            type: 'OFFSCREEN_MUTE_ASR',
-            muted: usingCache
-          });
+          if (!isCacheOnly) {
+            await sendToOffscreen({
+              type: 'OFFSCREEN_MUTE_ASR',
+              muted: usingCache
+            });
+          }
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse({ ok: true });
           break;
@@ -609,26 +791,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'CLEAR_TITLE_CACHE': {
           const [settings, session] = await Promise.all([getSettings(), getSession()]);
-          if (session.activeMediaKey) {
-            await clearTitleCache(session.activeMediaKey, settings.language);
+          const targetMediaKey =
+            session.activeMediaKey ||
+            (typeof message.mediaKey === 'string' && message.mediaKey.trim()
+              ? message.mediaKey.trim()
+              : null);
+          if (targetMediaKey) {
+            await clearTitleCache(targetMediaKey, settings.language);
           }
+          const isCacheOnly = session.captureState === 'capturing' && session.captureMode === 'cache-only';
           await chrome.storage.session.set({
             transcript: [],
             lastSubtitle: null,
             cachedCueCount: 0,
-            usingCache: false
+            usingCache: isCacheOnly
           });
           if (session.activeTabId != null) {
             await sendToTab(session.activeTabId, {
               type: 'CACHE_LOADED',
-              mediaKey: session.activeMediaKey,
+              mediaKey: targetMediaKey,
               language: settings.language,
               cues: [],
-              coveredRanges: []
+              coveredRanges: [],
+              ...(isCacheOnly ? { cacheOnly: true } : {})
             });
             await sendToTab(session.activeTabId, { type: 'OVERLAY_CLEAR' });
           }
-          if (session.captureState === 'capturing') {
+          if (session.captureState === 'capturing' && !isCacheOnly) {
             await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
           }
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
@@ -664,7 +853,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (message.error) patch.lastError = message.error;
           else if (message.state === 'connected') patch.lastError = '';
           await chrome.storage.session.set(patch);
-          await updateBadge(session.captureState, message.state);
+          await updateBadge(session.captureState, message.state, session.captureMode);
           await sendToTab(message.tabId, {
             type: 'OVERLAY_STATUS',
             status: message.state,

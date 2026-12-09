@@ -22,6 +22,7 @@
       <button id="toggle-btn" type="button" class="primary-btn">
         Start Live Subtitles
       </button>
+      <button id="cache-play-btn" type="button" class="secondary-btn" hidden>Play Cached Subtitles (Offline)</button>
 
       <div id="live-meter-row" class="meter-row" hidden>
         <span class="meter-label">Tab audio</span>
@@ -124,6 +125,8 @@
         <h2 id="transcript-heading" class="section-title">Session Transcript</h2>
         <div class="transcript-actions">
           <button id="copy-btn" type="button" class="ghost-btn">Copy</button>
+          <button id="import-srt-btn" type="button" class="ghost-btn">Import .srt</button>
+          <input id="import-srt-input" type="file" accept=".srt,text/plain" aria-label="Import SRT subtitle file" hidden>
           <button id="download-srt-btn" type="button" class="ghost-btn">Save .srt</button>
           <button id="download-btn" type="button" class="ghost-btn">Save .txt</button>
           <button id="clear-cache-btn" type="button" class="ghost-btn" hidden disabled>Clear cache</button>

@@ -382,8 +382,31 @@
     cursor: pointer;
   }
 
-  .secondary-btn:hover,
+  .secondary-btn:hover:not(:disabled),
   .ghost-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+
+  .secondary-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+
+  .card > .secondary-btn {
+    min-block-size: 36px;
+    padding-block: 7px;
+    padding-inline: 12px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .card > .secondary-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 16%, var(--surface));
     border-color: var(--accent);
   }
 
@@ -474,6 +497,7 @@
 
   @media (prefers-reduced-motion: reduce) {
     .primary-btn,
+    .card > .secondary-btn,
     .meter-fill {
       transition: none;
     }

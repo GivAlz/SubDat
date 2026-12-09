@@ -62,6 +62,7 @@
     // Video time sync & cached replay state
     mediaKey: null,
     lastUrl: window.location.href,
+    cacheOnly: false,
     usingCache: false,
     cachedCues: [],
     coveredRanges: [],
@@ -331,6 +332,38 @@
   }
 
   function evaluateCachePlayback(video, force = false) {
+    if (state.cacheOnly) {
+      if (!video || !video.isConnected) {
+        if (state.cachedDisplaySegments.length > 0 || state.cachedRenderKey) {
+          state.cachedDisplaySegments = [];
+          state.cachedRenderKey = '';
+          scheduleRender();
+        }
+        return;
+      }
+
+      const now = performance.now();
+      if (!force && now - lastCacheEvalAt < CACHE_EVAL_THROTTLE_MS) return;
+      lastCacheEvalAt = now;
+
+      state.usingCache = true;
+      const t = video.currentTime;
+      const matchedCues = Number.isFinite(t) ? findActiveCachedCues(t) : [];
+      const renderKey = matchedCues
+        .map((c) => `${c.startSec.toFixed(2)}:${c.endSec.toFixed(2)}:${c.speakerId ?? 0}:${c.text}`)
+        .join('|');
+
+      if (renderKey !== state.cachedRenderKey) {
+        state.cachedRenderKey = renderKey;
+        state.cachedDisplaySegments = matchedCues.map((c) => normalizeSegment({ ...c, isFinal: true }));
+        if (state.cachedDisplaySegments.length > 0) {
+          state.hasReceivedSubtitle = true;
+        }
+        scheduleRender();
+      }
+      return;
+    }
+
     if (!video || !video.isConnected) {
       if (state.usingCache) {
         setUsingCache(false, null);
@@ -381,7 +414,7 @@
     state.replayableRanges = [];
     state.cachedDisplaySegments = [];
     state.cachedRenderKey = '';
-    if (state.usingCache) {
+    if (state.usingCache && !state.cacheOnly) {
       state.usingCache = false;
       sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: false });
     }
@@ -410,7 +443,7 @@
       onPlay: () => {
         if (!state.visible || boundVideo !== video) return;
         sendMediaSync(video, true);
-        if (state.usingCache) {
+        if (state.cacheOnly || state.usingCache) {
           evaluateCachePlayback(video, true);
         } else if (state.finals.length > 0 || state.live !== null) {
           resetAutoClearTimer();
@@ -907,7 +940,7 @@
   function computeDisplayLines() {
     let segments;
 
-    if (state.usingCache) {
+    if (state.cacheOnly || state.usingCache) {
       segments = state.cachedDisplaySegments;
     } else {
       const now = Date.now();
@@ -1295,12 +1328,12 @@
 
   function resetAutoClearTimer() {
     clearAutoClearTimer();
-    if (state.usingCache || (boundVideo && boundVideo.paused)) {
+    if (state.cacheOnly || state.usingCache || (boundVideo && boundVideo.paused)) {
       return;
     }
     state.autoClearTimer = setTimeout(() => {
       state.autoClearTimer = null;
-      if (state.usingCache || (boundVideo && boundVideo.paused)) return;
+      if (state.cacheOnly || state.usingCache || (boundVideo && boundVideo.paused)) return;
       if (state.finals.length > 0 || state.live !== null) {
         state.finals = [];
         state.live = null;
@@ -1366,11 +1399,17 @@
     }
 
     const labelParts = ['RTSubs'];
-    if (state.backendLabel) labelParts.push(state.backendLabel);
-    if (state.usingCache) labelParts.push('Cached');
+    if (state.cacheOnly) {
+      labelParts.push('Cached');
+    } else {
+      if (state.backendLabel) labelParts.push(state.backendLabel);
+      if (state.usingCache) labelParts.push('Cached');
+    }
     statusBadgeEl.textContent = labelParts.join(' · ');
     latencyEl.textContent =
-      !state.usingCache && state.latencyMs != null ? `${Math.round(state.latencyMs)} ms` : '';
+      !state.cacheOnly && !state.usingCache && state.latencyMs != null
+        ? `${Math.round(state.latencyMs)} ms`
+        : '';
 
     flushAnnouncements();
 
@@ -1378,6 +1417,7 @@
     const hasSubtitles = visibleLines.length > 0;
 
     const showInitialWaitingState =
+      !state.cacheOnly &&
       !state.usingCache &&
       !hasSubtitles &&
       (!state.hasReceivedSubtitle ||
@@ -1468,14 +1508,36 @@
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message) return;
 
+    if (message.type === 'PROBE_MEDIA_INFO') {
+      const video = boundVideo || findActiveVideo();
+      const hasVideo = Boolean(video);
+      const mediaKey = deriveMediaKey(window.location.href, hasVideo);
+      const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
+      sendResponse({ ok: true, mediaKey, currentTime, hasVideo });
+      return;
+    }
+
     if (message.type === 'OVERLAY_CONFIG') {
       state.visible = true;
       if (message.settings) {
         normalizeSettings(message.settings);
       }
+      if (typeof message.cacheOnly === 'boolean') {
+        state.cacheOnly = message.cacheOnly;
+      } else if (message.status === 'listening') {
+        state.cacheOnly = false;
+      }
+      if (state.cacheOnly) {
+        state.usingCache = true;
+        state.backendLabel = '';
+        state.hasReceivedSubtitle = true;
+        state.finals = [];
+        state.live = null;
+        clearAutoClearTimer();
+      }
       if (message.status) {
         state.status = message.status;
-        if (message.status === 'listening') {
+        if (message.status === 'listening' && !state.cacheOnly) {
           state.hasReceivedSubtitle = false;
         }
       }
@@ -1499,9 +1561,25 @@
     }
 
     if (message.type === 'CACHE_LOADED') {
-      if (message.mediaKey && state.mediaKey && message.mediaKey !== state.mediaKey) {
+      if (typeof message.cacheOnly === 'boolean') {
+        state.cacheOnly = message.cacheOnly;
+      }
+      if (!state.cacheOnly && message.mediaKey && state.mediaKey && message.mediaKey !== state.mediaKey) {
         sendResponse({ ok: true });
         return;
+      }
+      if (message.mediaKey && (!state.mediaKey || state.cacheOnly)) {
+        state.mediaKey = message.mediaKey;
+      }
+      if (state.cacheOnly) {
+        state.visible = true;
+        state.usingCache = true;
+        state.backendLabel = '';
+        state.hasReceivedSubtitle = true;
+        state.finals = [];
+        state.live = null;
+        clearAutoClearTimer();
+        startVideoMonitoring();
       }
       state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
       state.coveredRanges = cloneRanges(message.coveredRanges);
@@ -1509,7 +1587,7 @@
       state.cachedRenderKey = '';
       if (boundVideo && boundVideo.isConnected) {
         evaluateCachePlayback(boundVideo, true);
-      } else if (state.usingCache) {
+      } else if (!state.cacheOnly && state.usingCache) {
         setUsingCache(false, null);
       }
       scheduleRender();
@@ -1520,7 +1598,7 @@
     if (message.type === 'CACHE_UPDATED') {
       state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
       state.coveredRanges = cloneRanges(message.coveredRanges);
-      if (state.usingCache && boundVideo && boundVideo.isConnected) {
+      if ((state.cacheOnly || state.usingCache) && boundVideo && boundVideo.isConnected) {
         evaluateCachePlayback(boundVideo, true);
       }
       sendResponse({ ok: true });
@@ -1528,7 +1606,7 @@
     }
 
     if (message.type === 'SUBTITLE_UPDATE' && message.subtitle) {
-      if (state.usingCache) {
+      if (state.cacheOnly || state.usingCache) {
         sendResponse({ ok: true });
         return;
       }
@@ -1592,6 +1670,9 @@
 
     if (message.type === 'OVERLAY_HIDE') {
       state.visible = false;
+      state.cacheOnly = false;
+      state.usingCache = false;
+      state.backendLabel = '';
       state.hasReceivedSubtitle = false;
       state.finals = [];
       state.live = null;

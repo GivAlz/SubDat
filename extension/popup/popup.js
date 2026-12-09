@@ -26,6 +26,7 @@ const SRT_SPEAKER_SWITCH_DASH_SEC = 2.0;
 const els = {
   serverPill: document.getElementById('server-pill'),
   toggleBtn: document.getElementById('toggle-btn'),
+  cachePlayBtn: document.getElementById('cache-play-btn'),
   liveMeterRow: document.getElementById('live-meter-row'),
   meterFill: document.getElementById('meter-fill'),
   latencyChip: document.getElementById('latency-chip'),
@@ -47,6 +48,8 @@ const els = {
   recheckBtn: document.getElementById('recheck-btn'),
   transcriptBox: document.getElementById('transcript-box'),
   copyBtn: document.getElementById('copy-btn'),
+  importSrtBtn: document.getElementById('import-srt-btn'),
+  importSrtInput: document.getElementById('import-srt-input'),
   downloadSrtBtn: document.getElementById('download-srt-btn'),
   downloadBtn: document.getElementById('download-btn'),
   clearCacheBtn: document.getElementById('clear-cache-btn'),
@@ -57,8 +60,145 @@ const els = {
 let currentState = {
   settings: null,
   session: null,
-  serverHealth: null
+  serverHealth: null,
+  probedTab: {
+    tabId: null,
+    tabTitle: '',
+    url: '',
+    mediaKey: null,
+    cachedCueCount: 0,
+    language: null
+  }
 };
+
+function isInternalPageUrl(urlString) {
+  return typeof urlString === 'string' && /^(chrome|chrome-extension|edge|about):/i.test(urlString);
+}
+
+function slugifyPart(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+function deriveMediaKeyFromUrl(urlString) {
+  if (!urlString || isInternalPageUrl(urlString)) return null;
+  let url;
+  try {
+    url = new URL(urlString);
+  } catch {
+    return null;
+  }
+
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return null;
+  }
+
+  const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  const pathname = url.pathname || '/';
+
+  if (host === 'netflix.com' || host.endsWith('.netflix.com')) {
+    const match = pathname.match(/\/watch\/(\d+)/);
+    if (match) return `netflix:${match[1]}`;
+  }
+
+  if (host === 'disneyplus.com' || host.endsWith('.disneyplus.com')) {
+    const match = pathname.match(/\/(?:play|video)\/([^/?#]+)/i);
+    if (match) return `disneyplus:${match[1]}`;
+  }
+
+  const isPrimeHost =
+    host === 'primevideo.com' ||
+    host.endsWith('.primevideo.com') ||
+    ((host === 'amazon.com' || /^amazon\.[a-z.]+$/.test(host)) &&
+      (/\/(?:gp\/video|detail|watch)\b/i.test(pathname) || url.searchParams.has('gti')));
+
+  if (isPrimeHost) {
+    const gti = url.searchParams.get('gti');
+    if (gti) return `primevideo:${gti}`;
+    const idMatch = pathname.match(/\/(?:gp\/video\/detail|detail|watch|dp)\/([^/?#]+)/i);
+    const baseId = idMatch ? idMatch[1] : slugifyPart(pathname) || 'video';
+    return `primevideo:${baseId}`;
+  }
+
+  if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+    if (pathname === '/watch' || pathname.startsWith('/watch/')) {
+      const videoId = url.searchParams.get('v');
+      if (videoId) return `youtube:${videoId}`;
+    }
+    const shortsMatch = pathname.match(/^\/shorts\/([^/?#]+)/);
+    if (shortsMatch) return `youtube:${shortsMatch[1]}`;
+  }
+
+  if (host === 'youtu.be') {
+    const idMatch = pathname.match(/^\/([^/?#]+)/);
+    if (idMatch) return `youtube:${idMatch[1]}`;
+  }
+
+  return `web:${url.hostname}${pathname}`;
+}
+
+async function probeTabMediaInfo(tabId) {
+  if (tabId == null) return null;
+  try {
+    const resp = await chrome.tabs.sendMessage(tabId, { type: 'PROBE_MEDIA_INFO' });
+    return resp?.ok ? resp : null;
+  } catch {
+    return null;
+  }
+}
+
+async function probeActiveTabCache() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id || isInternalPageUrl(tab.url)) {
+      currentState.probedTab = {
+        tabId: null,
+        tabTitle: '',
+        url: '',
+        mediaKey: null,
+        cachedCueCount: 0,
+        language: null
+      };
+      renderSession();
+      return currentState.probedTab;
+    }
+
+    const mediaInfo = await probeTabMediaInfo(tab.id);
+    const mediaKey = mediaInfo?.mediaKey || deriveMediaKeyFromUrl(tab.url);
+    const language = currentState.settings?.language || 'auto';
+
+    let cachedCueCount = 0;
+    let resolvedLang = language;
+    if (mediaKey) {
+      const resp = await chrome.runtime.sendMessage({
+        type: 'PROBE_TAB_CACHE',
+        mediaKey,
+        language
+      });
+      if (resp?.ok) {
+        cachedCueCount = Number.isFinite(resp.cueCount) ? resp.cueCount : 0;
+        resolvedLang = resp.language || language;
+      }
+    }
+
+    currentState.probedTab = {
+      tabId: tab.id,
+      tabTitle: tab.title || '',
+      url: tab.url || '',
+      mediaKey,
+      cachedCueCount,
+      language: resolvedLang
+    };
+    renderSession();
+    return currentState.probedTab;
+  } catch {
+    return currentState.probedTab;
+  }
+}
 
 function toHealthUrl(url) {
   const base = (url || 'http://127.0.0.1:8765')
@@ -178,7 +318,9 @@ function renderSession() {
   if (!session) return;
 
   const isCapturing = session.captureState === 'capturing';
+  const isCacheOnly = isCapturing && session.captureMode === 'cache-only';
   const isBusy = session.captureState === 'starting' || session.captureState === 'stopping';
+  const probed = currentState.probedTab;
 
   els.toggleBtn.disabled = isBusy;
   els.toggleBtn.classList.toggle('is-stop', isCapturing);
@@ -186,14 +328,25 @@ function renderSession() {
     els.toggleBtn.textContent = 'Starting...';
   } else if (session.captureState === 'stopping') {
     els.toggleBtn.textContent = 'Stopping...';
+  } else if (isCacheOnly) {
+    els.toggleBtn.textContent = 'Stop Cached Subtitles';
   } else if (isCapturing) {
     els.toggleBtn.textContent = 'Stop Live Subtitles';
   } else {
     els.toggleBtn.textContent = 'Start Live Subtitles';
   }
 
-  els.liveMeterRow.hidden = !isCapturing;
-  if (isCapturing) {
+  const canPlayCachedOffline =
+    !isCapturing && !isBusy && Boolean(probed.mediaKey) && probed.cachedCueCount > 0;
+  els.cachePlayBtn.hidden = !canPlayCachedOffline;
+  els.cachePlayBtn.disabled = isBusy;
+  if (canPlayCachedOffline) {
+    const cueLabel = probed.cachedCueCount === 1 ? 'cue' : 'cues';
+    els.cachePlayBtn.textContent = `Play Cached Subtitles (${probed.cachedCueCount} ${cueLabel} · offline)`;
+  }
+
+  els.liveMeterRow.hidden = !isCapturing || isCacheOnly;
+  if (isCapturing && !isCacheOnly) {
     const pct = Math.min(100, Math.round((session.audioRms || 0) * 650));
     els.meterFill.style.inlineSize = `${pct}%`;
     if (session.usingCache) {
@@ -205,28 +358,35 @@ function renderSession() {
     }
   }
 
-  const hasMediaSync = Boolean(session.activeMediaKey);
+  const displayMediaKey =
+    session.activeMediaKey || (probed.cachedCueCount > 0 ? probed.mediaKey : null);
+  const displayCueCount = session.activeMediaKey
+    ? (Number.isFinite(session.cachedCueCount) ? session.cachedCueCount : 0)
+    : (probed.cachedCueCount || 0);
+  const hasMediaSync = Boolean(displayMediaKey);
   els.mediaCacheStrip.hidden = !hasMediaSync;
   if (hasMediaSync) {
     const lang = (currentState.settings?.language || 'auto').toLowerCase();
-    const cachedCount = Number.isFinite(session.cachedCueCount) ? session.cachedCueCount : 0;
-    const label = `${session.activeMediaKey} · ${lang} · ${cachedCount} cached`;
+    const label = `${displayMediaKey} · ${lang} · ${displayCueCount} cached`;
     els.mediaCacheInfo.textContent = label;
     els.mediaCacheInfo.title = label;
-    els.cachedReplayPill.hidden = !session.usingCache;
+    els.cachedReplayPill.hidden = !(isCapturing && session.usingCache);
+    els.cachedReplayPill.textContent = isCacheOnly ? 'Offline SRT' : 'Cached replay';
   } else {
     els.mediaCacheInfo.textContent = '';
     els.mediaCacheInfo.title = '';
     els.cachedReplayPill.hidden = true;
   }
 
-  const canClearCache = Boolean(session.activeMediaKey && session.cachedCueCount > 0);
+  const canClearCache = Boolean(displayMediaKey && displayCueCount > 0);
   els.clearCacheBtn.hidden = !canClearCache;
   els.clearCacheBtn.disabled = !canClearCache;
 
   if (isCapturing) {
     const tabLabel = session.activeTabTitle ? ` "${session.activeTabTitle}"` : ' active tab';
-    if (session.wsState === 'connected') {
+    if (isCacheOnly) {
+      els.statusBanner.textContent = `Playing cached subtitles (offline) for${tabLabel}`;
+    } else if (session.wsState === 'connected') {
       els.statusBanner.textContent = `Subtitling${tabLabel}`;
     } else if (session.wsState === 'reconnecting') {
       els.statusBanner.textContent = 'Reconnecting to local ASR server...';
@@ -413,6 +573,9 @@ async function saveSetting(patch) {
   if (resp?.ok) {
     currentState.settings = resp.settings;
     renderSession();
+    if (patch && Object.prototype.hasOwnProperty.call(patch, 'language')) {
+      await probeActiveTabCache();
+    }
   }
 }
 
@@ -422,6 +585,7 @@ async function handleToggleCapture() {
     els.toggleBtn.disabled = true;
     await chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' });
     await refreshState();
+    await probeActiveTabCache();
     return;
   }
 
@@ -434,7 +598,7 @@ async function handleToggleCapture() {
     if (!tab?.id) {
       throw new Error('No active browser tab found.');
     }
-    if (tab.url && /^(chrome|chrome-extension|edge|about):/i.test(tab.url)) {
+    if (isInternalPageUrl(tab.url)) {
       throw new Error('Cannot capture browser internal pages. Open a normal web page with audio.');
     }
 
@@ -462,6 +626,120 @@ async function handleToggleCapture() {
     els.errorBanner.textContent = err?.message || String(err);
   } finally {
     await refreshState();
+    await probeActiveTabCache();
+  }
+}
+
+async function handleStartCacheOnly() {
+  els.errorBanner.hidden = true;
+  els.cachePlayBtn.disabled = true;
+  els.toggleBtn.disabled = true;
+  els.cachePlayBtn.textContent = 'Starting offline playback...';
+
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) {
+      throw new Error('No active browser tab found.');
+    }
+    if (isInternalPageUrl(tab.url)) {
+      throw new Error('Cannot play subtitles on browser internal pages. Open a web page with video.');
+    }
+
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['content/overlay.js']
+    });
+
+    const language = currentState.settings?.language || 'auto';
+    const mediaInfo = await probeTabMediaInfo(tab.id);
+    let mediaKey = currentState.probedTab.mediaKey || deriveMediaKeyFromUrl(tab.url);
+
+    if (mediaInfo?.mediaKey && mediaInfo.mediaKey !== mediaKey) {
+      const probeResp = await chrome.runtime.sendMessage({
+        type: 'PROBE_TAB_CACHE',
+        mediaKey: mediaInfo.mediaKey,
+        language
+      });
+      if (probeResp?.ok && probeResp.cueCount > 0) {
+        mediaKey = mediaInfo.mediaKey;
+      }
+    } else if (!mediaKey && mediaInfo?.mediaKey) {
+      mediaKey = mediaInfo.mediaKey;
+    }
+
+    if (!mediaKey) {
+      throw new Error('Could not identify a video on the active tab.');
+    }
+
+    const resp = await chrome.runtime.sendMessage({
+      type: 'START_CACHE_ONLY',
+      tabId: tab.id,
+      tabTitle: tab.title || '',
+      mediaKey
+    });
+
+    if (!resp?.ok) {
+      throw new Error(resp?.error || 'Failed to start cached subtitle playback.');
+    }
+  } catch (err) {
+    els.errorBanner.hidden = false;
+    els.errorBanner.textContent = err?.message || String(err);
+  } finally {
+    await refreshState();
+    await probeActiveTabCache();
+  }
+}
+
+async function handleImportSrt(file) {
+  if (!file) return;
+  els.errorBanner.hidden = true;
+  els.importSrtBtn.disabled = true;
+
+  try {
+    const srtText = await file.text();
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id || isInternalPageUrl(tab.url)) {
+      throw new Error('Open a web page with a video before importing an .srt file.');
+    }
+
+    const mediaInfo = await probeTabMediaInfo(tab.id);
+    const mediaKey =
+      mediaInfo?.mediaKey ||
+      currentState.session?.activeMediaKey ||
+      currentState.probedTab.mediaKey ||
+      deriveMediaKeyFromUrl(tab.url);
+
+    if (!mediaKey) {
+      throw new Error('Could not determine a video key for the active tab.');
+    }
+
+    const resp = await chrome.runtime.sendMessage({
+      type: 'IMPORT_SRT',
+      mediaKey,
+      language: currentState.settings?.language || 'auto',
+      title: tab.title || '',
+      srtText,
+      tabId: tab.id
+    });
+
+    if (!resp?.ok) {
+      throw new Error(resp?.error || 'Failed to import .srt file.');
+    }
+
+    await refreshState();
+    await probeActiveTabCache();
+
+    const prevLabel = els.importSrtBtn.textContent;
+    els.importSrtBtn.textContent = `Imported (${resp.cueCount})`;
+    setTimeout(() => {
+      els.importSrtBtn.textContent = prevLabel;
+    }, 1600);
+  } catch (err) {
+    els.errorBanner.hidden = false;
+    els.errorBanner.textContent = err?.message || String(err);
+  } finally {
+    els.importSrtBtn.disabled = false;
+    els.importSrtInput.value = '';
   }
 }
 
@@ -779,6 +1057,10 @@ function wireEvents() {
     handleToggleCapture();
   });
 
+  els.cachePlayBtn.addEventListener('click', () => {
+    handleStartCacheOnly();
+  });
+
   els.languageSelect.addEventListener('change', () => {
     saveSetting({ language: els.languageSelect.value });
   });
@@ -835,6 +1117,17 @@ function wireEvents() {
     }
   });
 
+  els.importSrtBtn.addEventListener('click', () => {
+    els.importSrtInput.click();
+  });
+
+  els.importSrtInput.addEventListener('change', () => {
+    const file = els.importSrtInput.files?.[0];
+    if (file) {
+      handleImportSrt(file);
+    }
+  });
+
   els.downloadSrtBtn.addEventListener('click', () => {
     const srt = buildSrt(currentState.session?.transcript || []);
     if (!srt) return;
@@ -864,8 +1157,10 @@ function wireEvents() {
 
   els.clearCacheBtn.addEventListener('click', async () => {
     els.clearCacheBtn.disabled = true;
-    await chrome.runtime.sendMessage({ type: 'CLEAR_TITLE_CACHE' });
+    const mediaKey = currentState.session?.activeMediaKey || currentState.probedTab.mediaKey || null;
+    await chrome.runtime.sendMessage({ type: 'CLEAR_TITLE_CACHE', mediaKey });
     await refreshState();
+    await probeActiveTabCache();
   });
 
   els.clearBtn.addEventListener('click', async () => {
@@ -900,5 +1195,6 @@ function wireEvents() {
 document.addEventListener('DOMContentLoaded', async () => {
   wireEvents();
   await refreshState();
+  await probeActiveTabCache();
   await checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
 });
