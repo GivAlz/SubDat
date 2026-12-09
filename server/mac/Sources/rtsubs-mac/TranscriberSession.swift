@@ -20,6 +20,8 @@ struct SessionConfig {
     var maxWindowSec: Double = 22.0
     var silenceThreshold: Float = 0.008
     var scriptFilter: Bool = true
+    var studioMode: Bool = false
+    var studioChunkSec: Double = 10.0
 }
 
 struct TimedWord {
@@ -407,6 +409,14 @@ final class TranscriberSession {
                 } else if let sfNum = obj["scriptFilter"] as? NSNumber {
                     self.config.scriptFilter = sfNum.boolValue
                 }
+                if let studio = obj["studioMode"] as? Bool {
+                    self.config.studioMode = studio
+                } else if let studioNum = obj["studioMode"] as? NSNumber {
+                    self.config.studioMode = studioNum.boolValue
+                }
+                if let studioChunk = obj["studioChunkSec"] as? NSNumber {
+                    self.config.studioChunkSec = max(5.0, min(20.0, studioChunk.doubleValue))
+                }
                 if let qmStr = obj["qualityMode"] as? String,
                    let requested = QualityMode(rawValue: qmStr)
                 {
@@ -630,10 +640,28 @@ final class TranscriberSession {
             lastActivityTime = DispatchTime.now()
         }
 
-        let activeSpeech = !isSilent && trailingSilentSamples == 0
-
         let commitSamples = (config.silenceCommitMs * Self.sampleRate) / 1000
         let minUtteranceSamples = (Self.sampleRate * 3) / 10 // 0.3 s
+
+        if config.studioMode {
+            // Studio mode: accumulate long natural chunks with zero partial slicing.
+            // 1. Natural pause commit once utterance has >= 0.4 s of audio
+            let studioMinUtteranceSamples = (Self.sampleRate * 4) / 10 // 0.4 s
+            if trailingSilentSamples >= commitSamples && longBuffer.count >= studioMinUtteranceSamples {
+                commitPause(trimTrailingSilence: true)
+                return
+            }
+
+            // 2. Continuous speech without pause -> commit clean long studio chunk
+            if Double(longBuffer.count) / Double(Self.sampleRate) >= config.studioChunkSec {
+                commitStudioChunk()
+                samplesSinceLongInfer = 0
+                samplesSinceFastInfer = 0
+            }
+            return
+        }
+
+        let activeSpeech = !isSilent && trailingSilentSamples == 0
         let slideTriggerSamples = Int(config.slideTriggerSec * Double(Self.sampleRate))
         let maxWindowSamples = Int(config.maxWindowSec * Double(Self.sampleRate))
         let longStepSamples = (config.longStepMs * Self.sampleRate) / 1000
@@ -670,6 +698,10 @@ final class TranscriberSession {
 
     private var supportsWordTimestamps: Bool {
         config.language != "zh" && config.language != "ja"
+    }
+
+    private var useDefinitive2BForFinal: Bool {
+        config.qualityMode == .hybrid || config.qualityMode == .full2b
     }
 
     private func transcribeLong(
@@ -894,7 +926,7 @@ final class TranscriberSession {
                     let splitIdx = findQuietestSplit(in: longBuffer)
                     let headSlice = Array(longBuffer[0..<splitIdx])
                     let tailSlice = Array(longBuffer[splitIdx...])
-                    let use2BForCommit = (config.qualityMode == .hybrid || config.qualityMode == .full2b)
+                    let use2BForCommit = useDefinitive2BForFinal
                     let (headText, headWords, headMs, headModelTier) = try transcribeLong(
                         headSlice,
                         startSec: startSec,
@@ -1098,6 +1130,159 @@ final class TranscriberSession {
         }
     }
 
+    private func commitStudioChunk() {
+        let rate = max(0.25, effectivePlaybackRate)
+        let startSec = sampleToTimeSec(windowStartSample)
+        let longAudioSec = Double(longBuffer.count) / Double(Self.sampleRate)
+
+        do {
+            let (rawText, rawWords, wallMs, modelTier) = try transcribeLong(
+                longBuffer,
+                startSec: startSec,
+                use2B: useDefinitive2BForFinal
+            )
+            lastActivityTime = DispatchTime.now()
+
+            let filteredWords = ScriptFilter.filterWords(rawWords, language: config.language, enabled: config.scriptFilter)
+            let wasFiltered = filteredWords.map(\.text) != rawWords.map(\.text)
+            if filteredWords.isEmpty {
+                if verbose && !rawText.isEmpty {
+                    stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       modelTier, wallMs, longAudioSec, smoothedNoiseFloor, rawText))
+                }
+                let splitIdx = findQuietestSplit(in: longBuffer)
+                longBuffer = Array(longBuffer[splitIdx...])
+                windowStartSample += Int64(splitIdx)
+                trailingSilentSamples = min(trailingSilentSamples, longBuffer.count)
+                prevLongWords = []
+                lastLongWords = []
+                lastLongBufferCount = 0
+                confirmedWordCount = 0
+                lastEmittedSignature = ""
+                return
+            }
+
+            let deduped = stripCommittedOverlap(filteredWords)
+            if deduped.isEmpty {
+                let splitIdx = findQuietestSplit(in: longBuffer)
+                longBuffer = Array(longBuffer[splitIdx...])
+                windowStartSample += Int64(splitIdx)
+                trailingSilentSamples = min(trailingSilentSamples, longBuffer.count)
+                prevLongWords = []
+                lastLongWords = []
+                lastLongBufferCount = 0
+                confirmedWordCount = 0
+                lastEmittedSignature = ""
+                return
+            }
+
+            let commitCount = chooseStudioCommitCount(words: deduped, startSec: startSec, audioSec: longAudioSec)
+            if commitCount > 0 && commitCount < deduped.count {
+                let cutWord = deduped[commitCount - 1]
+                let cutAudioSec = (cutWord.end - startSec) / rate
+                let cutOffsetSamples = max(
+                    Self.sampleRate,
+                    min(longBuffer.count - Self.sampleRate, Int(cutAudioSec * Double(Self.sampleRate)))
+                )
+
+                let (committed, sim) = diarizeWords(
+                    Array(deduped[0..<commitCount]),
+                    audio: longBuffer,
+                    windowStartSec: startSec
+                )
+                logFinalVerbose(
+                    words: committed,
+                    sim: sim,
+                    wallMs: wallMs,
+                    fallbackStartSec: startSec,
+                    filtered: wasFiltered,
+                    modelTier: modelTier
+                )
+                emitSubtitle(
+                    confirmedWords: committed,
+                    liveWords: [],
+                    tier: "studio",
+                    modelTier: modelTier,
+                    isFinal: true,
+                    latencyMs: wallMs,
+                    audioSec: Double(cutOffsetSamples) / Double(Self.sampleRate)
+                )
+                rememberCommittedTail(committed)
+                syncLiveSpeakerToConfirmed()
+
+                longBuffer.removeFirst(cutOffsetSamples)
+                windowStartSample += Int64(cutOffsetSamples)
+                utteranceId += 1
+                trailingSilentSamples = min(trailingSilentSamples, longBuffer.count)
+                prevLongWords = []
+                lastLongWords = []
+                lastLongBufferCount = 0
+                confirmedWordCount = 0
+                lastEmittedSignature = ""
+                return
+            }
+
+            // Fallback: no interior word boundary left a clean 1.5–3.0 s tail; split at quietest point
+            let splitIdx = findQuietestSplit(in: longBuffer)
+            let headSlice = Array(longBuffer[0..<splitIdx])
+            let tailSlice = Array(longBuffer[splitIdx...])
+            let (headText, headWords, headMs, headModelTier) = try transcribeLong(
+                headSlice,
+                startSec: startSec,
+                use2B: useDefinitive2BForFinal
+            )
+            lastActivityTime = DispatchTime.now()
+            let headFiltered = ScriptFilter.filterWords(headWords, language: config.language, enabled: config.scriptFilter)
+            let headWasFiltered = headFiltered.map(\.text) != headWords.map(\.text)
+            if headFiltered.isEmpty {
+                if verbose && !headText.isEmpty {
+                    let headAudioSec = Double(headSlice.count) / Double(Self.sampleRate)
+                    stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       headModelTier, headMs, headAudioSec, smoothedNoiseFloor, headText))
+                }
+            } else {
+                let headDeduped = stripCommittedOverlap(headFiltered)
+                if !headDeduped.isEmpty {
+                    let (committed, sim) = diarizeWords(
+                        headDeduped,
+                        audio: headSlice,
+                        windowStartSec: startSec
+                    )
+                    logFinalVerbose(
+                        words: committed,
+                        sim: sim,
+                        wallMs: headMs,
+                        fallbackStartSec: startSec,
+                        filtered: headWasFiltered,
+                        modelTier: headModelTier
+                    )
+                    emitSubtitle(
+                        confirmedWords: committed,
+                        liveWords: [],
+                        tier: "studio",
+                        modelTier: headModelTier,
+                        isFinal: true,
+                        latencyMs: headMs,
+                        audioSec: Double(headSlice.count) / Double(Self.sampleRate)
+                    )
+                    rememberCommittedTail(committed)
+                }
+            }
+            syncLiveSpeakerToConfirmed()
+            longBuffer = tailSlice
+            windowStartSample += Int64(splitIdx)
+            utteranceId += 1
+            trailingSilentSamples = min(trailingSilentSamples, longBuffer.count)
+            prevLongWords = []
+            lastLongWords = []
+            lastLongBufferCount = 0
+            confirmedWordCount = 0
+            lastEmittedSignature = ""
+        } catch {
+            sendError("cohere-metal studio pass failed: \(error.localizedDescription)")
+        }
+    }
+
     private func commitPause(trimTrailingSilence: Bool) {
         let startSec = sampleToTimeSec(windowStartSample)
         let minUtteranceSamples = (Self.sampleRate * 3) / 10
@@ -1109,7 +1294,8 @@ final class TranscriberSession {
             slice = longBuffer
         }
 
-        let use2BForCommit = (config.qualityMode == .hybrid || config.qualityMode == .full2b)
+        let use2BForCommit = useDefinitive2BForFinal
+        let emitTier = config.studioMode ? "studio" : "long"
 
         do {
             let (rawText, rawWords, wallMs, modelTier) = try transcribeLong(slice, startSec: startSec, use2B: use2BForCommit)
@@ -1137,7 +1323,7 @@ final class TranscriberSession {
                     emitSubtitle(
                         confirmedWords: words,
                         liveWords: [],
-                        tier: "long",
+                        tier: emitTier,
                         modelTier: modelTier,
                         isFinal: true,
                         latencyMs: wallMs,
@@ -1483,6 +1669,34 @@ final class TranscriberSession {
             speakerId: defaultSpeakerId
         )
         return cutoff + appended
+    }
+
+    private func chooseStudioCommitCount(words: [TimedWord], startSec: Double, audioSec: Double) -> Int {
+        guard words.count >= 2 else { return 0 }
+        let rate = max(0.25, effectivePlaybackRate)
+        let minTailSec = 1.5
+        let maxTailSec = 3.0
+        let minHeadSec = 1.0
+
+        // 1. Prefer the latest sentence boundary (.?!) leaving a 1.5–3.0 s tail
+        for i in stride(from: words.count - 2, through: 0, by: -1) {
+            let wordEndAudioSec = (words[i].end - startSec) / rate
+            let tailSec = audioSec - wordEndAudioSec
+            if wordEndAudioSec >= minHeadSec && tailSec >= minTailSec && tailSec <= maxTailSec && Self.endsSentence(words[i].text) {
+                return i + 1
+            }
+        }
+
+        // 2. Otherwise pick the latest word boundary leaving a 1.5–3.0 s tail
+        for i in stride(from: words.count - 2, through: 0, by: -1) {
+            let wordEndAudioSec = (words[i].end - startSec) / rate
+            let tailSec = audioSec - wordEndAudioSec
+            if wordEndAudioSec >= minHeadSec && tailSec >= minTailSec && tailSec <= maxTailSec {
+                return i + 1
+            }
+        }
+
+        return 0
     }
 
     private func chooseSlideCommitCount(words: [TimedWord], confirmedCount: Int, windowEndSec: Double) -> Int {

@@ -708,6 +708,25 @@ static bool is_sentence_boundary(const char *text) {
     return false;
 }
 
+static bool is_clause_boundary(const char *text) {
+    size_t len = strlen(text);
+    if (len == 0) return false;
+    char last = text[len - 1];
+    if (last == ',' || last == ';' || last == ':') return true;
+    /* Check UTF-8 CJK clause punctuation (， 、 ； ：) and em-dash (—) */
+    if (len >= 3) {
+        const unsigned char *tail = (const unsigned char *)(text + len - 3);
+        if ((tail[0] == 0xEF && tail[1] == 0xBC && tail[2] == 0x8C) || /* ， */
+            (tail[0] == 0xE3 && tail[1] == 0x80 && tail[2] == 0x81) || /* 、 */
+            (tail[0] == 0xEF && tail[1] == 0xBC && tail[2] == 0x9B) || /* ； */
+            (tail[0] == 0xEF && tail[1] == 0xBC && tail[2] == 0x9A) || /* ： */
+            (tail[0] == 0xE2 && tail[1] == 0x80 && tail[2] == 0x94)) { /* — */
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Repetition loop detector matching CohereMetal Engine.hasLoop(). */
 static bool has_repetition_loop(const char *text) {
     str_list words;
@@ -1125,9 +1144,11 @@ typedef struct {
     /* Configuration */
     char language[32];
     int clean;
-    int script_filter;      /* Language-aware UTF-8 script/noise filter (default 1) */
-    int quality_mode;       /* 0 = nano, 1 = hybrid, 2 = 2b */
-    int step_ms;            /* Fast short-chunk tail cadence (default 300 ms) */
+    int script_filter;       /* Language-aware UTF-8 script/noise filter (default 1) */
+    int quality_mode;        /* 0 = nano, 1 = hybrid, 2 = 2b */
+    int studio_mode;         /* Long-chunk studio mode: zero partials, commit on pause/chunk (default 0) */
+    double studio_chunk_sec; /* Studio chunk duration in seconds (default 10.0, clamped 5.0..20.0) */
+    int step_ms;             /* Fast short-chunk tail cadence (default 300 ms) */
     int long_step_ms;       /* Long-context refinement cadence (default 1200 ms) */
     double tail_window_sec; /* Short-chunk window (default 3.5 s) */
     int silence_commit_ms;  /* Natural pause commit threshold (default 650 ms) */
@@ -1200,6 +1221,8 @@ static void session_init(ws_session *s, int fd) {
     s->script_filter = 1;
     s->quality_mode =
         (g_asr.variant && strcmp(g_asr.variant, "2b") == 0) ? QUALITY_2B : QUALITY_NANO;
+    s->studio_mode = 0;
+    s->studio_chunk_sec = 10.0;
     s->step_ms = 300;
     s->long_step_ms = 1200;
     s->tail_window_sec = 3.5;
@@ -2641,6 +2664,217 @@ static void session_run_fast_tail(ws_session *s) {
     sl_free(&tail_tokens);
 }
 
+static size_t choose_studio_commit_count(const word_list *words, double start_sec,
+                                         double end_sec, double rate) {
+    if (!words || words->len == 0) return 0;
+    double min_cut_sec = start_sec + 1.0 * rate;
+    double max_cut_sec = end_sec - 1.5 * rate;
+    double pref_min_sec = end_sec - 3.0 * rate;
+    if (pref_min_sec < min_cut_sec) pref_min_sec = min_cut_sec;
+    if (max_cut_sec <= min_cut_sec) return 0;
+
+    /* 1. Prefer a sentence boundary leaving 1.5..3.0 s of tail context */
+    for (size_t i = words->len; i-- > 0;) {
+        double w_end = words->items[i].end;
+        if (w_end <= max_cut_sec && w_end >= pref_min_sec &&
+            is_sentence_boundary(words->items[i].text)) {
+            return i + 1;
+        }
+    }
+
+    /* 2. Prefer a clause boundary or >= 0.20 s inter-word pause leaving 1.5..3.0 s tail */
+    for (size_t i = words->len; i-- > 0;) {
+        double w_end = words->items[i].end;
+        if (w_end <= max_cut_sec && w_end >= pref_min_sec) {
+            bool has_gap = (i + 1 < words->len) &&
+                           ((words->items[i + 1].start - w_end) / rate >= 0.20);
+            if (has_gap || is_clause_boundary(words->items[i].text)) {
+                return i + 1;
+            }
+        }
+    }
+
+    /* 3. Fall back to latest clean word boundary leaving >= 1.5 s tail */
+    for (size_t i = words->len; i-- > 0;) {
+        double w_end = words->items[i].end;
+        if (w_end <= max_cut_sec && w_end >= min_cut_sec) {
+            return i + 1;
+        }
+    }
+
+    return 0;
+}
+
+static void session_slide_studio_tail(ws_session *s, size_t cut_offset, double rate) {
+    if (cut_offset > s->audio_len) cut_offset = s->audio_len;
+    size_t tail_len = s->audio_len - cut_offset;
+    if (tail_len > 0 && cut_offset > 0) {
+        memmove(s->audio, s->audio + cut_offset, tail_len * sizeof(float));
+    }
+    s->audio_len = tail_len;
+    if (s->trailing_silent > s->audio_len) {
+        s->trailing_silent = s->audio_len;
+    }
+    s->window_start_sec += ((double)cut_offset / (double)SAMPLE_RATE) * rate;
+    s->utterance_id++;
+    s->samples_since_fast = 0;
+    s->samples_since_long = 0;
+    wl_clear(&s->prev_long_words);
+    wl_clear(&s->last_long_words);
+    s->confirmed_word_count = 0;
+    free(s->last_emitted_sig);
+    s->last_emitted_sig = NULL;
+    session_sync_live_speaker(s);
+}
+
+static void session_commit_studio_chunk(ws_session *s) {
+    double start_sec = s->window_start_sec;
+    double rate = s->media_playback_rate > 0.0 ? s->media_playback_rate : 1.0;
+    double audio_sec = (double)s->audio_len / (double)SAMPLE_RATE;
+    double end_sec = start_sec + audio_sec * rate;
+    bool use_2b = (s->quality_mode >= QUALITY_HYBRID) && asr_can_use_2b();
+
+    word_list raw_words, words, empty;
+    wl_init(&raw_words);
+    wl_init(&words);
+    wl_init(&empty);
+
+    double wall_ms = 0.0;
+    const char *model_tier = g_asr.variant ? g_asr.variant : "nano";
+    if (!session_transcribe_long(s, s->audio, s->audio_len, start_sec, use_2b,
+                                 &raw_words, &wall_ms, &model_tier)) {
+        if (s->audio_len > 2 * SAMPLE_RATE) {
+            size_t split_idx = find_quietest_split(s->audio, s->audio_len);
+            session_slide_studio_tail(s, split_idx, rate);
+        }
+        wl_free(&raw_words);
+        return;
+    }
+
+    if (raw_words.len == 0) {
+        if (s->audio_len > 2 * SAMPLE_RATE) {
+            size_t split_idx = find_quietest_split(s->audio, s->audio_len);
+            session_slide_studio_tail(s, split_idx, rate);
+        }
+        wl_free(&raw_words);
+        return;
+    }
+
+    script_filter_stats sf_stats;
+    filter_words_by_script(s, &raw_words, &sf_stats);
+    if (raw_words.len == 0) {
+        if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
+            session_log_verbose(s, "studio", model_tier, s->last_speaker_id, false, 0.0f,
+                                wall_ms, audio_sec, &sf_stats, NULL);
+        }
+        if (s->audio_len > 2 * SAMPLE_RATE) {
+            size_t split_idx = find_quietest_split(s->audio, s->audio_len);
+            session_slide_studio_tail(s, split_idx, rate);
+        }
+        wl_free(&raw_words);
+        return;
+    }
+
+    session_strip_committed_overlap_words(s, &raw_words, &words);
+    wl_free(&raw_words);
+    if (words.len == 0) {
+        if (s->audio_len > 2 * SAMPLE_RATE) {
+            size_t split_idx = find_quietest_split(s->audio, s->audio_len);
+            session_slide_studio_tail(s, split_idx, rate);
+        }
+        wl_free(&words);
+        return;
+    }
+
+    size_t commit_count = choose_studio_commit_count(&words, start_sec, end_sec, rate);
+    if (commit_count > 0 && s->audio_len > 2 * SAMPLE_RATE) {
+        word_list committed;
+        wl_init(&committed);
+        wl_clone_slice(&words, 0, commit_count, &committed);
+
+        if (committed.len > 0) {
+            double cut_sec = committed.items[committed.len - 1].end;
+            double cut_audio_sec = (cut_sec - start_sec) / rate;
+            long long raw_cut = llround(cut_audio_sec * (double)SAMPLE_RATE);
+            size_t min_cut = SAMPLE_RATE;
+            size_t max_cut = s->audio_len - SAMPLE_RATE;
+            size_t cut_offset;
+            if (raw_cut < (long long)min_cut) {
+                cut_offset = min_cut;
+            } else if ((size_t)raw_cut > max_cut) {
+                cut_offset = max_cut;
+            } else {
+                cut_offset = (size_t)raw_cut;
+            }
+
+            float spk_sim = 0.0f;
+            bool has_sim = false;
+            session_assign_speakers(s, &committed, s->audio, s->audio_len, start_sec,
+                                    &spk_sim, &has_sim);
+
+            double commit_span =
+                committed.items[committed.len - 1].end - committed.items[0].start;
+            double commit_audio_sec = commit_span > 0.0
+                                          ? (commit_span / rate)
+                                          : ((double)cut_offset / (double)SAMPLE_RATE);
+
+            session_emit_subtitle(s, &committed, &empty, "studio", model_tier, true,
+                                  wall_ms, commit_audio_sec);
+            session_log_verbose(s, "studio", model_tier,
+                                committed.items[committed.len - 1].speaker_id,
+                                has_sim, spk_sim, wall_ms, commit_audio_sec, &sf_stats,
+                                &committed);
+            session_remember_committed_tail(s, &committed);
+
+            session_slide_studio_tail(s, cut_offset, rate);
+
+            wl_free(&committed);
+            wl_free(&words);
+            return;
+        }
+        wl_free(&committed);
+    }
+
+    /* Fallback quiet-cut commit if no clean word boundary was found in the tail window */
+    if (s->audio_len > 2 * SAMPLE_RATE) {
+        size_t split_idx = find_quietest_split(s->audio, s->audio_len);
+        word_list head_raw, deduped;
+        wl_init(&head_raw);
+        wl_init(&deduped);
+        double head_ms = 0.0;
+        double head_audio_sec = (double)split_idx / (double)SAMPLE_RATE;
+        const char *head_model_tier = g_asr.variant ? g_asr.variant : "nano";
+        if (session_transcribe_long(s, s->audio, split_idx, start_sec, use_2b,
+                                    &head_raw, &head_ms, &head_model_tier)) {
+            script_filter_stats head_sf;
+            filter_words_by_script(s, &head_raw, &head_sf);
+            session_strip_committed_overlap_words(s, &head_raw, &deduped);
+            if (deduped.len > 0) {
+                float spk_sim = 0.0f;
+                bool has_sim = false;
+                session_assign_speakers(s, &deduped, s->audio, split_idx, start_sec,
+                                        &spk_sim, &has_sim);
+                session_emit_subtitle(s, &deduped, &empty, "studio", head_model_tier, true,
+                                      head_ms, head_audio_sec);
+                session_log_verbose(s, "studio", head_model_tier,
+                                    deduped.items[deduped.len - 1].speaker_id,
+                                    has_sim, spk_sim, head_ms, head_audio_sec, &head_sf,
+                                    &deduped);
+                session_remember_committed_tail(s, &deduped);
+            } else if (head_sf.dropped_hypothesis || head_sf.dropped_tokens > 0) {
+                session_log_verbose(s, "studio", head_model_tier, s->last_speaker_id, false,
+                                    0.0f, head_ms, head_audio_sec, &head_sf, NULL);
+            }
+        }
+        wl_free(&head_raw);
+        wl_free(&deduped);
+
+        session_slide_studio_tail(s, split_idx, rate);
+    }
+
+    wl_free(&words);
+}
+
 static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
     double start_sec = s->window_start_sec;
     size_t min_utt = (SAMPLE_RATE * 3) / 10;
@@ -2661,8 +2895,10 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
 
     double wall_ms = 0.0;
     double slice_audio_sec = (double)slice_len / (double)SAMPLE_RATE;
-    bool use_2b_commit = (s->quality_mode == QUALITY_HYBRID || s->quality_mode == QUALITY_2B);
+    bool use_2b_commit = (s->quality_mode >= QUALITY_HYBRID) && asr_can_use_2b();
     const char *commit_model_tier = g_asr.variant ? g_asr.variant : "nano";
+    const char *emit_tier = s->studio_mode ? "studio" : "long";
+    const char *log_tag = s->studio_mode ? "studio" : "final";
     if (session_transcribe_long(s, s->audio, slice_len, start_sec, use_2b_commit,
                                 &raw_words, &wall_ms, &commit_model_tier)) {
         script_filter_stats sf_stats;
@@ -2672,14 +2908,14 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
             float spk_sim = 0.0f;
             bool has_sim = false;
             session_assign_speakers(s, &words, s->audio, slice_len, start_sec, &spk_sim, &has_sim);
-            session_emit_subtitle(s, &words, &empty, "long", commit_model_tier, true, wall_ms,
+            session_emit_subtitle(s, &words, &empty, emit_tier, commit_model_tier, true, wall_ms,
                                   slice_audio_sec);
-            session_log_verbose(s, "final", commit_model_tier,
+            session_log_verbose(s, log_tag, commit_model_tier,
                                 words.items[words.len - 1].speaker_id, has_sim, spk_sim, wall_ms,
                                 slice_audio_sec, &sf_stats, &words);
             session_remember_committed_tail(s, &words);
         } else if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
-            session_log_verbose(s, "final", commit_model_tier, s->last_speaker_id, false, 0.0f,
+            session_log_verbose(s, log_tag, commit_model_tier, s->last_speaker_id, false, 0.0f,
                                 wall_ms, slice_audio_sec, &sf_stats, NULL);
         }
     }
@@ -2765,6 +3001,18 @@ static void session_handle_text(ws_session *s, const char *text) {
             s->max_window_sec = num;
             double slide = num - 4.0;
             s->slide_trigger_sec = slide > 6.0 ? slide : 6.0;
+        }
+        if (json_get_double(text, "studioChunkSec", &num)) {
+            if (num < 5.0) num = 5.0;
+            if (num > 20.0) num = 20.0;
+            s->studio_chunk_sec = num;
+        }
+        if (json_get_bool(text, "studioMode", &flag)) {
+            s->studio_mode = flag ? 1 : 0;
+            if (g_asr.verbose) {
+                fprintf(stderr, "[rtsubs-server] Studio mode %s (chunk=%.1fs)\n",
+                        s->studio_mode ? "enabled" : "disabled", s->studio_chunk_sec);
+            }
         }
         if (json_get_double(text, "silenceThreshold", &num)) {
             if (num < 0.001) num = 0.001;
@@ -2890,6 +3138,15 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     /* 1. Natural pause commit -> full long-context pass with word timestamps */
     if (s->trailing_silent >= commit_samples && s->audio_len >= min_utt) {
         session_commit_pause(s, true);
+        return;
+    }
+
+    /* Studio mode: zero partials and zero fast-tail; commit cleanly in long chunks */
+    if (s->studio_mode) {
+        size_t studio_chunk_samples = (size_t)(s->studio_chunk_sec * SAMPLE_RATE);
+        if (s->audio_len >= studio_chunk_samples) {
+            session_commit_studio_chunk(s);
+        }
         return;
     }
 
