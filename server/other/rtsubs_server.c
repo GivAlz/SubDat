@@ -49,6 +49,11 @@
 #define VAD_RING_SIZE 50
 #define COMMITTED_TAIL_MAX 6
 #define DIARIZER_MIN_SAMPLES 11200U
+#define LIVE_DIAR_MIN_SAMPLES 12800U       /* 0.80 s at 16 kHz */
+#define LIVE_DIAR_STEP_SAMPLES 9600U       /* 0.60 s throttle between live predictions */
+#define LIVE_DIAR_TAIL_SAMPLES 32000U      /* 2.00 s max active tail window */
+#define LIVE_DIAR_IMMED_MIN_SAMPLES 24000U /* 1.50 s for immediate high-sim switch */
+#define LIVE_DIAR_IMMED_SIM 0.58f
 
 /* ---------- Monotonic clock & math helpers ---------- */
 
@@ -910,10 +915,9 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
         size_t fresh_start = best_ti + best_len;
         if (fresh_start < tail_tokens->len) {
             double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
-            int tail_spk = out->len > 0 ? out->items[out->len - 1].speaker_id : default_speaker_id;
             if (fs > tail_end_sec) fs = tail_end_sec;
             synthesize_timed_words_append(tail_tokens, fresh_start, tail_tokens->len, fs,
-                                          tail_end_sec, tail_spk, out);
+                                          tail_end_sec, default_speaker_id, out);
         }
         sl_free(&norm_long);
         sl_free(&norm_tail);
@@ -932,11 +936,9 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
                 wl_clone_slice(long_words, 0, li + 1, out);
                 if (ti + 1 < tail_tokens->len) {
                     double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
-                    int tail_spk =
-                        out->len > 0 ? out->items[out->len - 1].speaker_id : default_speaker_id;
                     if (fs > tail_end_sec) fs = tail_end_sec;
                     synthesize_timed_words_append(tail_tokens, ti + 1, tail_tokens->len, fs,
-                                                  tail_end_sec, tail_spk, out);
+                                                  tail_end_sec, default_speaker_id, out);
                 }
                 sl_free(&norm_long);
                 sl_free(&norm_tail);
@@ -952,9 +954,8 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
                     long_words->items[i].end, long_words->items[i].speaker_id);
         }
     }
-    int tail_spk = out->len > 0 ? out->items[out->len - 1].speaker_id : default_speaker_id;
     synthesize_timed_words_append(tail_tokens, 0, tail_tokens->len, tail_start_sec, tail_end_sec,
-                                  tail_spk, out);
+                                  default_speaker_id, out);
 
     sl_free(&norm_long);
     sl_free(&norm_tail);
@@ -1167,6 +1168,10 @@ typedef struct {
     /* Speaker diarization session */
     rtsubs_diarizer_session *diarizer_session;
     int last_speaker_id;
+    int live_speaker_id;
+    int pending_live_speaker_id;
+    int pending_live_speaker_votes;
+    size_t last_live_diar_samples;
 
     char *last_emitted_sig;
     int utterance_id;
@@ -1178,6 +1183,13 @@ static void session_clear_committed_tail(ws_session *s) {
         s->committed_tail[i] = NULL;
     }
     s->committed_tail_len = 0;
+}
+
+static void session_sync_live_speaker(ws_session *s) {
+    s->live_speaker_id = s->last_speaker_id;
+    s->pending_live_speaker_id = -1;
+    s->pending_live_speaker_votes = 0;
+    s->last_live_diar_samples = 0;
 }
 
 static void session_init(ws_session *s, int fd) {
@@ -1206,6 +1218,7 @@ static void session_init(ws_session *s, int fd) {
         s->diarizer_session = rtsubs_diarizer_session_create(g_asr.diarizer, 0, 0.0f);
     }
     s->last_speaker_id = 0;
+    session_sync_live_speaker(s);
     s->utterance_id = 1;
 }
 
@@ -1235,6 +1248,7 @@ static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline
         rtsubs_diarizer_session_reset(s->diarizer_session);
         s->last_speaker_id = 0;
     }
+    session_sync_live_speaker(s);
 }
 
 static void session_free(ws_session *s) {
@@ -1816,7 +1830,7 @@ static bool session_transcribe_long(ws_session *s, const float *samples, size_t 
 
     if (out_words->len == 0) {
         synthesize_timed_words_from_text(trimmed, start_sec, start_sec + duration,
-                                         s->last_speaker_id, out_words);
+                                         s->live_speaker_id, out_words);
     }
 
     free(raw);
@@ -1827,6 +1841,159 @@ static void stamp_words_speaker(word_list *words, int speaker_id) {
     if (!words) return;
     for (size_t i = 0; i < words->len; i++) {
         words->items[i].speaker_id = speaker_id;
+    }
+}
+
+/* Read-only debounced live speaker prediction on the active audio tail (no centroid mutation). */
+static int session_update_live_speaker(ws_session *s) {
+    if (!s->diarizer_session || !s->audio || s->audio_len < LIVE_DIAR_MIN_SAMPLES) {
+        return s->live_speaker_id;
+    }
+    if (s->last_live_diar_samples != 0 &&
+        s->audio_len < s->last_live_diar_samples + LIVE_DIAR_STEP_SAMPLES) {
+        return s->live_speaker_id;
+    }
+    s->last_live_diar_samples = s->audio_len;
+
+    size_t tail_len =
+        s->audio_len < LIVE_DIAR_TAIL_SAMPLES ? s->audio_len : LIVE_DIAR_TAIL_SAMPLES;
+    const float *tail_ptr = s->audio + (s->audio_len - tail_len);
+
+    float sim = 0.0f;
+    int prev_spk = s->live_speaker_id;
+    int predicted = rtsubs_diarizer_predict(s->diarizer_session, tail_ptr, tail_len,
+                                            s->live_speaker_id, &sim);
+
+    if (predicted == s->live_speaker_id) {
+        s->pending_live_speaker_id = -1;
+        s->pending_live_speaker_votes = 0;
+    } else if (s->audio_len >= LIVE_DIAR_IMMED_MIN_SAMPLES && sim >= LIVE_DIAR_IMMED_SIM) {
+        s->live_speaker_id = predicted;
+        s->pending_live_speaker_id = -1;
+        s->pending_live_speaker_votes = 0;
+    } else if (s->pending_live_speaker_id == predicted) {
+        s->pending_live_speaker_votes++;
+        if (s->pending_live_speaker_votes >= 2) {
+            s->live_speaker_id = predicted;
+            s->pending_live_speaker_id = -1;
+            s->pending_live_speaker_votes = 0;
+        }
+    } else {
+        s->pending_live_speaker_id = predicted;
+        s->pending_live_speaker_votes = 1;
+    }
+
+    if (g_asr.verbose && s->live_speaker_id != prev_spk) {
+        fprintf(stderr,
+                "[rtsubs-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs\n",
+                s->utterance_id, prev_spk, s->live_speaker_id, (double)sim,
+                (double)s->audio_len / (double)SAMPLE_RATE);
+    }
+
+    return s->live_speaker_id;
+}
+
+/* Read-only live speaker prediction for non-sliding long passes:
+ * Uses debounced session_update_live_speaker() for single-turn windows;
+ * for multi-turn windows (gap >= 0.35 s or sentence-end >= 0.85 s), predicts
+ * each turn (>= 12800 samples) read-only without mutating centroids. */
+static void session_predict_live_speakers(ws_session *s, word_list *words, const float *audio,
+                                          size_t audio_len, double window_start_sec) {
+    if (!words || words->len == 0) return;
+    if (!s->diarizer_session || !audio || audio_len == 0) {
+        stamp_words_speaker(words, 0);
+        return;
+    }
+
+    double rate = s->media_playback_rate > 0.0 ? s->media_playback_rate : 1.0;
+
+    size_t first_turn_end = 1;
+    while (first_turn_end < words->len) {
+        double gap_sec =
+            (words->items[first_turn_end].start - words->items[first_turn_end - 1].end) / rate;
+        double turn_dur_sec =
+            (words->items[first_turn_end - 1].end - words->items[0].start) / rate;
+        if (gap_sec >= 0.35 ||
+            (is_sentence_boundary(words->items[first_turn_end - 1].text) &&
+             turn_dur_sec >= 0.85)) {
+            break;
+        }
+        first_turn_end++;
+    }
+
+    if (first_turn_end >= words->len) {
+        int spk = session_update_live_speaker(s);
+        stamp_words_speaker(words, spk);
+        return;
+    }
+
+    double max_audio_sec = (double)audio_len / (double)SAMPLE_RATE;
+    int current_spk = s->last_speaker_id;
+    bool any_predicted = false;
+    float last_sim = 0.0f;
+
+    size_t turn_start = 0;
+    while (turn_start < words->len) {
+        size_t turn_end = (turn_start == 0) ? first_turn_end : turn_start + 1;
+        if (turn_start > 0) {
+            while (turn_end < words->len) {
+                double gap_sec =
+                    (words->items[turn_end].start - words->items[turn_end - 1].end) / rate;
+                double turn_dur_sec =
+                    (words->items[turn_end - 1].end - words->items[turn_start].start) / rate;
+                if (gap_sec >= 0.35 ||
+                    (is_sentence_boundary(words->items[turn_end - 1].text) &&
+                     turn_dur_sec >= 0.85)) {
+                    break;
+                }
+                turn_end++;
+            }
+        }
+
+        double t0_sec = (words->items[turn_start].start - window_start_sec) / rate;
+        double t1_sec = (words->items[turn_end - 1].end - window_start_sec) / rate;
+        if (t0_sec < 0.0) t0_sec = 0.0;
+        if (t0_sec > max_audio_sec) t0_sec = max_audio_sec;
+        if (t1_sec < t0_sec) t1_sec = t0_sec;
+        if (t1_sec > max_audio_sec) t1_sec = max_audio_sec;
+
+        size_t s0 = (size_t)llround(t0_sec * (double)SAMPLE_RATE);
+        size_t s1 = (size_t)llround(t1_sec * (double)SAMPLE_RATE);
+        if (s0 > audio_len) s0 = audio_len;
+        if (s1 > audio_len) s1 = audio_len;
+        if (s1 < s0) s1 = s0;
+
+        size_t slice_len = s1 - s0;
+        if (slice_len >= LIVE_DIAR_MIN_SAMPLES) {
+            float sim = 0.0f;
+            current_spk = rtsubs_diarizer_predict(s->diarizer_session, audio + s0, slice_len,
+                                                  current_spk, &sim);
+            last_sim = sim;
+            any_predicted = true;
+        }
+
+        for (size_t i = turn_start; i < turn_end; i++) {
+            words->items[i].speaker_id = current_spk;
+        }
+
+        turn_start = turn_end;
+    }
+
+    if (!any_predicted) {
+        int spk = session_update_live_speaker(s);
+        stamp_words_speaker(words, spk);
+        return;
+    }
+
+    int prev_spk = s->live_speaker_id;
+    s->live_speaker_id = current_spk;
+    s->pending_live_speaker_id = -1;
+    s->pending_live_speaker_votes = 0;
+    s->last_live_diar_samples = audio_len;
+    if (g_asr.verbose && s->live_speaker_id != prev_spk) {
+        fprintf(stderr,
+                "[rtsubs-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs (multi-turn)\n",
+                s->utterance_id, prev_spk, s->live_speaker_id, (double)last_sim, max_audio_sec);
     }
 }
 
@@ -1992,7 +2159,7 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
     }
 
     bool include_words = is_final || strcmp(tier, "long") == 0;
-    int top_speaker_id = s->last_speaker_id;
+    int top_speaker_id = s->live_speaker_id;
     if (live_words && live_words->len > 0) {
         top_speaker_id = live_words->items[live_words->len - 1].speaker_id;
     } else if (confirmed_words && confirmed_words->len > 0) {
@@ -2113,7 +2280,7 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
     filter_words_by_script(s, &raw_words, &sf_stats);
     if (raw_words.len == 0) {
         if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
-            session_log_verbose(s, "long", long_model_tier, s->last_speaker_id, false, 0.0f,
+            session_log_verbose(s, "long", long_model_tier, s->live_speaker_id, false, 0.0f,
                                 wall_ms, audio_sec, &sf_stats, NULL);
         }
         if (force_slide && s->audio_len > 2 * SAMPLE_RATE) {
@@ -2130,6 +2297,7 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             s->confirmed_word_count = 0;
             free(s->last_emitted_sig);
             s->last_emitted_sig = NULL;
+            session_sync_live_speaker(s);
         }
         wl_free(&raw_words);
         return;
@@ -2141,9 +2309,6 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
         wl_free(&words);
         return;
     }
-
-    /* Slower-review-only speaker schema: stamp all live/unfinalized words with last_speaker_id. */
-    stamp_words_speaker(&words, s->last_speaker_id);
 
     /* LocalAgreement-2: lock prefix words matching previous long pass behind 1.0 s live margin */
     size_t lcp = longest_common_normalized_prefix(&s->prev_long_words, &words);
@@ -2251,6 +2416,7 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             s->confirmed_word_count = 0;
             free(s->last_emitted_sig);
             s->last_emitted_sig = NULL;
+            session_sync_live_speaker(s);
 
             if (remaining.len > 0) {
                 session_emit_subtitle(s, &empty, &remaining, "long", long_model_tier, false,
@@ -2310,11 +2476,14 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             s->confirmed_word_count = 0;
             free(s->last_emitted_sig);
             s->last_emitted_sig = NULL;
+            session_sync_live_speaker(s);
 
             wl_free(&words);
             return;
         }
     }
+
+    session_predict_live_speakers(s, &words, s->audio, s->audio_len, start_sec);
 
     size_t next_confirmed =
         s->confirmed_word_count > new_confirmed ? s->confirmed_word_count : new_confirmed;
@@ -2332,8 +2501,8 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
 
     session_emit_subtitle(s, &confirmed_slice, &live_slice, "long", long_model_tier, false,
                           wall_ms, audio_sec);
-    session_log_verbose(s, "long", long_model_tier, s->last_speaker_id, false, 0.0f, wall_ms,
-                        audio_sec, &sf_stats, &words);
+    session_log_verbose(s, "long", long_model_tier, words.items[words.len - 1].speaker_id, false,
+                        0.0f, wall_ms, audio_sec, &sf_stats, &words);
 
     wl_free(&confirmed_slice);
     wl_free(&live_slice);
@@ -2405,12 +2574,14 @@ static void session_run_fast_tail(ws_session *s) {
     filter_tokens_by_script(s, &tail_tokens, &sf_stats);
     if (tail_tokens.len == 0) {
         if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
-            session_log_verbose(s, "fast", fast_model_tier, s->last_speaker_id, false, 0.0f,
+            session_log_verbose(s, "fast", fast_model_tier, s->live_speaker_id, false, 0.0f,
                                 wall_ms, slice_audio_sec, &sf_stats, NULL);
         }
         sl_free(&tail_tokens);
         return;
     }
+
+    int spk = session_update_live_speaker(s);
 
     if (tail_start_offset == 0 || s->last_long_words.len == 0) {
         str_list deduped;
@@ -2422,7 +2593,7 @@ static void session_run_fast_tail(ws_session *s) {
             wl_init(&confirmed_slice);
             wl_init(&live_slice);
             synthesize_timed_words_append(&deduped, 0, deduped.len, start_sec, slice_end_sec,
-                                          s->last_speaker_id, &timed);
+                                          spk, &timed);
             size_t lcp = longest_common_normalized_prefix(&s->last_long_words, &timed);
             size_t lock_count = s->confirmed_word_count < lcp ? s->confirmed_word_count : lcp;
             if (lock_count > timed.len) lock_count = timed.len;
@@ -2431,7 +2602,7 @@ static void session_run_fast_tail(ws_session *s) {
             wl_clone_slice(&timed, lock_count, timed.len, &live_slice);
             session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", fast_model_tier, false,
                                   wall_ms, slice_audio_sec);
-            session_log_verbose(s, "fast", fast_model_tier, s->last_speaker_id, false, 0.0f,
+            session_log_verbose(s, "fast", fast_model_tier, spk, false, 0.0f,
                                 wall_ms, slice_audio_sec, &sf_stats, &timed);
 
             wl_free(&timed);
@@ -2446,16 +2617,19 @@ static void session_run_fast_tail(ws_session *s) {
         wl_init(&live_slice);
 
         merge_long_and_fast_tail(&s->last_long_words, &tail_tokens, slice_start_sec, slice_end_sec,
-                                 s->last_speaker_id, &merged);
+                                 spk, &merged);
         if (merged.len > 0) {
-            stamp_words_speaker(&merged, s->last_speaker_id);
             size_t lock_count =
                 s->confirmed_word_count < merged.len ? s->confirmed_word_count : merged.len;
             wl_clone_slice(&merged, 0, lock_count, &confirmed_slice);
             wl_clone_slice(&merged, lock_count, merged.len, &live_slice);
+            stamp_words_speaker(&live_slice, spk);
+            if (live_slice.len == 0 && confirmed_slice.len > 0) {
+                confirmed_slice.items[confirmed_slice.len - 1].speaker_id = spk;
+            }
             session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", fast_model_tier, false,
                                   wall_ms, slice_audio_sec);
-            session_log_verbose(s, "fast", fast_model_tier, s->last_speaker_id, false, 0.0f,
+            session_log_verbose(s, "fast", fast_model_tier, spk, false, 0.0f,
                                 wall_ms, slice_audio_sec, &sf_stats, &merged);
         }
 

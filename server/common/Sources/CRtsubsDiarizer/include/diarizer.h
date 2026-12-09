@@ -30,6 +30,18 @@ void rtsubs_diarizer_session_destroy(rtsubs_diarizer_session *s);
  * Optional out_sim receives best cosine similarity (may be NULL). */
 int rtsubs_diarizer_identify(rtsubs_diarizer_session *s, const float *pcm, size_t count, float *out_sim);
 
+/* Read-only speaker prediction for live/partial audio.
+ * Compares against confirmed centroids WITHOUT mutating centroids or registering
+ * new clusters, keeping live colors coherent with the finalized review pass.
+ * Returns current_speaker_id unless another confirmed speaker clearly wins by
+ * hysteresis margin, or an unmistakably new voice (>= 1.20s, far below threshold)
+ * previews the next ID (num_speakers) that identify() will assign on commit. */
+int rtsubs_diarizer_predict(rtsubs_diarizer_session *s,
+                            const float *pcm,
+                            size_t count,
+                            int current_speaker_id,
+                            float *out_sim);
+
 #ifdef __cplusplus
 }
 #endif

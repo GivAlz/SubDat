@@ -234,6 +234,10 @@ final class TranscriberSession {
     private let onQualityModeChange: ((String) -> Void)?
     private var diarizerSession: OpaquePointer?
     private var lastSpeakerId: Int = 0
+    private var liveSpeakerId = 0
+    private var pendingLiveSpeakerId: Int? = nil
+    private var pendingLiveSpeakerVotes = 0
+    private var lastLiveDiarSampleCount = 0
 
     private var config = SessionConfig()
 
@@ -766,15 +770,12 @@ final class TranscriberSession {
 
             let rawDeduped = stripCommittedOverlap(filteredWords)
             guard !rawDeduped.isEmpty else { return }
-            // Slower-review-only speaker schema: all live/unfinalized words inherit lastSpeakerId
-            // (zero mid-sentence color jumping and zero centroid mutation on partial clips).
-            let words = stampSpeaker(rawDeduped, speakerId: lastSpeakerId)
 
             // LocalAgreement-2: lock prefix words that matched previous long pass AND are >= 1.0 s behind live edge
-            let lcp = Self.longestCommonNormalizedPrefix(prevLongWords, words)
+            let lcp = Self.longestCommonNormalizedPrefix(prevLongWords, rawDeduped)
             let stableHorizon = endSec - 1.0 * rate
             var newConfirmed = 0
-            while newConfirmed < lcp && words[newConfirmed].end <= stableHorizon {
+            while newConfirmed < lcp && rawDeduped[newConfirmed].end <= stableHorizon {
                 newConfirmed += 1
             }
 
@@ -782,9 +783,9 @@ final class TranscriberSession {
             // commit the stable prefix and slide the window cleanly on the exact word-end boundary!
             let shouldSlide = forceSlide || (Double(longBuffer.count) / Double(Self.sampleRate) >= config.slideTriggerSec && newConfirmed >= 4)
             if shouldSlide {
-                let commitCount = chooseSlideCommitCount(words: words, confirmedCount: newConfirmed, windowEndSec: endSec)
-                if commitCount > 0 && commitCount < words.count {
-                    let cutSec = words[commitCount - 1].end
+                let commitCount = chooseSlideCommitCount(words: rawDeduped, confirmedCount: newConfirmed, windowEndSec: endSec)
+                if commitCount > 0 && commitCount < rawDeduped.count {
+                    let cutSec = rawDeduped[commitCount - 1].end
                     let cutAudioSec = (cutSec - startSec) / max(0.25, rate)
                     let cutOffsetSamples = max(
                         Self.sampleRate,
@@ -838,7 +839,7 @@ final class TranscriberSession {
                         }
                     } else {
                         let (committed, sim) = diarizeWords(
-                            Array(words[0..<commitCount]),
+                            Array(rawDeduped[0..<commitCount]),
                             audio: longBuffer,
                             windowStartSec: startSec
                         )
@@ -862,7 +863,8 @@ final class TranscriberSession {
                         rememberCommittedTail(committed)
                     }
 
-                    let remaining = stampSpeaker(Array(words[commitCount...]), speakerId: lastSpeakerId)
+                    syncLiveSpeakerToConfirmed()
+                    let remaining = stampSpeaker(Array(rawDeduped[commitCount...]), speakerId: lastSpeakerId)
 
                     // Slide longBuffer cleanly right at the committed word's end timestamp
                     longBuffer.removeFirst(cutOffsetSamples)
@@ -934,6 +936,7 @@ final class TranscriberSession {
                             rememberCommittedTail(deduped)
                         }
                     }
+                    syncLiveSpeakerToConfirmed()
                     longBuffer = tailSlice
                     windowStartSample += Int64(splitIdx)
                     utteranceId += 1
@@ -946,6 +949,7 @@ final class TranscriberSession {
                 }
             }
 
+            let words = predictWordsReadOnly(rawDeduped, audio: longBuffer, windowStartSec: startSec)
             confirmedWordCount = min(max(confirmedWordCount, newConfirmed), words.count)
             prevLongWords = words
             lastLongWords = words
@@ -1035,17 +1039,28 @@ final class TranscriberSession {
                                    modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, tailTokens.joined(separator: sep)))
             }
 
+            let spk = updateLiveSpeaker(audio: longBuffer)
+            let hasMultiSpeakerLong = lastLongWords.first.map { first in
+                lastLongWords.contains { $0.speakerId != first.speakerId }
+            } ?? false
+
             if tailStartOffset == 0 || lastLongWords.isEmpty {
                 // Full active utterance fits in the short chunk: progressive refinement in place!
                 let dedupedTokens = stripCommittedOverlapTokens(tailTokens)
                 guard !dedupedTokens.isEmpty else { return }
-                let timed = Self.synthesizeTimedWords(
+                var timed = Self.synthesizeTimedWords(
                     tokens: dedupedTokens,
                     startSec: startSec,
                     endSec: sliceEndSec,
-                    speakerId: lastSpeakerId
+                    speakerId: spk
                 )
                 let commonPrefix = Self.longestCommonNormalizedPrefix(lastLongWords, timed)
+                if hasMultiSpeakerLong && commonPrefix > 0 {
+                    for i in 0..<commonPrefix {
+                        let w = timed[i]
+                        timed[i] = TimedWord(text: w.text, start: w.start, end: w.end, speakerId: lastLongWords[i].speakerId)
+                    }
+                }
                 let lockCount = min(confirmedWordCount, commonPrefix)
                 emitSubtitle(
                     confirmedWords: Array(timed[0..<lockCount]),
@@ -1058,16 +1073,14 @@ final class TranscriberSession {
                 )
             } else {
                 // Merge the fresh short-chunk tail onto the better long-context transcript!
-                let merged = stampSpeaker(
-                    Self.mergeLongAndFastTail(
-                        longWords: lastLongWords,
-                        tailTokens: tailTokens,
-                        tailStartSec: sliceStartSec,
-                        tailEndSec: sliceEndSec,
-                        defaultSpeakerId: lastSpeakerId
-                    ),
-                    speakerId: lastSpeakerId
+                let rawMerged = Self.mergeLongAndFastTail(
+                    longWords: lastLongWords,
+                    tailTokens: tailTokens,
+                    tailStartSec: sliceStartSec,
+                    tailEndSec: sliceEndSec,
+                    defaultSpeakerId: spk
                 )
+                let merged = hasMultiSpeakerLong ? rawMerged : stampSpeaker(rawMerged, speakerId: spk)
                 guard !merged.isEmpty else { return }
                 let lockCount = min(confirmedWordCount, merged.count)
                 emitSubtitle(
@@ -1160,9 +1173,21 @@ final class TranscriberSession {
                            modelTier, spk, simStr, wallMs, s0, s1, filteredTag, fullText))
     }
 
-    // MARK: - Speaker diarization (finalized-review-only pass)
+    // MARK: - Speaker diarization (read-only live prediction + finalized authoritative review)
 
-    private static let minDiarizationSamples = 11200 // 0.70 s at 16 kHz
+    private static let minDiarizationSamples = 11200     // 0.70 s at 16 kHz (finalized identify)
+    private static let minLiveDiarSamples = 12800        // 0.80 s at 16 kHz (read-only live predict)
+    private static let liveDiarThrottleSamples = 9600    // ~600 ms at 16 kHz
+    private static let liveDiarTailSamples = 32000       // 2.00 s at 16 kHz
+    private static let liveDiarImmediateSamples = 24000  // 1.50 s at 16 kHz
+    private static let liveDiarImmediateSim: Float = 0.58
+
+    private func syncLiveSpeakerToConfirmed() {
+        liveSpeakerId = lastSpeakerId
+        pendingLiveSpeakerId = nil
+        pendingLiveSpeakerVotes = 0
+        lastLiveDiarSampleCount = 0
+    }
 
     private func stampSpeaker(_ words: [TimedWord], speakerId: Int) -> [TimedWord] {
         words.map { TimedWord(text: $0.text, start: $0.start, end: $0.end, speakerId: speakerId) }
@@ -1174,11 +1199,8 @@ final class TranscriberSession {
         return ".?!。？！".contains(last)
     }
 
-    private func diarizeWords(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> (words: [TimedWord], sim: Float?) {
-        guard let ds = diarizerSession, !words.isEmpty else { return (stampSpeaker(words, speakerId: lastSpeakerId), nil) }
-
-        let rate = max(0.25, effectivePlaybackRate)
-
+    private func partitionSpeakerTurns(_ words: [TimedWord], rate: Double) -> [Range<Int>] {
+        guard !words.isEmpty else { return [] }
         // Partition words into candidate speaker turns:
         // split where pause gap >= 0.35 s OR right after sentence-ending punctuation (. ? !)
         // when the preceding turn duration is >= 0.85 s.
@@ -1193,6 +1215,118 @@ final class TranscriberSession {
             }
         }
         turns.append(turnStart..<words.count)
+        return turns
+    }
+
+    private func updateLiveSpeaker(audio: [Float]) -> Int {
+        guard let ds = diarizerSession, audio.count >= Self.minLiveDiarSamples else {
+            return liveSpeakerId
+        }
+        if lastLiveDiarSampleCount != 0 &&
+            audio.count >= lastLiveDiarSampleCount &&
+            (audio.count - lastLiveDiarSampleCount) < Self.liveDiarThrottleSamples
+        {
+            return liveSpeakerId
+        }
+        lastLiveDiarSampleCount = audio.count
+
+        let len = min(audio.count, Self.liveDiarTailSamples)
+        let startIdx = audio.count - len
+        var sim: Float = 0
+        let predicted = audio.withUnsafeBufferPointer { buf -> Int in
+            guard let base = buf.baseAddress else { return liveSpeakerId }
+            return Int(rtsubs_diarizer_predict(ds, base.advanced(by: startIdx), len, Int32(liveSpeakerId), &sim))
+        }
+
+        let oldSpeakerId = liveSpeakerId
+        if predicted == liveSpeakerId {
+            pendingLiveSpeakerId = nil
+            pendingLiveSpeakerVotes = 0
+        } else if audio.count >= Self.liveDiarImmediateSamples && sim >= Self.liveDiarImmediateSim {
+            liveSpeakerId = predicted
+            pendingLiveSpeakerId = nil
+            pendingLiveSpeakerVotes = 0
+        } else if pendingLiveSpeakerId == predicted {
+            pendingLiveSpeakerVotes += 1
+            if pendingLiveSpeakerVotes >= 2 {
+                liveSpeakerId = predicted
+                pendingLiveSpeakerId = nil
+                pendingLiveSpeakerVotes = 0
+            }
+        } else {
+            pendingLiveSpeakerId = predicted
+            pendingLiveSpeakerVotes = 1
+        }
+
+        if verbose && liveSpeakerId != oldSpeakerId {
+            stderrPrint(String(format: "[rtsubs-mac] [live-diar] spk=%d->%d sim=%.2f audio=%.1fs",
+                               oldSpeakerId, liveSpeakerId, sim, Double(audio.count) / Double(Self.sampleRate)))
+        }
+        return liveSpeakerId
+    }
+
+    private func predictWordsReadOnly(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> [TimedWord] {
+        guard !words.isEmpty else { return [] }
+        guard let ds = diarizerSession else { return stampSpeaker(words, speakerId: liveSpeakerId) }
+
+        let rate = max(0.25, effectivePlaybackRate)
+        let turns = partitionSpeakerTurns(words, rate: rate)
+
+        if turns.count <= 1 {
+            let spk = updateLiveSpeaker(audio: audio)
+            return stampSpeaker(words, speakerId: spk)
+        }
+
+        var currentSpeakerId = lastSpeakerId
+        var lastSim: Float = 0
+        var stamped: [TimedWord] = []
+        stamped.reserveCapacity(words.count)
+
+        for range in turns {
+            let turnStartSec = words[range.lowerBound].start
+            let turnEndSec = words[range.upperBound - 1].end
+            let relStartSec = (turnStartSec - windowStartSec) / rate
+            let relEndSec = (turnEndSec - windowStartSec) / rate
+            let sampleStart = max(0, min(audio.count, Int(relStartSec * Double(Self.sampleRate))))
+            let sampleEnd = max(sampleStart, min(audio.count, Int(relEndSec * Double(Self.sampleRate))))
+            let sampleCount = sampleEnd - sampleStart
+
+            let speakerId: Int
+            if sampleCount >= Self.minLiveDiarSamples {
+                var outSim: Float = 0
+                speakerId = audio.withUnsafeBufferPointer { buf -> Int in
+                    guard let base = buf.baseAddress else { return currentSpeakerId }
+                    return Int(rtsubs_diarizer_predict(ds, base.advanced(by: sampleStart), sampleCount, Int32(currentSpeakerId), &outSim))
+                }
+                currentSpeakerId = speakerId
+                lastSim = outSim
+            } else {
+                speakerId = currentSpeakerId
+            }
+
+            for idx in range {
+                let w = words[idx]
+                stamped.append(TimedWord(text: w.text, start: w.start, end: w.end, speakerId: speakerId))
+            }
+        }
+
+        let oldLive = liveSpeakerId
+        liveSpeakerId = currentSpeakerId
+        pendingLiveSpeakerId = nil
+        pendingLiveSpeakerVotes = 0
+        lastLiveDiarSampleCount = audio.count
+        if verbose && liveSpeakerId != oldLive {
+            stderrPrint(String(format: "[rtsubs-mac] [live-diar] spk=%d->%d sim=%.2f audio=%.1fs",
+                               oldLive, liveSpeakerId, lastSim, Double(audio.count) / Double(Self.sampleRate)))
+        }
+        return stamped
+    }
+
+    private func diarizeWords(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> (words: [TimedWord], sim: Float?) {
+        guard let ds = diarizerSession, !words.isEmpty else { return (stampSpeaker(words, speakerId: lastSpeakerId), nil) }
+
+        let rate = max(0.25, effectivePlaybackRate)
+        let turns = partitionSpeakerTurns(words, rate: rate)
 
         var currentSpeakerId = lastSpeakerId
         var lastSim: Float?
@@ -1228,6 +1362,7 @@ final class TranscriberSession {
         }
 
         lastSpeakerId = currentSpeakerId
+        syncLiveSpeakerToConfirmed()
         return (stamped, lastSim)
     }
 
@@ -1528,6 +1663,7 @@ final class TranscriberSession {
             }
             resetAdaptiveVad()
         }
+        syncLiveSpeakerToConfirmed()
     }
 
     private func sendError(_ message: String) {

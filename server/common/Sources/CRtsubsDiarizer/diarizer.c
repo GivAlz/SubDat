@@ -1019,3 +1019,88 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
     }
     return assigned;
 }
+
+int rtsubs_diarizer_predict(rtsubs_diarizer_session *s,
+                            const float *pcm,
+                            size_t count,
+                            int current_speaker_id,
+                            float *out_sim) {
+    const size_t min_predict_samples = 12800u;     /* 0.80 s at 16 kHz */
+    const size_t min_preview_new_samples = 19200u; /* 1.20 s at 16 kHz */
+
+    if (!s || !s->diarizer || !pcm || count < min_predict_samples) {
+        if (out_sim) *out_sim = 0.0f;
+        return current_speaker_id >= 0 ? current_speaker_id : 0;
+    }
+
+    pthread_mutex_lock(&s->mutex);
+    int n_spk = s->num_speakers;
+    pthread_mutex_unlock(&s->mutex);
+
+    if (n_spk <= 0) {
+        if (out_sim) *out_sim = 0.0f;
+        return current_speaker_id >= 0 ? current_speaker_id : 0;
+    }
+
+    float emb[RTSUBS_MAX_EMB_DIM];
+    int emb_dim = 0;
+    int ok = 0;
+
+    if (s->diarizer->use_ort) {
+        ok = compute_embedding_ort(s->diarizer, pcm, count, emb, &emb_dim);
+    } else {
+        ok = compute_embedding_fallback(s->diarizer, pcm, count, emb, &emb_dim);
+    }
+
+    if (!ok || emb_dim <= 0) {
+        if (out_sim) *out_sim = 0.0f;
+        return current_speaker_id >= 0 ? current_speaker_id : 0;
+    }
+
+    pthread_mutex_lock(&s->mutex);
+    if (s->num_speakers <= 0) {
+        pthread_mutex_unlock(&s->mutex);
+        if (out_sim) *out_sim = 0.0f;
+        return current_speaker_id >= 0 ? current_speaker_id : 0;
+    }
+
+    int dim = emb_dim < s->emb_dim ? emb_dim : s->emb_dim;
+    int best_id = 0;
+    float best_sim = -2.0f;
+    float current_sim = -2.0f;
+
+    for (int i = 0; i < s->num_speakers; ++i) {
+        float sim = dot_product(s->centroids[i], emb, dim);
+        if (sim > best_sim) {
+            best_sim = sim;
+            best_id = i;
+        }
+        if (i == current_speaker_id) {
+            current_sim = sim;
+        }
+    }
+
+    int predicted = current_speaker_id >= 0 ? current_speaker_id : s->last_speaker_id;
+
+    /* 1. Clear switch to another confirmed speaker (hysteresis prevents flicker) */
+    if (best_id != predicted &&
+        best_sim >= s->sim_threshold + 0.04f &&
+        (current_sim < -1.5f || best_sim >= current_sim + 0.12f)) {
+        predicted = best_id;
+    } else if (best_id == predicted && best_sim >= s->sim_threshold) {
+        predicted = best_id;
+    } else if (count >= min_preview_new_samples &&
+               s->num_speakers < s->max_speakers &&
+               best_sim < s->sim_threshold - 0.14f) {
+        /* 2. Unmistakably new unseen speaker: preview the exact next ID (num_speakers)
+         *    that identify() will register on commit, without mutating centroids yet. */
+        predicted = s->num_speakers;
+    }
+
+    pthread_mutex_unlock(&s->mutex);
+
+    if (out_sim) {
+        *out_sim = best_sim;
+    }
+    return predicted;
+}
