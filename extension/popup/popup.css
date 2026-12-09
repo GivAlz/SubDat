@@ -153,6 +153,15 @@
     color: var(--muted);
   }
 
+  .pill-cache {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+    color: var(--accent);
+    font-size: 10px;
+    padding-block: 2px;
+    padding-inline: 7px;
+  }
+
   .main {
     display: flex;
     flex-direction: column;
@@ -234,6 +243,27 @@
     font-size: 11px;
     min-inline-size: 44px;
     text-align: end;
+  }
+
+  .media-cache-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .media-cache-info {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   .status-banner {
@@ -318,8 +348,13 @@
   }
 
   .secondary-btn:hover,
-  .ghost-btn:hover {
+  .ghost-btn:hover:not(:disabled) {
     border-color: var(--accent);
+  }
+
+  .ghost-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .transcript-header {

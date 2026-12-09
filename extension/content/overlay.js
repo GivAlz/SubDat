@@ -23,6 +23,11 @@
   const AUTO_CLEAR_MS = 4000;
   const MIN_SENTENCE_BREAK_CHARS = 22;
   const MAX_ANNOUNCED_IDS = 120;
+  const MEDIA_SYNC_THROTTLE_MS = 1000;
+  const CACHE_EVAL_THROTTLE_MS = 120;
+  const VIDEO_WATCHDOG_MS = 1000;
+  const MUTATION_DEBOUNCE_MS = 250;
+  const RANGE_TOLERANCE_SEC = 0.25;
 
   const SPEAKER_PALETTE = [
     '#FFFFFF',
@@ -53,7 +58,16 @@
     },
     position: null, // { x, y } once user drags
     rafPending: false,
-    autoClearTimer: null
+    autoClearTimer: null,
+    // Video time sync & cached replay state
+    mediaKey: null,
+    lastUrl: window.location.href,
+    usingCache: false,
+    cachedCues: [],
+    coveredRanges: [],
+    replayableRanges: [],
+    cachedDisplaySegments: [],
+    cachedRenderKey: ''
   };
 
   let hostEl = null;
@@ -63,6 +77,402 @@
   let liveRegionEl = null;
   let statusBadgeEl = null;
   let latencyEl = null;
+
+  let boundVideo = null;
+  let videoEventHandlers = null;
+  let domObserver = null;
+  let mutationTimer = null;
+  let watchdogTimer = null;
+  let lastMediaSyncAt = 0;
+  let lastCacheEvalAt = 0;
+
+  async function sendRuntimeMessage(message) {
+    try {
+      await chrome.runtime.sendMessage(message);
+    } catch {
+      // Ignore when service worker is unavailable or restarting
+    }
+  }
+
+  function cloneRanges(ranges) {
+    if (!Array.isArray(ranges)) return [];
+    const out = [];
+    for (const r of ranges) {
+      if (Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1])) {
+        out.push([r[0], r[1]]);
+      }
+    }
+    return out;
+  }
+
+  function isTimeInRanges(t, ranges, tolerance = RANGE_TOLERANCE_SEC) {
+    if (!Number.isFinite(t) || !Array.isArray(ranges) || ranges.length === 0) return false;
+    for (let i = 0; i < ranges.length; i += 1) {
+      const start = ranges[i][0];
+      const end = ranges[i][1];
+      if (t >= start - tolerance && t <= end + tolerance) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findActiveVideo() {
+    const videos = Array.from(document.querySelectorAll('video')).filter((v) => v.isConnected);
+    if (videos.length === 0) return null;
+
+    let bestPlaying = null;
+    let bestPlayingArea = -1;
+    let bestVisible = null;
+    let bestVisibleArea = 0;
+
+    for (const v of videos) {
+      const rect = v.getBoundingClientRect();
+      const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+      const isPlaying = !v.paused && v.readyState >= 2;
+
+      if (isPlaying) {
+        if (!bestPlaying || area > bestPlayingArea) {
+          bestPlaying = v;
+          bestPlayingArea = area;
+        }
+      }
+
+      if (rect.width > 0 && rect.height > 0 && area > bestVisibleArea) {
+        bestVisible = v;
+        bestVisibleArea = area;
+      }
+    }
+
+    return bestPlaying || bestVisible;
+  }
+
+  function deriveMediaKey(urlString = window.location.href, hasVideo = Boolean(boundVideo || findActiveVideo())) {
+    if (!hasVideo) return null;
+    let url;
+    try {
+      url = new URL(urlString);
+    } catch {
+      return null;
+    }
+
+    const host = url.hostname.toLowerCase().replace(/^www\./, '');
+    const pathname = url.pathname || '/';
+
+    if (host === 'netflix.com' || host.endsWith('.netflix.com')) {
+      const match = pathname.match(/\/watch\/(\d+)/);
+      if (match) return `netflix:${match[1]}`;
+    }
+
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      if (pathname === '/watch' || pathname.startsWith('/watch/')) {
+        const videoId = url.searchParams.get('v');
+        if (videoId) return `youtube:${videoId}`;
+      }
+      const shortsMatch = pathname.match(/^\/shorts\/([^/?#]+)/);
+      if (shortsMatch) return `youtube:${shortsMatch[1]}`;
+    }
+
+    if (host === 'youtu.be') {
+      const idMatch = pathname.match(/^\/([^/?#]+)/);
+      if (idMatch) return `youtube:${idMatch[1]}`;
+    }
+
+    return `web:${url.hostname}${pathname}`;
+  }
+
+  function findActiveCachedCues(t) {
+    if (!Number.isFinite(t) || state.cachedCues.length === 0) return [];
+    const strictMatches = [];
+    const tailMatches = [];
+
+    for (let i = 0; i < state.cachedCues.length; i += 1) {
+      const cue = state.cachedCues[i];
+      if (!cue || !Number.isFinite(cue.startSec) || !Number.isFinite(cue.endSec)) continue;
+      if (cue.startSec > t + 0.05) break;
+      if (cue.endSec >= t - 0.1) {
+        strictMatches.push(cue);
+      } else if (cue.endSec >= t - 0.25) {
+        tailMatches.push(cue);
+      }
+    }
+
+    if (strictMatches.length > 0) {
+      return strictMatches.slice(-2);
+    }
+    if (tailMatches.length > 0) {
+      return tailMatches.slice(-1);
+    }
+    return [];
+  }
+
+  function sendMediaSync(video, force = false) {
+    if (!video || !video.isConnected) return;
+    const now = performance.now();
+    if (!force && now - lastMediaSyncAt < MEDIA_SYNC_THROTTLE_MS) return;
+    lastMediaSyncAt = now;
+
+    const mediaKey = deriveMediaKey(window.location.href, true);
+    state.mediaKey = mediaKey;
+    const duration = Number.isFinite(video.duration) ? video.duration : null;
+
+    sendRuntimeMessage({
+      type: 'MEDIA_SYNC',
+      mediaKey,
+      currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+      paused: Boolean(video.paused),
+      playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
+      duration
+    });
+  }
+
+  function setUsingCache(nextUsingCache, video) {
+    const normalized = Boolean(nextUsingCache);
+    if (state.usingCache === normalized) return;
+
+    state.usingCache = normalized;
+    if (normalized) {
+      state.finals = [];
+      state.live = null;
+      state.lastRenderedSpeakerId = null;
+      clearAutoClearTimer();
+      sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: true });
+    } else {
+      state.cachedDisplaySegments = [];
+      state.cachedRenderKey = '';
+      state.lastRenderedSpeakerId = null;
+      sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: false });
+      if (video && video.isConnected) {
+        sendMediaSync(video, true);
+      }
+    }
+    scheduleRender();
+  }
+
+  function evaluateCachePlayback(video, force = false) {
+    if (!video || !video.isConnected) {
+      if (state.usingCache) {
+        setUsingCache(false, null);
+      }
+      return;
+    }
+
+    const now = performance.now();
+    if (!force && now - lastCacheEvalAt < CACHE_EVAL_THROTTLE_MS) return;
+    lastCacheEvalAt = now;
+
+    const t = video.currentTime;
+    const shouldUseCache =
+      state.cachedCues.length > 0 &&
+      Number.isFinite(t) &&
+      isTimeInRanges(t, state.replayableRanges, RANGE_TOLERANCE_SEC);
+
+    if (!shouldUseCache) {
+      if (state.usingCache) {
+        setUsingCache(false, video);
+      }
+      return;
+    }
+
+    const wasUsingCache = state.usingCache;
+    if (!wasUsingCache) {
+      setUsingCache(true, video);
+    }
+
+    const matchedCues = findActiveCachedCues(t);
+    const renderKey = matchedCues
+      .map((c) => `${c.startSec.toFixed(2)}:${c.endSec.toFixed(2)}:${c.speakerId ?? 0}:${c.text}`)
+      .join('|');
+
+    if (renderKey !== state.cachedRenderKey || !wasUsingCache) {
+      state.cachedRenderKey = renderKey;
+      state.cachedDisplaySegments = matchedCues.map((c) => normalizeSegment({ ...c, isFinal: true }));
+      if (state.cachedDisplaySegments.length > 0) {
+        state.hasReceivedSubtitle = true;
+      }
+      scheduleRender();
+    }
+  }
+
+  function resetMediaCacheState() {
+    state.cachedCues = [];
+    state.coveredRanges = [];
+    state.replayableRanges = [];
+    state.cachedDisplaySegments = [];
+    state.cachedRenderKey = '';
+    if (state.usingCache) {
+      state.usingCache = false;
+      sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: false });
+    }
+  }
+
+  function detachVideo() {
+    if (boundVideo && videoEventHandlers) {
+      boundVideo.removeEventListener('play', videoEventHandlers.onPlay);
+      boundVideo.removeEventListener('pause', videoEventHandlers.onPause);
+      boundVideo.removeEventListener('seeked', videoEventHandlers.onSeeked);
+      boundVideo.removeEventListener('ratechange', videoEventHandlers.onRateChange);
+      boundVideo.removeEventListener('timeupdate', videoEventHandlers.onTimeUpdate);
+    }
+    boundVideo = null;
+    videoEventHandlers = null;
+  }
+
+  function attachVideo(video) {
+    if (boundVideo === video) return;
+    detachVideo();
+    if (!video) return;
+
+    boundVideo = video;
+    const handlers = {
+      onPlay: () => {
+        if (!state.visible || boundVideo !== video) return;
+        sendMediaSync(video, true);
+        if (state.usingCache) {
+          evaluateCachePlayback(video, true);
+        } else if (state.finals.length > 0 || state.live !== null) {
+          resetAutoClearTimer();
+        }
+      },
+      onPause: () => {
+        if (!state.visible || boundVideo !== video) return;
+        sendMediaSync(video, true);
+        clearAutoClearTimer();
+      },
+      onRateChange: () => {
+        if (!state.visible || boundVideo !== video) return;
+        sendMediaSync(video, true);
+      },
+      onSeeked: () => {
+        if (!state.visible || boundVideo !== video) return;
+        state.finals = [];
+        state.live = null;
+        state.lastRenderedSpeakerId = null;
+        clearAutoClearTimer();
+        state.replayableRanges = cloneRanges(state.coveredRanges);
+
+        const mediaKey = deriveMediaKey(window.location.href, true);
+        state.mediaKey = mediaKey;
+        sendRuntimeMessage({
+          type: 'MEDIA_SEEK',
+          mediaKey,
+          currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0
+        });
+
+        evaluateCachePlayback(video, true);
+        scheduleRender();
+      },
+      onTimeUpdate: () => {
+        if (!state.visible || boundVideo !== video) return;
+        if (!video.paused) {
+          sendMediaSync(video, false);
+        }
+        evaluateCachePlayback(video, false);
+      }
+    };
+
+    videoEventHandlers = handlers;
+    video.addEventListener('play', handlers.onPlay);
+    video.addEventListener('pause', handlers.onPause);
+    video.addEventListener('seeked', handlers.onSeeked);
+    video.addEventListener('ratechange', handlers.onRateChange);
+    video.addEventListener('timeupdate', handlers.onTimeUpdate);
+
+    sendMediaSync(video, true);
+    evaluateCachePlayback(video, true);
+  }
+
+  function checkVideoAttachment() {
+    if (!state.visible) return;
+
+    const currentUrl = window.location.href;
+    const urlChanged = currentUrl !== state.lastUrl;
+    state.lastUrl = currentUrl;
+
+    const activeVideo = findActiveVideo();
+    if (!activeVideo) {
+      if (boundVideo || state.mediaKey) {
+        detachVideo();
+        resetMediaCacheState();
+        state.mediaKey = null;
+        sendRuntimeMessage({
+          type: 'MEDIA_SYNC',
+          mediaKey: null,
+          currentTime: null,
+          paused: true,
+          playbackRate: 1,
+          duration: null
+        });
+      }
+      return;
+    }
+
+    const nextMediaKey = deriveMediaKey(currentUrl, true);
+    const mediaKeyChanged = nextMediaKey !== state.mediaKey;
+
+    if (boundVideo !== activeVideo) {
+      if (mediaKeyChanged) {
+        resetMediaCacheState();
+        state.finals = [];
+        state.live = null;
+        state.lastRenderedSpeakerId = null;
+        clearAutoClearTimer();
+      }
+      state.mediaKey = nextMediaKey;
+      attachVideo(activeVideo);
+      return;
+    }
+
+    if (urlChanged || mediaKeyChanged) {
+      resetMediaCacheState();
+      state.finals = [];
+      state.live = null;
+      state.lastRenderedSpeakerId = null;
+      clearAutoClearTimer();
+      state.mediaKey = nextMediaKey;
+      sendMediaSync(activeVideo, true);
+      scheduleRender();
+    }
+  }
+
+  function startVideoMonitoring() {
+    if (!domObserver && typeof MutationObserver === 'function' && document.documentElement) {
+      domObserver = new MutationObserver(() => {
+        if (!state.visible || mutationTimer) return;
+        mutationTimer = setTimeout(() => {
+          mutationTimer = null;
+          checkVideoAttachment();
+        }, MUTATION_DEBOUNCE_MS);
+      });
+      domObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
+
+    if (!watchdogTimer) {
+      watchdogTimer = setInterval(() => {
+        checkVideoAttachment();
+      }, VIDEO_WATCHDOG_MS);
+    }
+
+    checkVideoAttachment();
+  }
+
+  function stopVideoMonitoring() {
+    if (domObserver) {
+      domObserver.disconnect();
+      domObserver = null;
+    }
+    if (mutationTimer) {
+      clearTimeout(mutationTimer);
+      mutationTimer = null;
+    }
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    detachVideo();
+    resetMediaCacheState();
+    state.mediaKey = null;
+  }
 
   function clampMaxLines(value) {
     const num = Number(value);
@@ -481,19 +891,25 @@
   }
 
   function computeDisplayLines() {
-    const now = Date.now();
-    // Prune stale finalized utterances while keeping the most recent window
-    state.finals = state.finals
-      .filter((seg) => now - seg.updatedAt <= FINAL_MAX_AGE_MS)
-      .slice(-MAX_FINAL_ITEMS);
+    let segments;
 
-    const segments = [];
-    for (const seg of state.finals) {
-      if (state.live && seg.id === state.live.id) continue;
-      segments.push(seg);
-    }
-    if (state.live) {
-      segments.push(state.live);
+    if (state.usingCache) {
+      segments = state.cachedDisplaySegments;
+    } else {
+      const now = Date.now();
+      // Prune stale finalized utterances while keeping the most recent window
+      state.finals = state.finals
+        .filter((seg) => now - seg.updatedAt <= FINAL_MAX_AGE_MS)
+        .slice(-MAX_FINAL_ITEMS);
+
+      segments = [];
+      for (const seg of state.finals) {
+        if (state.live && seg.id === state.live.id) continue;
+        segments.push(seg);
+      }
+      if (state.live) {
+        segments.push(state.live);
+      }
     }
 
     if (segments.length === 0) {
@@ -862,8 +1278,12 @@
 
   function resetAutoClearTimer() {
     clearAutoClearTimer();
+    if (state.usingCache || (boundVideo && boundVideo.paused)) {
+      return;
+    }
     state.autoClearTimer = setTimeout(() => {
       state.autoClearTimer = null;
+      if (state.usingCache || (boundVideo && boundVideo.paused)) return;
       if (state.finals.length > 0 || state.live !== null) {
         state.finals = [];
         state.live = null;
@@ -927,9 +1347,12 @@
       dot.classList.add('is-warn');
     }
 
-    const label = state.backendLabel ? `RTSubs · ${state.backendLabel}` : 'RTSubs';
-    statusBadgeEl.textContent = label;
-    latencyEl.textContent = state.latencyMs != null ? `${Math.round(state.latencyMs)} ms` : '';
+    const labelParts = ['RTSubs'];
+    if (state.backendLabel) labelParts.push(state.backendLabel);
+    if (state.usingCache) labelParts.push('Cached');
+    statusBadgeEl.textContent = labelParts.join(' · ');
+    latencyEl.textContent =
+      !state.usingCache && state.latencyMs != null ? `${Math.round(state.latencyMs)} ms` : '';
 
     flushAnnouncements();
 
@@ -937,6 +1360,7 @@
     const hasSubtitles = visibleLines.length > 0;
 
     const showInitialWaitingState =
+      !state.usingCache &&
       !hasSubtitles &&
       (!state.hasReceivedSubtitle ||
         state.status === 'connecting' ||
@@ -1033,6 +1457,7 @@
           state.hasReceivedSubtitle = false;
         }
       }
+      startVideoMonitoring();
       scheduleRender();
       sendResponse({ ok: true });
       return;
@@ -1045,12 +1470,46 @@
       if (message.backendInfo?.backend) {
         state.backendLabel = `${message.backendInfo.backend} (${message.backendInfo.engine || 'local'})`;
       }
+      startVideoMonitoring();
       scheduleRender();
       sendResponse({ ok: true });
       return;
     }
 
+    if (message.type === 'CACHE_LOADED') {
+      if (message.mediaKey && state.mediaKey && message.mediaKey !== state.mediaKey) {
+        sendResponse({ ok: true });
+        return;
+      }
+      state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
+      state.coveredRanges = cloneRanges(message.coveredRanges);
+      state.replayableRanges = cloneRanges(message.coveredRanges);
+      state.cachedRenderKey = '';
+      if (boundVideo && boundVideo.isConnected) {
+        evaluateCachePlayback(boundVideo, true);
+      } else if (state.usingCache) {
+        setUsingCache(false, null);
+      }
+      scheduleRender();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === 'CACHE_UPDATED') {
+      state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
+      state.coveredRanges = cloneRanges(message.coveredRanges);
+      if (state.usingCache && boundVideo && boundVideo.isConnected) {
+        evaluateCachePlayback(boundVideo, true);
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (message.type === 'SUBTITLE_UPDATE' && message.subtitle) {
+      if (state.usingCache) {
+        sendResponse({ ok: true });
+        return;
+      }
       const sub = message.subtitle;
       const seg = normalizeSegment(sub);
       const fullText = segmentFullText(seg);
@@ -1098,6 +1557,8 @@
     if (message.type === 'OVERLAY_CLEAR') {
       state.finals = [];
       state.live = null;
+      state.cachedDisplaySegments = [];
+      state.cachedRenderKey = '';
       state.lastRenderedSpeakerId = null;
       state.announcedFinalIds.clear();
       state.pendingAnnouncements = [];
@@ -1116,6 +1577,7 @@
       state.announcedFinalIds.clear();
       state.pendingAnnouncements = [];
       clearAutoClearTimer();
+      stopVideoMonitoring();
       scheduleRender();
       sendResponse({ ok: true });
     }

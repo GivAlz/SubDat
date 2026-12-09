@@ -14,7 +14,7 @@ const SPEAKER_COLORS = [
   '#C4B5FD'
 ];
 
-const MAX_TRANSCRIPT_ITEMS = 2000;
+const MAX_TRANSCRIPT_ITEMS = 5000;
 const SRT_MAX_LINES = 2;
 const SRT_MAX_CHARS_PER_LINE = 42;
 const SRT_MAX_CUE_DURATION_SEC = 6.0;
@@ -29,6 +29,9 @@ const els = {
   liveMeterRow: document.getElementById('live-meter-row'),
   meterFill: document.getElementById('meter-fill'),
   latencyChip: document.getElementById('latency-chip'),
+  mediaCacheStrip: document.getElementById('media-cache-strip'),
+  mediaCacheInfo: document.getElementById('media-cache-info'),
+  cachedReplayPill: document.getElementById('cached-replay-pill'),
   statusBanner: document.getElementById('status-banner'),
   errorBanner: document.getElementById('error-banner'),
   languageSelect: document.getElementById('language-select'),
@@ -43,6 +46,7 @@ const els = {
   copyBtn: document.getElementById('copy-btn'),
   downloadSrtBtn: document.getElementById('download-srt-btn'),
   downloadBtn: document.getElementById('download-btn'),
+  clearCacheBtn: document.getElementById('clear-cache-btn'),
   clearBtn: document.getElementById('clear-btn'),
   backendMeta: document.getElementById('backend-meta')
 };
@@ -115,12 +119,33 @@ function renderSession() {
   if (isCapturing) {
     const pct = Math.min(100, Math.round((session.audioRms || 0) * 650));
     els.meterFill.style.inlineSize = `${pct}%`;
-    if (session.lastSubtitle?.latencyMs != null) {
+    if (session.usingCache) {
+      els.latencyChip.textContent = '0 ms';
+    } else if (session.lastSubtitle?.latencyMs != null) {
       els.latencyChip.textContent = `${Math.round(session.lastSubtitle.latencyMs)} ms`;
     } else {
       els.latencyChip.textContent = '';
     }
   }
+
+  const hasMediaSync = Boolean(session.activeMediaKey);
+  els.mediaCacheStrip.hidden = !hasMediaSync;
+  if (hasMediaSync) {
+    const lang = (currentState.settings?.language || 'auto').toLowerCase();
+    const cachedCount = Number.isFinite(session.cachedCueCount) ? session.cachedCueCount : 0;
+    const label = `${session.activeMediaKey} · ${lang} · ${cachedCount} cached`;
+    els.mediaCacheInfo.textContent = label;
+    els.mediaCacheInfo.title = label;
+    els.cachedReplayPill.hidden = !session.usingCache;
+  } else {
+    els.mediaCacheInfo.textContent = '';
+    els.mediaCacheInfo.title = '';
+    els.cachedReplayPill.hidden = true;
+  }
+
+  const canClearCache = Boolean(session.activeMediaKey && session.cachedCueCount > 0);
+  els.clearCacheBtn.hidden = !canClearCache;
+  els.clearCacheBtn.disabled = !canClearCache;
 
   if (isCapturing) {
     const tabLabel = session.activeTabTitle ? ` "${session.activeTabTitle}"` : ' active tab';
@@ -305,6 +330,7 @@ async function saveSetting(patch) {
   });
   if (resp?.ok) {
     currentState.settings = resp.settings;
+    renderSession();
   }
 }
 
@@ -377,10 +403,26 @@ function formatSrtTimestamp(sec) {
 }
 
 function collectTimedWords(transcript) {
+  const ordered = (transcript || [])
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      const aStart = typeof a.item?.startSec === 'number' && Number.isFinite(a.item.startSec)
+        ? a.item.startSec
+        : null;
+      const bStart = typeof b.item?.startSec === 'number' && Number.isFinite(b.item.startSec)
+        ? b.item.startSec
+        : null;
+      if (aStart !== null && bStart !== null && aStart !== bStart) {
+        return aStart - bStart;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+
   const timedWords = [];
   let cursorSec = 0;
 
-  for (const item of transcript || []) {
+  for (const item of ordered) {
     if (!item || item.isFinal === false) continue;
     const defaultSpeakerId = Number.isInteger(item.speakerId) ? item.speakerId : 0;
 
@@ -630,6 +672,26 @@ function buildSrt(transcript) {
     .join('\n\n');
 }
 
+function buildSrtFilename(mediaKey, language) {
+  if (typeof mediaKey === 'string' && mediaKey.trim()) {
+    const safeKey = mediaKey
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 80);
+    const safeLang = (language || 'auto')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-|-$/g, '') || 'auto';
+    if (safeKey) {
+      return `rtsubs-${safeKey}-${safeLang}.srt`;
+    }
+  }
+  return `rtsubs-${new Date().toISOString().replace(/[:.]/g, '-')}.srt`;
+}
+
 function wireEvents() {
   els.toggleBtn.addEventListener('click', () => {
     handleToggleCapture();
@@ -690,7 +752,10 @@ function wireEvents() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `rtsubs-${new Date().toISOString().replace(/[:.]/g, '-')}.srt`;
+    a.download = buildSrtFilename(
+      currentState.session?.activeMediaKey,
+      currentState.settings?.language
+    );
     a.click();
     URL.revokeObjectURL(url);
   });
@@ -705,6 +770,12 @@ function wireEvents() {
     a.download = `rtsubs-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
     a.click();
     URL.revokeObjectURL(url);
+  });
+
+  els.clearCacheBtn.addEventListener('click', async () => {
+    els.clearCacheBtn.disabled = true;
+    await chrome.runtime.sendMessage({ type: 'CLEAR_TITLE_CACHE' });
+    await refreshState();
   });
 
   els.clearBtn.addEventListener('click', async () => {
