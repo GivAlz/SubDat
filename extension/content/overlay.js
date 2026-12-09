@@ -3,13 +3,35 @@
  * Runs inside an isolated Shadow DOM with Popover API top-layer support so
  * subtitles stay visible even over fullscreen videos, and batches visual DOM
  * updates via requestAnimationFrame.
+ *
+ * Broadcast-style rolling caption renderer:
+ * - Enforces a strict visible line budget (maxLines) by taking the LAST N
+ *   wrapped lines so old text rolls off the top and newest words are never clipped.
+ * - Splits runs on speaker changes, applies high-contrast speaker colors, and
+ *   prefixes multi-speaker turns with standard dialogue dashes ("- ").
+ * - Renders confirmed words at full opacity and fast-edge live words at 0.78.
+ * - Auto-clears the on-screen caption box after 4000 ms of quiet scenes without
+ *   affecting the saved session transcript.
  */
 (() => {
   if (window.__rtsubsOverlayInstalled) return;
   window.__rtsubsOverlayInstalled = true;
 
   const HOST_ID = 'rtsubs-overlay-host';
-  const MAX_FINAL_ITEMS = 6;
+  const MAX_FINAL_ITEMS = 4;
+  const FINAL_MAX_AGE_MS = 10000;
+  const AUTO_CLEAR_MS = 4000;
+  const MIN_SENTENCE_BREAK_CHARS = 22;
+  const MAX_ANNOUNCED_IDS = 120;
+
+  const SPEAKER_PALETTE = [
+    '#FFFFFF',
+    '#FDE047',
+    '#67E8F9',
+    '#FDA4AF',
+    '#86EFAC',
+    '#C4B5FD'
+  ];
 
   const state = {
     visible: false,
@@ -17,16 +39,21 @@
     statusMessage: '',
     backendLabel: '',
     latencyMs: null,
-    finals: [], // [{ id, text }]
-    partial: null, // { id, text } | null
+    hasReceivedSubtitle: false,
+    finals: [], // [{ id, speakerId, confirmedText, liveText, words, isFinal, updatedAt }]
+    live: null, // { id, speakerId, confirmedText, liveText, words, isFinal, updatedAt } | null
+    lastRenderedSpeakerId: null,
+    announcedFinalIds: new Set(),
+    pendingAnnouncements: [],
     settings: {
       fontSize: 22,
-      maxLines: 3,
+      maxLines: 2,
+      maxCharsPerLine: 42,
       overlayOpacity: 0.82
     },
     position: null, // { x, y } once user drags
     rafPending: false,
-    idleFadeTimer: null
+    autoClearTimer: null
   };
 
   let hostEl = null;
@@ -36,6 +63,463 @@
   let liveRegionEl = null;
   let statusBadgeEl = null;
   let latencyEl = null;
+
+  function clampMaxLines(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 2;
+    return Math.max(1, Math.min(4, Math.round(num)));
+  }
+
+  function clampMaxCharsPerLine(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 42;
+    return Math.max(16, Math.min(120, Math.round(num)));
+  }
+
+  function clampFontSize(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 22;
+    return Math.max(14, Math.min(44, Math.round(num)));
+  }
+
+  function clampOpacity(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 0.82;
+    return Math.max(0.1, Math.min(1, num));
+  }
+
+  function normalizeSettings(incoming) {
+    if (!incoming || typeof incoming !== 'object') return;
+    if (incoming.fontSize !== undefined) {
+      state.settings.fontSize = clampFontSize(incoming.fontSize);
+    }
+    if (incoming.maxLines !== undefined) {
+      state.settings.maxLines = clampMaxLines(incoming.maxLines);
+    }
+    if (incoming.maxCharsPerLine !== undefined) {
+      state.settings.maxCharsPerLine = clampMaxCharsPerLine(incoming.maxCharsPerLine);
+    }
+    if (incoming.overlayOpacity !== undefined) {
+      state.settings.overlayOpacity = clampOpacity(incoming.overlayOpacity);
+    }
+  }
+
+  function normalizeSpeakerId(raw, fallback = 0) {
+    if (raw == null) return fallback;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, Math.floor(raw));
+    }
+    if (typeof raw === 'string') {
+      const match = raw.match(/\d+/);
+      if (match) {
+        return Math.max(0, parseInt(match[0], 10));
+      }
+      let hash = 0;
+      for (let i = 0; i < raw.length; i += 1) {
+        hash = (hash * 31 + raw.charCodeAt(i)) >>> 0;
+      }
+      return hash;
+    }
+    return fallback;
+  }
+
+  function speakerColor(speakerId) {
+    const idx = normalizeSpeakerId(speakerId, 0) % SPEAKER_PALETTE.length;
+    return SPEAKER_PALETTE[idx];
+  }
+
+  function cleanText(text) {
+    if (typeof text !== 'string') return '';
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
+  function tokenizeText(text) {
+    const cleaned = cleanText(text);
+    return cleaned ? cleaned.split(' ') : [];
+  }
+
+  function isSentenceEnd(tokenText) {
+    return /[.!?]["')\]]*$/.test(tokenText);
+  }
+
+  function isClauseBreak(tokenText) {
+    return /[,;:]["')\]]*$/.test(tokenText);
+  }
+
+  function normalizeSegment(sub) {
+    const isFinal = Boolean(sub.isFinal);
+    const hasExplicitSplit = sub.confirmedText != null || sub.liveText != null;
+    const rawFallbackText = cleanText(sub.text || '');
+
+    let confirmedText = '';
+    let liveText = '';
+
+    if (isFinal) {
+      const combined = cleanText(
+        rawFallbackText || [sub.confirmedText, sub.liveText].filter(Boolean).join(' ')
+      );
+      confirmedText = combined;
+      liveText = '';
+    } else if (hasExplicitSplit) {
+      confirmedText = cleanText(sub.confirmedText || '');
+      liveText = cleanText(sub.liveText || '');
+      if (!confirmedText && !liveText && rawFallbackText) {
+        liveText = rawFallbackText;
+      }
+    } else {
+      confirmedText = '';
+      liveText = rawFallbackText;
+    }
+
+    let defaultSpeaker = normalizeSpeakerId(
+      sub.speakerId ?? sub.speaker_id ?? sub.speaker,
+      0
+    );
+
+    let normalizedWords = null;
+    if (Array.isArray(sub.words) && sub.words.length > 0) {
+      const confirmedWordCount = tokenizeText(confirmedText).length;
+      const parsed = [];
+      for (let i = 0; i < sub.words.length; i += 1) {
+        const w = sub.words[i];
+        if (!w || typeof w !== 'object') continue;
+        const wordText = cleanText(String(w.text ?? w.word ?? ''));
+        if (!wordText) continue;
+        const rawWordSpeaker = w.speakerId ?? w.speaker_id ?? w.speaker;
+        const wordSpeaker = normalizeSpeakerId(rawWordSpeaker, defaultSpeaker);
+        let isLiveWord;
+        if (isFinal) {
+          isLiveWord = false;
+        } else if (typeof w.isLive === 'boolean') {
+          isLiveWord = w.isLive;
+        } else if (typeof w.confirmed === 'boolean') {
+          isLiveWord = !w.confirmed;
+        } else if (typeof w.isConfirmed === 'boolean') {
+          isLiveWord = !w.isConfirmed;
+        } else if (typeof w.isFinal === 'boolean') {
+          isLiveWord = !w.isFinal;
+        } else {
+          isLiveWord = parsed.length >= confirmedWordCount;
+        }
+        parsed.push({
+          text: wordText,
+          speakerId: wordSpeaker,
+          isLive: isLiveWord
+        });
+      }
+
+      if (parsed.length > 0) {
+        if (sub.speakerId == null && sub.speaker_id == null && sub.speaker == null) {
+          defaultSpeaker = parsed[0].speakerId;
+        }
+        const hasMultipleSpeakersInWords = parsed.some(
+          (w) => w.speakerId !== parsed[0].speakerId
+        );
+        // Preserve exact confirmedText/liveText punctuation unless word-level speaker switches exist
+        if (hasMultipleSpeakersInWords || (!confirmedText && !liveText)) {
+          normalizedWords = parsed;
+        }
+      }
+    }
+
+    return {
+      id: sub.id ?? `seg-${Date.now()}`,
+      speakerId: defaultSpeaker,
+      confirmedText,
+      liveText,
+      words: normalizedWords,
+      isFinal,
+      updatedAt: Date.now()
+    };
+  }
+
+  function segmentFullText(seg) {
+    if (seg.confirmedText && seg.liveText) {
+      return `${seg.confirmedText} ${seg.liveText}`;
+    }
+    if (seg.confirmedText) return seg.confirmedText;
+    if (seg.liveText) return seg.liveText;
+    if (seg.words && seg.words.length > 0) {
+      return seg.words.map((w) => w.text).join(' ');
+    }
+    return '';
+  }
+
+  function buildSpeakerRuns(segments) {
+    const runs = [];
+
+    function appendToken(speakerId, token) {
+      const lastRun = runs[runs.length - 1];
+      if (lastRun && lastRun.speakerId === speakerId) {
+        lastRun.tokens.push(token);
+      } else {
+        runs.push({ speakerId, tokens: [token] });
+      }
+    }
+
+    for (const seg of segments) {
+      if (seg.words && seg.words.length > 0) {
+        for (const w of seg.words) {
+          appendToken(w.speakerId, { text: w.text, isLive: seg.isFinal ? false : w.isLive });
+        }
+      } else {
+        const confirmedTokens = tokenizeText(seg.confirmedText);
+        for (const text of confirmedTokens) {
+          appendToken(seg.speakerId, { text, isLive: false });
+        }
+        if (!seg.isFinal) {
+          const liveTokens = tokenizeText(seg.liveText);
+          for (const text of liveTokens) {
+            appendToken(seg.speakerId, { text, isLive: true });
+          }
+        }
+      }
+    }
+
+    return runs;
+  }
+
+  function splitOversizedTokens(tokens, maxChars) {
+    const limit = Math.max(8, maxChars);
+    const out = [];
+    for (const tok of tokens) {
+      if (tok.text.length <= limit) {
+        out.push(tok);
+      } else {
+        for (let i = 0; i < tok.text.length; i += limit) {
+          out.push({
+            text: tok.text.slice(i, i + limit),
+            isLive: tok.isLive
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  function measureTokens(tokens, start, end) {
+    if (end <= start) return 0;
+    let total = 0;
+    for (let i = start; i < end; i += 1) {
+      total += tokens[i].text.length;
+    }
+    return total + (end - start - 1);
+  }
+
+  function findBalancedTwoLineSplit(tokens, start, firstBudget, secondBudget) {
+    const n = tokens.length;
+    let bestSplit = -1;
+    let bestScore = Infinity;
+
+    let len1 = 0;
+    for (let k = start + 1; k < n; k += 1) {
+      const prevLen = tokens[k - 1].text.length;
+      len1 = k === start + 1 ? prevLen : len1 + 1 + prevLen;
+      if (len1 > firstBudget) break;
+
+      const len2 = measureTokens(tokens, k, n);
+      if (len2 > secondBudget) continue;
+
+      let score = Math.abs(len1 - len2);
+      const breakToken = tokens[k - 1].text;
+
+      if (isSentenceEnd(breakToken) && len1 >= MIN_SENTENCE_BREAK_CHARS) {
+        score -= 26;
+      } else if (isClauseBreak(breakToken) && len1 >= 16) {
+        score -= 6;
+      }
+
+      // Avoid tiny 1-word orphans on line 2 unless forced by a sentence break
+      if (k === n - 1 && len2 < 10 && !isSentenceEnd(breakToken)) {
+        score += 8;
+      }
+
+      if (score < bestScore) {
+        bestScore = score;
+        bestSplit = k;
+      }
+    }
+
+    return bestSplit;
+  }
+
+  function tokensToLineObject(tokensSlice, speakerId, runIndex, isRunStart) {
+    const confirmedTokens = [];
+    const liveTokens = [];
+    for (const tok of tokensSlice) {
+      if (tok.isLive) {
+        liveTokens.push(tok.text);
+      } else {
+        confirmedTokens.push(tok.text);
+      }
+    }
+    const confirmedPart = confirmedTokens.join(' ');
+    const livePart = liveTokens.join(' ');
+    const fullText =
+      confirmedPart && livePart
+        ? `${confirmedPart} ${livePart}`
+        : confirmedPart || livePart;
+
+    return {
+      speakerId,
+      runIndex,
+      isRunStart,
+      confirmedPart,
+      livePart,
+      charCount: fullText.length,
+      showDash: false
+    };
+  }
+
+  function wrapSpeakerRun(run, runIndex, maxChars, firstLineMaxChars) {
+    const tokens = splitOversizedTokens(run.tokens, Math.min(maxChars, firstLineMaxChars));
+    const lines = [];
+    let cursor = 0;
+
+    while (cursor < tokens.length) {
+      const isFirstLine = lines.length === 0;
+      const budget = isFirstLine ? firstLineMaxChars : maxChars;
+      const remainingLen = measureTokens(tokens, cursor, tokens.length);
+
+      if (remainingLen <= budget) {
+        lines.push(
+          tokensToLineObject(tokens.slice(cursor), run.speakerId, runIndex, isFirstLine)
+        );
+        break;
+      }
+
+      // If remaining tokens fit in 2 lines, prefer a balanced 2-line wrap (with .?! preference)
+      const splitIdx = findBalancedTwoLineSplit(tokens, cursor, budget, maxChars);
+      if (splitIdx !== -1) {
+        lines.push(
+          tokensToLineObject(
+            tokens.slice(cursor, splitIdx),
+            run.speakerId,
+            runIndex,
+            isFirstLine
+          )
+        );
+        lines.push(
+          tokensToLineObject(tokens.slice(splitIdx), run.speakerId, runIndex, false)
+        );
+        break;
+      }
+
+      // Otherwise emit one line up to budget, breaking cleanly after . ? ! when >= 22 chars
+      let end = cursor;
+      let lineLen = 0;
+      let sentenceBreakEnd = -1;
+
+      while (end < tokens.length) {
+        const nextLen = end === cursor ? tokens[end].text.length : lineLen + 1 + tokens[end].text.length;
+        if (nextLen > budget && end > cursor) break;
+        lineLen = nextLen;
+        end += 1;
+        if (
+          lineLen >= MIN_SENTENCE_BREAK_CHARS &&
+          isSentenceEnd(tokens[end - 1].text) &&
+          end < tokens.length
+        ) {
+          sentenceBreakEnd = end;
+        }
+      }
+
+      const chosenEnd = sentenceBreakEnd !== -1 ? sentenceBreakEnd : Math.max(cursor + 1, end);
+      lines.push(
+        tokensToLineObject(
+          tokens.slice(cursor, chosenEnd),
+          run.speakerId,
+          runIndex,
+          isFirstLine
+        )
+      );
+      cursor = chosenEnd;
+    }
+
+    return lines;
+  }
+
+  function layoutCaptionLines(runs, maxLines, maxCharsPerLine, reserveDashOnFirstLine) {
+    const firstBudget = reserveDashOnFirstLine
+      ? Math.max(12, maxCharsPerLine - 2)
+      : maxCharsPerLine;
+
+    const allLines = [];
+    for (let i = 0; i < runs.length; i += 1) {
+      const wrapped = wrapSpeakerRun(runs[i], i, maxCharsPerLine, firstBudget);
+      for (const line of wrapped) {
+        allLines.push(line);
+      }
+    }
+
+    const visibleLines = allLines.slice(-maxLines);
+    if (visibleLines.length === 0) {
+      return { visibleLines: [], showDialogueDashes: false };
+    }
+
+    const visibleSpeakers = new Set(visibleLines.map((l) => l.speakerId));
+    const allSpeakers = new Set(allLines.map((l) => l.speakerId));
+
+    const switchedJustNow =
+      (allSpeakers.size > 1 && visibleLines[0].isRunStart) ||
+      (state.lastRenderedSpeakerId != null &&
+        visibleLines[0].speakerId !== state.lastRenderedSpeakerId &&
+        visibleLines[0].isRunStart);
+
+    const showDialogueDashes = visibleSpeakers.size > 1 || switchedJustNow;
+
+    if (showDialogueDashes) {
+      for (let i = 0; i < visibleLines.length; i += 1) {
+        const prev = i > 0 ? visibleLines[i - 1] : null;
+        if (!prev || prev.runIndex !== visibleLines[i].runIndex) {
+          visibleLines[i].showDash = true;
+        }
+      }
+    }
+
+    return { visibleLines, showDialogueDashes };
+  }
+
+  function computeDisplayLines() {
+    const now = Date.now();
+    // Prune stale finalized utterances while keeping the most recent window
+    state.finals = state.finals
+      .filter((seg) => now - seg.updatedAt <= FINAL_MAX_AGE_MS)
+      .slice(-MAX_FINAL_ITEMS);
+
+    const segments = [];
+    for (const seg of state.finals) {
+      if (state.live && seg.id === state.live.id) continue;
+      segments.push(seg);
+    }
+    if (state.live) {
+      segments.push(state.live);
+    }
+
+    if (segments.length === 0) {
+      return { visibleLines: [], showDialogueDashes: false };
+    }
+
+    const runs = buildSpeakerRuns(segments);
+    if (runs.length === 0) {
+      return { visibleLines: [], showDialogueDashes: false };
+    }
+
+    const maxLines = clampMaxLines(state.settings.maxLines);
+    const maxCharsPerLine = clampMaxCharsPerLine(state.settings.maxCharsPerLine);
+
+    let result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, false);
+
+    // If dialogue dashes push any visible dashed line past maxCharsPerLine, re-wrap with 2-char dash budget
+    if (
+      result.showDialogueDashes &&
+      result.visibleLines.some((l) => l.showDash && l.charCount + 2 > maxCharsPerLine)
+    ) {
+      result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, true);
+    }
+
+    return result;
+  }
 
   function ensureOverlay() {
     if (hostEl && document.contains(hostEl)) return;
@@ -71,7 +555,6 @@
             font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             --rtsubs-font-size: 22px;
             --rtsubs-bg-alpha: 0.82;
-            --rtsubs-max-lines: 3;
           }
         }
 
@@ -81,14 +564,14 @@
             inset-block-end: 7vh;
             inset-inline-start: 50%;
             transform: translateX(-50%);
-            inline-size: min(86vw, 820px);
+            inline-size: min(92vw, 960px);
             pointer-events: auto;
             display: flex;
             flex-direction: column;
             align-items: center;
             gap: 6px;
             opacity: 1;
-            transition: opacity 220ms ease;
+            transition: opacity 200ms ease;
             user-select: none;
           }
 
@@ -99,10 +582,6 @@
           .overlay.is-custom-pos {
             inset-block-end: auto;
             transform: none;
-          }
-
-          .overlay.is-dimmed .caption-box {
-            opacity: 0.45;
           }
 
           .toolbar {
@@ -198,28 +677,43 @@
             border: 1px solid rgba(255, 255, 255, 0.12);
             color: #ffffff;
             text-align: center;
-            line-height: 1.38;
+            line-height: 1.36;
             font-size: var(--rtsubs-font-size);
             font-weight: 500;
-            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
-            transition: opacity 260ms ease;
+            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
+            transition: opacity 200ms ease;
             user-select: text;
-            overflow: hidden;
-            display: -webkit-box;
-            -webkit-box-orient: vertical;
-            -webkit-line-clamp: var(--rtsubs-max-lines);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 2px;
+          }
+
+          .caption-box.is-dialogue {
+            text-align: left;
+            align-items: flex-start;
           }
 
           .caption-box:empty {
             display: none;
           }
 
-          .line-final {
-            color: #ffffff;
+          .caption-line {
+            display: block;
+            max-inline-size: 100%;
+            overflow-wrap: break-word;
           }
 
-          .line-partial {
-            color: #cbd5e1;
+          .dialogue-dash {
+            opacity: 1;
+          }
+
+          .part-confirmed {
+            opacity: 1;
+          }
+
+          .part-live {
+            opacity: 0.78;
           }
 
           .line-status {
@@ -344,12 +838,12 @@
       if (!btn) return;
       const action = btn.dataset.action;
       if (action === 'smaller') {
-        const next = Math.max(14, (state.settings.fontSize || 22) - 2);
+        const next = clampFontSize((state.settings.fontSize || 22) - 2);
         state.settings.fontSize = next;
         chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: { fontSize: next } });
         scheduleRender();
       } else if (action === 'larger') {
-        const next = Math.min(44, (state.settings.fontSize || 22) + 2);
+        const next = clampFontSize((state.settings.fontSize || 22) + 2);
         state.settings.fontSize = next;
         chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: { fontSize: next } });
         scheduleRender();
@@ -359,17 +853,43 @@
     });
   }
 
-  function resetIdleFade() {
-    if (state.idleFadeTimer) {
-      clearTimeout(state.idleFadeTimer);
-      state.idleFadeTimer = null;
+  function clearAutoClearTimer() {
+    if (state.autoClearTimer) {
+      clearTimeout(state.autoClearTimer);
+      state.autoClearTimer = null;
     }
-    if (containerEl) containerEl.classList.remove('is-dimmed');
-    state.idleFadeTimer = setTimeout(() => {
-      if (containerEl && state.visible) {
-        containerEl.classList.add('is-dimmed');
+  }
+
+  function resetAutoClearTimer() {
+    clearAutoClearTimer();
+    state.autoClearTimer = setTimeout(() => {
+      state.autoClearTimer = null;
+      if (state.finals.length > 0 || state.live !== null) {
+        state.finals = [];
+        state.live = null;
+        state.lastRenderedSpeakerId = null;
+        scheduleRender();
       }
-    }, 10000);
+    }, AUTO_CLEAR_MS);
+  }
+
+  function queueAnnouncement(id, text) {
+    const cleaned = cleanText(text);
+    if (!cleaned) return;
+    const key = String(id);
+    if (state.announcedFinalIds.has(key)) return;
+    state.announcedFinalIds.add(key);
+    if (state.announcedFinalIds.size > MAX_ANNOUNCED_IDS) {
+      const oldestKey = state.announcedFinalIds.values().next().value;
+      state.announcedFinalIds.delete(oldestKey);
+    }
+    state.pendingAnnouncements.push(cleaned);
+  }
+
+  function flushAnnouncements() {
+    if (!liveRegionEl || state.pendingAnnouncements.length === 0) return;
+    liveRegionEl.textContent = state.pendingAnnouncements.join(' ');
+    state.pendingAnnouncements = [];
   }
 
   function scheduleRender() {
@@ -396,9 +916,8 @@
 
     ensureOverlay();
     containerEl.classList.remove('is-hidden');
-    hostEl.style.setProperty('--rtsubs-font-size', `${state.settings.fontSize || 22}px`);
-    hostEl.style.setProperty('--rtsubs-bg-alpha', String(state.settings.overlayOpacity ?? 0.82));
-    hostEl.style.setProperty('--rtsubs-max-lines', String(state.settings.maxLines || 3));
+    hostEl.style.setProperty('--rtsubs-font-size', `${clampFontSize(state.settings.fontSize)}px`);
+    hostEl.style.setProperty('--rtsubs-bg-alpha', String(clampOpacity(state.settings.overlayOpacity)));
 
     const dot = shadowRoot.querySelector('.dot');
     dot.classList.remove('is-warn', 'is-error');
@@ -412,10 +931,24 @@
     statusBadgeEl.textContent = label;
     latencyEl.textContent = state.latencyMs != null ? `${Math.round(state.latencyMs)} ms` : '';
 
-    const hasSubtitles = state.finals.length > 0 || (state.partial && state.partial.text);
-    containerEl.classList.toggle('show-toolbar', !hasSubtitles || state.status === 'error');
+    flushAnnouncements();
+
+    const { visibleLines, showDialogueDashes } = computeDisplayLines();
+    const hasSubtitles = visibleLines.length > 0;
+
+    const showInitialWaitingState =
+      !hasSubtitles &&
+      (!state.hasReceivedSubtitle ||
+        state.status === 'connecting' ||
+        state.status === 'reconnecting');
+
+    containerEl.classList.toggle(
+      'show-toolbar',
+      state.status === 'error' || showInitialWaitingState
+    );
 
     linesEl.textContent = '';
+    linesEl.classList.toggle('is-dialogue', hasSubtitles && showDialogueDashes);
 
     if (state.status === 'error' && state.statusMessage) {
       const span = document.createElement('span');
@@ -426,34 +959,58 @@
     }
 
     if (!hasSubtitles) {
-      const span = document.createElement('span');
-      span.className = 'line-status';
-      if (state.status === 'connecting' || state.status === 'reconnecting') {
-        span.textContent = 'Connecting to local Cohere ASR server...';
-      } else {
-        span.textContent = 'Listening to tab audio...';
+      if (showInitialWaitingState) {
+        const span = document.createElement('span');
+        span.className = 'line-status';
+        if (state.status === 'connecting' || state.status === 'reconnecting') {
+          span.textContent = 'Connecting to local Cohere ASR server...';
+        } else {
+          span.textContent = 'Listening to tab audio...';
+        }
+        linesEl.appendChild(span);
       }
-      linesEl.appendChild(span);
       return;
     }
 
-    // Show the most recent 2 finalized utterances + current live partial
-    const recentFinals = state.finals.slice(-2);
-    recentFinals.forEach((item, idx) => {
-      if (idx > 0) linesEl.appendChild(document.createTextNode(' '));
-      const span = document.createElement('span');
-      span.className = 'line-final';
-      span.textContent = item.text;
-      linesEl.appendChild(span);
-    });
+    const fragment = document.createDocumentFragment();
+    for (const line of visibleLines) {
+      const lineDiv = document.createElement('div');
+      lineDiv.className = 'caption-line';
+      lineDiv.style.color = speakerColor(line.speakerId);
 
-    if (state.partial && state.partial.text) {
-      if (recentFinals.length > 0) linesEl.appendChild(document.createTextNode(' '));
-      const span = document.createElement('span');
-      span.className = 'line-partial';
-      span.textContent = state.partial.text;
-      linesEl.appendChild(span);
+      if (line.showDash) {
+        const dashSpan = document.createElement('span');
+        dashSpan.className = 'dialogue-dash';
+        dashSpan.textContent = '- ';
+        lineDiv.appendChild(dashSpan);
+      }
+
+      if (line.confirmedPart) {
+        const confirmedSpan = document.createElement('span');
+        confirmedSpan.className = 'part-confirmed';
+        confirmedSpan.textContent = line.confirmedPart;
+        lineDiv.appendChild(confirmedSpan);
+      }
+
+      if (line.confirmedPart && line.livePart) {
+        const needsSpace = !/^[,.;:!?]/.test(line.livePart);
+        if (needsSpace) {
+          lineDiv.appendChild(document.createTextNode(' '));
+        }
+      }
+
+      if (line.livePart) {
+        const liveSpan = document.createElement('span');
+        liveSpan.className = 'part-live';
+        liveSpan.textContent = line.livePart;
+        lineDiv.appendChild(liveSpan);
+      }
+
+      fragment.appendChild(lineDiv);
     }
+
+    linesEl.appendChild(fragment);
+    state.lastRenderedSpeakerId = visibleLines[visibleLines.length - 1].speakerId;
   }
 
   document.addEventListener('fullscreenchange', () => {
@@ -468,12 +1025,14 @@
     if (message.type === 'OVERLAY_CONFIG') {
       state.visible = true;
       if (message.settings) {
-        state.settings = { ...state.settings, ...message.settings };
+        normalizeSettings(message.settings);
       }
       if (message.status) {
         state.status = message.status;
+        if (message.status === 'listening') {
+          state.hasReceivedSubtitle = false;
+        }
       }
-      resetIdleFade();
       scheduleRender();
       sendResponse({ ok: true });
       return;
@@ -493,33 +1052,44 @@
 
     if (message.type === 'SUBTITLE_UPDATE' && message.subtitle) {
       const sub = message.subtitle;
+      const seg = normalizeSegment(sub);
+      const fullText = segmentFullText(seg);
+
       state.visible = true;
       state.status = 'ready';
       state.statusMessage = '';
       if (sub.latencyMs != null) state.latencyMs = sub.latencyMs;
 
-      if (sub.isFinal) {
-        const idx = state.finals.findIndex((f) => f.id === sub.id);
+      if (!fullText) {
+        if (!seg.isFinal && state.live && state.live.id === seg.id) {
+          state.live = null;
+          scheduleRender();
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      state.hasReceivedSubtitle = true;
+
+      if (seg.isFinal) {
+        const idx = state.finals.findIndex((f) => f.id === seg.id);
         if (idx >= 0) {
-          state.finals[idx] = { id: sub.id, text: sub.text };
+          state.finals[idx] = seg;
         } else {
-          state.finals.push({ id: sub.id, text: sub.text });
+          state.finals.push(seg);
         }
         if (state.finals.length > MAX_FINAL_ITEMS) {
           state.finals.splice(0, state.finals.length - MAX_FINAL_ITEMS);
         }
-        if (state.partial && state.partial.id === sub.id) {
-          state.partial = null;
+        if (state.live && state.live.id === seg.id) {
+          state.live = null;
         }
-        // Announce finalized utterance once to screen readers
-        if (liveRegionEl) {
-          liveRegionEl.textContent = sub.text;
-        }
+        queueAnnouncement(seg.id, fullText);
       } else {
-        state.partial = { id: sub.id, text: sub.text };
+        state.live = seg;
       }
 
-      resetIdleFade();
+      resetAutoClearTimer();
       scheduleRender();
       sendResponse({ ok: true });
       return;
@@ -527,7 +1097,11 @@
 
     if (message.type === 'OVERLAY_CLEAR') {
       state.finals = [];
-      state.partial = null;
+      state.live = null;
+      state.lastRenderedSpeakerId = null;
+      state.announcedFinalIds.clear();
+      state.pendingAnnouncements = [];
+      clearAutoClearTimer();
       scheduleRender();
       sendResponse({ ok: true });
       return;
@@ -535,12 +1109,13 @@
 
     if (message.type === 'OVERLAY_HIDE') {
       state.visible = false;
+      state.hasReceivedSubtitle = false;
       state.finals = [];
-      state.partial = null;
-      if (state.idleFadeTimer) {
-        clearTimeout(state.idleFadeTimer);
-        state.idleFadeTimer = null;
-      }
+      state.live = null;
+      state.lastRenderedSpeakerId = null;
+      state.announcedFinalIds.clear();
+      state.pendingAnnouncements = [];
+      clearAutoClearTimer();
       scheduleRender();
       sendResponse({ ok: true });
     }

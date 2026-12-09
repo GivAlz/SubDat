@@ -5,6 +5,24 @@
  * gesture so activeTab permissions apply cleanly.
  */
 
+const SPEAKER_COLORS = [
+  '#FFFFFF',
+  '#FDE047',
+  '#67E8F9',
+  '#FDA4AF',
+  '#86EFAC',
+  '#C4B5FD'
+];
+
+const MAX_TRANSCRIPT_ITEMS = 2000;
+const SRT_MAX_LINES = 2;
+const SRT_MAX_CHARS_PER_LINE = 42;
+const SRT_MAX_CUE_DURATION_SEC = 6.0;
+const SRT_MIN_CUE_DURATION_SEC = 0.25;
+const SRT_PAUSE_BREAK_SEC = 1.0;
+const SRT_MIN_SENTENCE_BREAK_CHARS = 18;
+const SRT_SPEAKER_SWITCH_DASH_SEC = 2.0;
+
 const els = {
   serverPill: document.getElementById('server-pill'),
   toggleBtn: document.getElementById('toggle-btn'),
@@ -16,12 +34,14 @@ const els = {
   languageSelect: document.getElementById('language-select'),
   modeSelect: document.getElementById('mode-select'),
   stepSelect: document.getElementById('step-select'),
+  linesSelect: document.getElementById('lines-select'),
   fontRange: document.getElementById('font-range'),
   fontValue: document.getElementById('font-value'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
   transcriptBox: document.getElementById('transcript-box'),
   copyBtn: document.getElementById('copy-btn'),
+  downloadSrtBtn: document.getElementById('download-srt-btn'),
   downloadBtn: document.getElementById('download-btn'),
   clearBtn: document.getElementById('clear-btn'),
   backendMeta: document.getElementById('backend-meta')
@@ -126,6 +146,30 @@ function renderSession() {
   renderTranscript();
 }
 
+function createSpeakerDot(speakerId) {
+  const idx = Math.abs(Number.isInteger(speakerId) ? speakerId : 0) % SPEAKER_COLORS.length;
+  const dot = document.createElement('span');
+  dot.className = 'speaker-dot';
+  dot.style.backgroundColor = SPEAKER_COLORS[idx];
+  dot.setAttribute('aria-hidden', 'true');
+  return dot;
+}
+
+function isCjkChar(ch) {
+  return Boolean(ch) && /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(ch);
+}
+
+function appendTokenText(current, tokenText) {
+  if (!current) return tokenText;
+  if (!tokenText) return current;
+  const prevLast = current[current.length - 1];
+  const nextFirst = tokenText[0];
+  if (isCjkChar(prevLast) && isCjkChar(nextFirst)) {
+    return current + tokenText;
+  }
+  return `${current} ${tokenText}`;
+}
+
 function renderTranscript() {
   const session = currentState.session;
   const items = Array.isArray(session?.transcript) ? session.transcript : [];
@@ -143,16 +187,84 @@ function renderTranscript() {
     return;
   }
 
+  const speakerIds = new Set();
+  for (const item of items) {
+    if (Number.isInteger(item?.speakerId)) {
+      speakerIds.add(item.speakerId);
+    }
+    if (Array.isArray(item?.words)) {
+      for (const word of item.words) {
+        if (Number.isInteger(word?.speakerId)) {
+          speakerIds.add(word.speakerId);
+        }
+      }
+    }
+  }
+  if (livePartial && Number.isInteger(livePartial.speakerId)) {
+    speakerIds.add(livePartial.speakerId);
+  }
+  const showSpeakerDots = speakerIds.size > 1;
+
   for (const item of items) {
     const p = document.createElement('p');
-    p.textContent = item.text;
+    p.className = 'transcript-line';
+    if (showSpeakerDots) {
+      p.appendChild(createSpeakerDot(item.speakerId ?? 0));
+    }
+    const textSpan = document.createElement('span');
+    textSpan.className = 'transcript-text';
+    textSpan.textContent = item.text;
+    p.appendChild(textSpan);
     els.transcriptBox.appendChild(p);
   }
 
   if (livePartial) {
     const p = document.createElement('p');
-    p.className = 'transcript-partial';
-    p.textContent = livePartial.text;
+    p.className = 'transcript-line';
+    if (showSpeakerDots) {
+      p.appendChild(createSpeakerDot(livePartial.speakerId ?? 0));
+    }
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'transcript-text';
+
+    const confirmedText = typeof livePartial.confirmedText === 'string'
+      ? livePartial.confirmedText.trim()
+      : '';
+    const liveText = typeof livePartial.liveText === 'string'
+      ? livePartial.liveText.trim()
+      : '';
+
+    if (confirmedText || liveText) {
+      if (confirmedText) {
+        const confirmedSpan = document.createElement('span');
+        confirmedSpan.className = 'transcript-confirmed';
+        confirmedSpan.textContent = confirmedText;
+        textSpan.appendChild(confirmedSpan);
+      }
+      if (confirmedText && liveText) {
+        const fullText = livePartial.text || '';
+        const needsSpace =
+          fullText.startsWith(`${confirmedText} `) ||
+          !(isCjkChar(confirmedText[confirmedText.length - 1]) && isCjkChar(liveText[0]));
+        if (needsSpace) {
+          textSpan.appendChild(document.createTextNode(' '));
+        }
+      }
+      if (liveText) {
+        const liveSpan = document.createElement('span');
+        liveSpan.className = 'transcript-live';
+        liveSpan.textContent = liveText;
+        textSpan.appendChild(liveSpan);
+      }
+    } else {
+      const liveSpan = document.createElement('span');
+      liveSpan.className = 'transcript-live';
+      liveSpan.textContent = livePartial.text;
+      textSpan.appendChild(liveSpan);
+    }
+
+    p.appendChild(textSpan);
     els.transcriptBox.appendChild(p);
   }
 
@@ -163,7 +275,15 @@ function applySettingsToForm(settings) {
   if (!settings) return;
   els.languageSelect.value = settings.language || 'auto';
   els.modeSelect.value = settings.mode || 'clean';
-  els.stepSelect.value = String(settings.stepMs || 400);
+
+  const stepMs = Number(settings.stepMs) || 250;
+  const validSteps = [250, 400, 750];
+  const matchedStep = validSteps.includes(stepMs)
+    ? stepMs
+    : (stepMs <= 325 ? 250 : stepMs <= 575 ? 400 : 750);
+  els.stepSelect.value = String(matchedStep);
+
+  els.linesSelect.value = String(Number(settings.maxLines) === 3 ? 3 : 2);
   els.fontRange.value = String(settings.fontSize || 22);
   els.fontValue.textContent = `${settings.fontSize || 22} px`;
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
@@ -242,6 +362,274 @@ function getPlainTranscript() {
   return items.map((item) => item.text).join('\n');
 }
 
+function formatSrtTimestamp(sec) {
+  const clampedMs = Math.max(0, Math.round((Number.isFinite(sec) ? sec : 0) * 1000));
+  const hours = Math.floor(clampedMs / 3_600_000);
+  const minutes = Math.floor((clampedMs % 3_600_000) / 60_000);
+  const seconds = Math.floor((clampedMs % 60_000) / 1000);
+  const millis = clampedMs % 1000;
+  return (
+    `${String(hours).padStart(2, '0')}:` +
+    `${String(minutes).padStart(2, '0')}:` +
+    `${String(seconds).padStart(2, '0')},` +
+    `${String(millis).padStart(3, '0')}`
+  );
+}
+
+function collectTimedWords(transcript) {
+  const timedWords = [];
+  let cursorSec = 0;
+
+  for (const item of transcript || []) {
+    if (!item || item.isFinal === false) continue;
+    const defaultSpeakerId = Number.isInteger(item.speakerId) ? item.speakerId : 0;
+
+    if (Array.isArray(item.words) && item.words.length > 0) {
+      for (const word of item.words) {
+        const text = String(word?.text || '').trim();
+        if (!text) continue;
+        const start = typeof word.start === 'number' && Number.isFinite(word.start)
+          ? Math.max(0, word.start)
+          : cursorSec;
+        const end = typeof word.end === 'number' && Number.isFinite(word.end)
+          ? Math.max(start, word.end)
+          : start + 0.3;
+        const speakerId = Number.isInteger(word.speakerId) ? word.speakerId : defaultSpeakerId;
+        timedWords.push({ text, start, end, speakerId });
+        cursorSec = Math.max(cursorSec, end);
+      }
+      continue;
+    }
+
+    const tokens = String(item.text || '').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+
+    const segStart = typeof item.startSec === 'number' && Number.isFinite(item.startSec)
+      ? Math.max(0, item.startSec)
+      : cursorSec;
+    let segEnd;
+    if (typeof item.endSec === 'number' && Number.isFinite(item.endSec) && item.endSec > segStart) {
+      segEnd = item.endSec;
+    } else if (typeof item.audioSec === 'number' && Number.isFinite(item.audioSec) && item.audioSec > 0) {
+      segEnd = segStart + item.audioSec;
+    } else {
+      segEnd = segStart + Math.max(0.5, tokens.length * 0.35);
+    }
+
+    const duration = Math.max(SRT_MIN_CUE_DURATION_SEC, segEnd - segStart);
+    const totalWeight = tokens.reduce((sum, tok) => sum + Math.max(1, tok.length), 0);
+    let pos = segStart;
+
+    for (const token of tokens) {
+      const share = duration * (Math.max(1, token.length) / totalWeight);
+      const end = pos + share;
+      timedWords.push({ text: token, start: pos, end, speakerId: defaultSpeakerId });
+      pos = end;
+    }
+    cursorSec = Math.max(cursorSec, segEnd);
+  }
+
+  return timedWords;
+}
+
+function joinWordTexts(words) {
+  let out = '';
+  for (const w of words) {
+    out = appendTokenText(out, w.text);
+  }
+  return out;
+}
+
+function wrapBalancedLines(text, maxCharsPerLine, maxLines = SRT_MAX_LINES) {
+  const clean = text.trim();
+  if (!clean) return [];
+  if (clean.length <= maxCharsPerLine) return [clean];
+  if (maxLines <= 1) return null;
+
+  const midpoint = clean.length / 2;
+  let bestSplit = -1;
+  let bestScore = Infinity;
+
+  for (let i = 1; i < clean.length; i++) {
+    let left;
+    let right;
+    if (clean[i] === ' ') {
+      left = clean.slice(0, i).trimEnd();
+      right = clean.slice(i + 1).trimStart();
+    } else if (isCjkChar(clean[i - 1]) && isCjkChar(clean[i])) {
+      left = clean.slice(0, i);
+      right = clean.slice(i);
+    } else {
+      continue;
+    }
+
+    if (!left || !right) continue;
+    if (left.length > maxCharsPerLine || right.length > maxCharsPerLine) continue;
+
+    // Prefer balanced lines (slightly bottom-heavy on ties)
+    const dist = Math.abs(left.length - midpoint) + (left.length > right.length ? 0.25 : 0);
+    if (dist < bestScore) {
+      bestScore = dist;
+      bestSplit = i;
+    }
+  }
+
+  if (bestSplit < 0) return null;
+  if (clean[bestSplit] === ' ') {
+    return [clean.slice(0, bestSplit).trimEnd(), clean.slice(bestSplit + 1).trimStart()];
+  }
+  return [clean.slice(0, bestSplit), clean.slice(bestSplit)];
+}
+
+function cueNeedsLeadingDash(cue, prevCueEndSec, prevCueLastSpeakerId) {
+  if (cue.turns.length > 1) return true;
+  if (
+    prevCueLastSpeakerId !== null &&
+    cue.turns[0].speakerId !== prevCueLastSpeakerId &&
+    prevCueEndSec !== null &&
+    cue.start - prevCueEndSec <= SRT_SPEAKER_SWITCH_DASH_SEC
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function formatCueLines(cue, prevCueEndSec, prevCueLastSpeakerId, allowSingleWordOverflow = false) {
+  const useDash = cueNeedsLeadingDash(cue, prevCueEndSec, prevCueLastSpeakerId);
+
+  if (cue.turns.length === 1) {
+    const raw = joinWordTexts(cue.turns[0].words);
+    const prefixed = useDash ? `- ${raw}` : raw;
+    const wrapped = wrapBalancedLines(prefixed, SRT_MAX_CHARS_PER_LINE, SRT_MAX_LINES);
+    if (wrapped) return wrapped;
+    if (allowSingleWordOverflow && cue.turns[0].words.length === 1) {
+      return [prefixed];
+    }
+    return null;
+  }
+
+  if (cue.turns.length === 2) {
+    const line1 = `- ${joinWordTexts(cue.turns[0].words)}`;
+    const line2 = `- ${joinWordTexts(cue.turns[1].words)}`;
+    if (line1.length <= SRT_MAX_CHARS_PER_LINE && line2.length <= SRT_MAX_CHARS_PER_LINE) {
+      return [line1, line2];
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function buildSrt(transcript) {
+  const words = collectTimedWords(transcript);
+  if (words.length === 0) return '';
+
+  const cues = [];
+  let currentCue = null;
+  let prevCueEndSec = null;
+  let prevCueLastSpeakerId = null;
+
+  const flushCurrentCue = () => {
+    if (!currentCue) return;
+    const lines = formatCueLines(currentCue, prevCueEndSec, prevCueLastSpeakerId, true);
+    if (lines && lines.length > 0) {
+      const lastTurn = currentCue.turns[currentCue.turns.length - 1];
+      cues.push({
+        start: currentCue.start,
+        end: currentCue.end,
+        lines
+      });
+      prevCueEndSec = currentCue.end;
+      prevCueLastSpeakerId = lastTurn.speakerId;
+    }
+    currentCue = null;
+  };
+
+  const startNewCue = (word) => {
+    currentCue = {
+      start: word.start,
+      end: word.end,
+      turns: [{ speakerId: word.speakerId, words: [word] }]
+    };
+  };
+
+  const cueTextLength = (cue) =>
+    cue.turns.reduce((sum, turn) => sum + joinWordTexts(turn.words).length, 0);
+
+  for (const word of words) {
+    if (!currentCue) {
+      startNewCue(word);
+    } else {
+      const pauseSec = word.start - currentCue.end;
+      const nextEnd = Math.max(currentCue.end, word.end);
+      const exceedsDuration = nextEnd - currentCue.start > SRT_MAX_CUE_DURATION_SEC;
+
+      if (pauseSec > SRT_PAUSE_BREAK_SEC || exceedsDuration) {
+        flushCurrentCue();
+        startNewCue(word);
+      } else {
+        const lastTurn = currentCue.turns[currentCue.turns.length - 1];
+        let candidate;
+        if (word.speakerId !== lastTurn.speakerId) {
+          candidate = {
+            start: currentCue.start,
+            end: nextEnd,
+            turns: [...currentCue.turns, { speakerId: word.speakerId, words: [word] }]
+          };
+        } else {
+          candidate = {
+            start: currentCue.start,
+            end: nextEnd,
+            turns: [
+              ...currentCue.turns.slice(0, -1),
+              { speakerId: lastTurn.speakerId, words: [...lastTurn.words, word] }
+            ]
+          };
+        }
+
+        if (formatCueLines(candidate, prevCueEndSec, prevCueLastSpeakerId, false)) {
+          currentCue = candidate;
+        } else {
+          flushCurrentCue();
+          startNewCue(word);
+        }
+      }
+    }
+
+    if (
+      /[.?!]["')\u201d\u2019\]]*$/.test(word.text) &&
+      cueTextLength(currentCue) >= SRT_MIN_SENTENCE_BREAK_CHARS
+    ) {
+      flushCurrentCue();
+    }
+  }
+
+  flushCurrentCue();
+
+  let prevEnd = 0;
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    cue.start = Math.max(0, cue.start);
+    if (i > 0 && cue.start < prevEnd) {
+      if (cue.start >= cues[i - 1].start + SRT_MIN_CUE_DURATION_SEC) {
+        cues[i - 1].end = cue.start;
+      } else {
+        cue.start = prevEnd;
+      }
+    }
+    cue.end = Math.max(cue.start + SRT_MIN_CUE_DURATION_SEC, cue.end);
+    prevEnd = cue.end;
+  }
+
+  return cues
+    .map((cue, index) => {
+      const startTs = formatSrtTimestamp(cue.start);
+      const endTs = formatSrtTimestamp(cue.end);
+      return `${index + 1}\n${startTs} --> ${endTs}\n${cue.lines.join('\n')}`;
+    })
+    .join('\n\n');
+}
+
 function wireEvents() {
   els.toggleBtn.addEventListener('click', () => {
     handleToggleCapture();
@@ -257,6 +645,10 @@ function wireEvents() {
 
   els.stepSelect.addEventListener('change', () => {
     saveSetting({ stepMs: Number(els.stepSelect.value) });
+  });
+
+  els.linesSelect.addEventListener('change', () => {
+    saveSetting({ maxLines: Number(els.linesSelect.value) });
   });
 
   els.fontRange.addEventListener('input', () => {
@@ -291,6 +683,18 @@ function wireEvents() {
     }
   });
 
+  els.downloadSrtBtn.addEventListener('click', () => {
+    const srt = buildSrt(currentState.session?.transcript || []);
+    if (!srt) return;
+    const blob = new Blob([`${srt}\n`], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `rtsubs-${new Date().toISOString().replace(/[:.]/g, '-')}.srt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
   els.downloadBtn.addEventListener('click', () => {
     const text = getPlainTranscript();
     if (!text) return;
@@ -319,6 +723,9 @@ function wireEvents() {
         const idx = list.findIndex((i) => i.id === message.subtitle.id);
         if (idx >= 0) list[idx] = message.subtitle;
         else list.push(message.subtitle);
+        if (list.length > MAX_TRANSCRIPT_ITEMS) {
+          list.splice(0, list.length - MAX_TRANSCRIPT_ITEMS);
+        }
         currentState.session.transcript = list;
       }
       renderSession();

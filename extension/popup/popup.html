@@ -70,13 +70,21 @@
       <div class="field">
         <label for="step-select">Update cadence</label>
         <select id="step-select">
-          <option value="300">Fast (300 ms — GPU)</option>
+          <option value="250">Fast (250 ms — GPU)</option>
           <option value="400">Balanced (400 ms)</option>
-          <option value="800">Gentle (800 ms — CPU)</option>
+          <option value="750">Gentle (750 ms — CPU)</option>
         </select>
       </div>
 
       <div class="field">
+        <label for="lines-select">Caption lines</label>
+        <select id="lines-select">
+          <option value="2">2 lines (Netflix)</option>
+          <option value="3">3 lines</option>
+        </select>
+      </div>
+
+      <div class="field field-full">
         <label for="font-range">Subtitle size: <output id="font-value" for="font-range">22 px</output></label>
         <input id="font-range" type="range" min="14" max="42" step="2" value="22">
       </div>
@@ -95,6 +103,7 @@
         <h2 id="transcript-heading" class="section-title">Session Transcript</h2>
         <div class="transcript-actions">
           <button id="copy-btn" type="button" class="ghost-btn">Copy</button>
+          <button id="download-srt-btn" type="button" class="ghost-btn">Save .srt</button>
           <button id="download-btn" type="button" class="ghost-btn">Save .txt</button>
           <button id="clear-btn" type="button" class="ghost-btn">Clear</button>
         </div>

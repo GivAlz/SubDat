@@ -17,6 +17,8 @@ let currentTabId = null;
 let currentConfig = null;
 let intentionalStop = false;
 let lastLevelSentAt = 0;
+let flushResolver = null;
+const pendingAsrEvents = new Set();
 
 function toWebSocketUrl(httpOrWsUrl) {
   const trimmed = (httpOrWsUrl || 'http://127.0.0.1:8765').trim().replace(/\/+$/, '');
@@ -35,15 +37,31 @@ async function notifyServiceWorker(message) {
   }
 }
 
+async function dispatchAsrEvent(tabId, payload) {
+  const task = notifyServiceWorker({
+    type: 'OFFSCREEN_ASR_EVENT',
+    tabId,
+    payload
+  });
+  pendingAsrEvents.add(task);
+  try {
+    await task;
+  } finally {
+    pendingAsrEvents.delete(task);
+  }
+}
+
 function sendConfigToServer() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !currentConfig) return;
   ws.send(JSON.stringify({
     type: 'config',
     language: currentConfig.language || 'auto',
     mode: currentConfig.mode || 'clean',
-    stepMs: Number(currentConfig.stepMs) || 400,
+    stepMs: Number(currentConfig.stepMs) || 250,
+    longStepMs: Number(currentConfig.longStepMs) || 1200,
+    tailWindowSec: Number(currentConfig.tailWindowSec) || 3.5,
     silenceCommitMs: Number(currentConfig.silenceCommitMs) || 650,
-    maxWindowSec: Number(currentConfig.maxWindowSec) || 12,
+    maxWindowSec: Number(currentConfig.maxWindowSec) || 22,
     silenceThreshold: Number(currentConfig.silenceThreshold) || 0.008
   }));
 }
@@ -105,11 +123,13 @@ function connectWebSocket() {
     if (typeof event.data !== 'string') return;
     try {
       const payload = JSON.parse(event.data);
-      notifyServiceWorker({
-        type: 'OFFSCREEN_ASR_EVENT',
-        tabId: currentTabId,
-        payload
-      });
+      if (payload && payload.type === 'flushed') {
+        if (flushResolver) {
+          flushResolver();
+        }
+        return;
+      }
+      dispatchAsrEvent(currentTabId, payload);
     } catch {
       // Ignore malformed JSON frames
     }
@@ -125,6 +145,9 @@ function connectWebSocket() {
   };
 
   ws.onclose = () => {
+    if (flushResolver) {
+      flushResolver();
+    }
     if (intentionalStop) return;
     notifyServiceWorker({
       type: 'OFFSCREEN_WS_STATE',
@@ -147,10 +170,30 @@ async function stopCaptureInternal(notifyEnded = false) {
   }
 
   if (ws) {
-    try {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'flush' }));
+    if (ws.readyState === WebSocket.OPEN) {
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          flushResolver = null;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 400);
+        flushResolver = finish;
+        try {
+          ws.send(JSON.stringify({ type: 'flush' }));
+        } catch {
+          finish();
+        }
+      });
+      if (pendingAsrEvents.size > 0) {
+        await Promise.allSettled([...pendingAsrEvents]);
       }
+    }
+    flushResolver = null;
+    try {
       ws.onopen = null;
       ws.onmessage = null;
       ws.onerror = null;
@@ -251,6 +294,7 @@ async function startCapture({ streamId, tabId, config }) {
   });
 
   workletNode.port.onmessage = (event) => {
+    if (intentionalStop) return;
     const { pcm, rms } = event.data;
     if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65536) {
       ws.send(pcm);
@@ -294,6 +338,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       } else if (message.type === 'OFFSCREEN_RESET') {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'reset' }));
+        }
+        sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_MEDIA_SYNC') {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          const currentTime = Number(message.currentTime);
+          const playbackRate = Number(message.playbackRate);
+          ws.send(JSON.stringify({
+            type: 'mediaSync',
+            currentTime: Number.isFinite(currentTime) ? currentTime : 0,
+            paused: Boolean(message.paused),
+            playbackRate: Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1
+          }));
+        }
+        sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_SEEK') {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          const currentTime = Number(message.currentTime);
+          ws.send(JSON.stringify({
+            type: 'seek',
+            currentTime: Number.isFinite(currentTime) ? currentTime : 0
+          }));
+        }
+        sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_MUTE_ASR') {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'muteAsr',
+            muted: Boolean(message.muted)
+          }));
         }
         sendResponse({ ok: true });
       } else {

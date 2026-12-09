@@ -5,17 +5,21 @@
  */
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
+const MAX_TRANSCRIPT_ITEMS = 2000;
 
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:8765',
   language: 'auto',
   mode: 'clean',
-  stepMs: 400,
+  stepMs: 250,
+  longStepMs: 1200,
+  tailWindowSec: 3.5,
   silenceCommitMs: 650,
-  maxWindowSec: 12,
+  maxWindowSec: 22,
   silenceThreshold: 0.008,
   fontSize: 22,
-  maxLines: 3,
+  maxLines: 2,
+  maxCharsPerLine: 42,
   overlayOpacity: 0.82
 };
 
@@ -28,7 +32,7 @@ const DEFAULT_SESSION = {
   lastError: '',
   lastSubtitle: null,
   audioRms: 0,
-  transcript: [] // array of { id, text, timestamp }
+  transcript: [] // array of finalized subtitle records (with timed words & speakerId)
 };
 
 async function getSettings() {
@@ -216,7 +220,8 @@ async function stopCapture() {
 
 async function handleAsrEvent(tabId, payload) {
   const session = await getSession();
-  if (session.captureState !== 'capturing' || session.activeTabId !== tabId) return;
+  const isActive = session.captureState === 'capturing' || session.captureState === 'stopping';
+  if (!isActive || session.activeTabId !== tabId) return;
 
   if (payload.type === 'ready') {
     const backendInfo = {
@@ -226,7 +231,9 @@ async function handleAsrEvent(tabId, payload) {
       platform: payload.platform
     };
     await chrome.storage.session.set({ backendInfo, lastError: '' });
-    await sendToTab(tabId, { type: 'OVERLAY_STATUS', status: 'ready', backendInfo });
+    if (session.captureState === 'capturing') {
+      await sendToTab(tabId, { type: 'OVERLAY_STATUS', status: 'ready', backendInfo });
+    }
     await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
     return;
   }
@@ -234,19 +241,45 @@ async function handleAsrEvent(tabId, payload) {
   if (payload.type === 'error') {
     const errText = payload.message || 'ASR backend error';
     await chrome.storage.session.set({ lastError: errText });
-    await sendToTab(tabId, { type: 'OVERLAY_STATUS', status: 'error', message: errText });
+    if (session.captureState === 'capturing') {
+      await sendToTab(tabId, { type: 'OVERLAY_STATUS', status: 'error', message: errText });
+    }
     await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
     return;
   }
 
   if (payload.type === 'subtitle') {
-    const text = (payload.text || '').trim();
+    const isFinal = Boolean(payload.isFinal);
+    if (session.captureState === 'stopping' && !isFinal) return;
+
+    const rawConfirmed = typeof payload.confirmedText === 'string' ? payload.confirmedText : null;
+    const rawLive = typeof payload.liveText === 'string' ? payload.liveText : null;
+    const fallbackText = [rawConfirmed, rawLive]
+      .filter((part) => typeof part === 'string' && part.trim().length > 0)
+      .join(' ');
+    const text = (payload.text || fallbackText || '').trim();
     if (!text) return;
+
+    const startSec =
+      typeof payload.startSec === 'number' && Number.isFinite(payload.startSec)
+        ? payload.startSec
+        : null;
+    const endSec =
+      typeof payload.endSec === 'number' && Number.isFinite(payload.endSec)
+        ? payload.endSec
+        : null;
 
     const subtitle = {
       id: payload.id,
       text,
-      isFinal: Boolean(payload.isFinal),
+      confirmedText: rawConfirmed !== null ? rawConfirmed : (isFinal ? text : ''),
+      liveText: rawLive !== null ? rawLive : (isFinal ? '' : text),
+      tier: payload.tier ?? null,
+      isFinal,
+      startSec,
+      endSec,
+      speakerId: Number.isInteger(payload.speakerId) ? payload.speakerId : 0,
+      words: Array.isArray(payload.words) ? payload.words : [],
       latencyMs: payload.latencyMs ?? null,
       audioSec: payload.audioSec ?? null,
       timestamp: Date.now()
@@ -261,14 +294,16 @@ async function handleAsrEvent(tabId, payload) {
       } else {
         history.push(subtitle);
       }
-      if (history.length > 200) {
-        history.splice(0, history.length - 200);
+      if (history.length > MAX_TRANSCRIPT_ITEMS) {
+        history.splice(0, history.length - MAX_TRANSCRIPT_ITEMS);
       }
       nextState.transcript = history;
     }
 
     await chrome.storage.session.set(nextState);
-    await sendToTab(tabId, { type: 'SUBTITLE_UPDATE', subtitle });
+    if (session.captureState === 'capturing') {
+      await sendToTab(tabId, { type: 'SUBTITLE_UPDATE', subtitle });
+    }
     await broadcastToExtensionViews({ type: 'SUBTITLE_UPDATE', subtitle });
   }
 }
