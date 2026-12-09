@@ -21,7 +21,7 @@
   const MAX_FINAL_ITEMS = 4;
   const FINAL_MAX_AGE_MS = 10000;
   const AUTO_CLEAR_MS = 4000;
-  const MIN_SENTENCE_BREAK_CHARS = 22;
+  const MIN_SENTENCE_BREAK_CHARS = 26;
   const MAX_ANNOUNCED_IDS = 120;
   const MEDIA_SYNC_THROTTLE_MS = 1000;
   const CACHE_EVAL_THROTTLE_MS = 120;
@@ -552,10 +552,6 @@
     return /[.!?]["')\]]*$/.test(tokenText);
   }
 
-  function isClauseBreak(tokenText) {
-    return /[,;:]["')\]]*$/.test(tokenText);
-  }
-
   function normalizeSegment(sub) {
     const isFinal = Boolean(sub.isFinal);
     const hasExplicitSplit = sub.confirmedText != null || sub.liveText != null;
@@ -707,52 +703,6 @@
     return out;
   }
 
-  function measureTokens(tokens, start, end) {
-    if (end <= start) return 0;
-    let total = 0;
-    for (let i = start; i < end; i += 1) {
-      total += tokens[i].text.length;
-    }
-    return total + (end - start - 1);
-  }
-
-  function findBalancedTwoLineSplit(tokens, start, firstBudget, secondBudget) {
-    const n = tokens.length;
-    let bestSplit = -1;
-    let bestScore = Infinity;
-
-    let len1 = 0;
-    for (let k = start + 1; k < n; k += 1) {
-      const prevLen = tokens[k - 1].text.length;
-      len1 = k === start + 1 ? prevLen : len1 + 1 + prevLen;
-      if (len1 > firstBudget) break;
-
-      const len2 = measureTokens(tokens, k, n);
-      if (len2 > secondBudget) continue;
-
-      let score = Math.abs(len1 - len2);
-      const breakToken = tokens[k - 1].text;
-
-      if (isSentenceEnd(breakToken) && len1 >= MIN_SENTENCE_BREAK_CHARS) {
-        score -= 26;
-      } else if (isClauseBreak(breakToken) && len1 >= 16) {
-        score -= 6;
-      }
-
-      // Avoid tiny 1-word orphans on line 2 unless forced by a sentence break
-      if (k === n - 1 && len2 < 10 && !isSentenceEnd(breakToken)) {
-        score += 8;
-      }
-
-      if (score < bestScore) {
-        bestScore = score;
-        bestSplit = k;
-      }
-    }
-
-    return bestSplit;
-  }
-
   function tokensToLineObject(tokensSlice, speakerId, runIndex, isRunStart) {
     const confirmedTokens = [];
     const liveTokens = [];
@@ -789,52 +739,29 @@
     while (cursor < tokens.length) {
       const isFirstLine = lines.length === 0;
       const budget = isFirstLine ? firstLineMaxChars : maxChars;
-      const remainingLen = measureTokens(tokens, cursor, tokens.length);
 
-      if (remainingLen <= budget) {
-        lines.push(
-          tokensToLineObject(tokens.slice(cursor), run.speakerId, runIndex, isFirstLine)
-        );
-        break;
-      }
-
-      // If remaining tokens fit in 2 lines, prefer a balanced 2-line wrap (with .?! preference)
-      const splitIdx = findBalancedTwoLineSplit(tokens, cursor, budget, maxChars);
-      if (splitIdx !== -1) {
-        lines.push(
-          tokensToLineObject(
-            tokens.slice(cursor, splitIdx),
-            run.speakerId,
-            runIndex,
-            isFirstLine
-          )
-        );
-        lines.push(
-          tokensToLineObject(tokens.slice(splitIdx), run.speakerId, runIndex, false)
-        );
-        break;
-      }
-
-      // Otherwise emit one line up to budget, breaking cleanly after . ? ! when >= 22 chars
+      // Greedy forward word wrapping: words fill the current line up to budget
+      // and stay put as later words append onto the next line. If a sentence
+      // ends (. ? !) after >= MIN_SENTENCE_BREAK_CHARS, start the next sentence
+      // cleanly on a new line without reshuffling earlier words.
       let end = cursor;
       let lineLen = 0;
-      let sentenceBreakEnd = -1;
 
       while (end < tokens.length) {
-        const nextLen = end === cursor ? tokens[end].text.length : lineLen + 1 + tokens[end].text.length;
+        const nextLen =
+          end === cursor ? tokens[end].text.length : lineLen + 1 + tokens[end].text.length;
         if (nextLen > budget && end > cursor) break;
         lineLen = nextLen;
         end += 1;
         if (
           lineLen >= MIN_SENTENCE_BREAK_CHARS &&
-          isSentenceEnd(tokens[end - 1].text) &&
-          end < tokens.length
+          isSentenceEnd(tokens[end - 1].text)
         ) {
-          sentenceBreakEnd = end;
+          break;
         }
       }
 
-      const chosenEnd = sentenceBreakEnd !== -1 ? sentenceBreakEnd : Math.max(cursor + 1, end);
+      const chosenEnd = Math.max(cursor + 1, end);
       lines.push(
         tokensToLineObject(
           tokens.slice(cursor, chosenEnd),
@@ -971,6 +898,7 @@
             font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             --rtsubs-font-size: 22px;
             --rtsubs-bg-alpha: 0.82;
+            --rtsubs-min-lines: 2;
           }
         }
 
@@ -1084,7 +1012,9 @@
           }
 
           .caption-box {
+            inline-size: min(86vw, 680px);
             max-inline-size: 100%;
+            box-sizing: border-box;
             padding-block: 10px;
             padding-inline: 18px;
             border-radius: 12px;
@@ -1092,7 +1022,7 @@
             box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
             border: 1px solid rgba(255, 255, 255, 0.12);
             color: #ffffff;
-            text-align: center;
+            text-align: start;
             line-height: 1.36;
             font-size: var(--rtsubs-font-size);
             font-weight: 500;
@@ -1101,13 +1031,12 @@
             user-select: text;
             display: flex;
             flex-direction: column;
-            align-items: center;
+            align-items: stretch;
             gap: 2px;
           }
 
-          .caption-box.is-dialogue {
-            text-align: left;
-            align-items: flex-start;
+          .caption-box.has-captions {
+            min-block-size: calc(var(--rtsubs-font-size) * 1.36 * var(--rtsubs-min-lines, 2) + 24px);
           }
 
           .caption-box:empty {
@@ -1116,6 +1045,7 @@
 
           .caption-line {
             display: block;
+            inline-size: 100%;
             max-inline-size: 100%;
             overflow-wrap: break-word;
           }
@@ -1338,6 +1268,7 @@
     containerEl.classList.remove('is-hidden');
     hostEl.style.setProperty('--rtsubs-font-size', `${clampFontSize(state.settings.fontSize)}px`);
     hostEl.style.setProperty('--rtsubs-bg-alpha', String(clampOpacity(state.settings.overlayOpacity)));
+    hostEl.style.setProperty('--rtsubs-min-lines', String(Math.min(2, clampMaxLines(state.settings.maxLines))));
 
     const dot = shadowRoot.querySelector('.dot');
     dot.classList.remove('is-warn', 'is-error');
@@ -1356,7 +1287,7 @@
 
     flushAnnouncements();
 
-    const { visibleLines, showDialogueDashes } = computeDisplayLines();
+    const { visibleLines } = computeDisplayLines();
     const hasSubtitles = visibleLines.length > 0;
 
     const showInitialWaitingState =
@@ -1372,7 +1303,10 @@
     );
 
     linesEl.textContent = '';
-    linesEl.classList.toggle('is-dialogue', hasSubtitles && showDialogueDashes);
+    linesEl.classList.toggle(
+      'has-captions',
+      hasSubtitles && !(state.status === 'error' && state.statusMessage)
+    );
 
     if (state.status === 'error' && state.statusMessage) {
       const span = document.createElement('span');
@@ -1400,6 +1334,7 @@
     for (const line of visibleLines) {
       const lineDiv = document.createElement('div');
       lineDiv.className = 'caption-line';
+      lineDiv.setAttribute('dir', 'auto');
       lineDiv.style.color = speakerColor(line.speakerId);
 
       if (line.showDash) {

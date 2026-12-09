@@ -25,7 +25,8 @@ void rtsubs_diarizer_session_reset(rtsubs_diarizer_session *s);
 void rtsubs_diarizer_session_destroy(rtsubs_diarizer_session *s);
 
 /* Identifies speaker ID (0..max_speakers-1) for 16 kHz mono float PCM in [-1, 1].
- * Returns last_speaker_id (or 0) if audio is shorter than ~0.45s (7200 samples).
+ * Returns last_speaker_id (or 0) if audio is shorter than 0.70s (11200 samples).
+ * Brand-new speaker clusters are only registered for clips >= 1.10s (17600 samples).
  * Optional out_sim receives best cosine similarity (may be NULL). */
 int rtsubs_diarizer_identify(rtsubs_diarizer_session *s, const float *pcm, size_t count, float *out_sim);
 

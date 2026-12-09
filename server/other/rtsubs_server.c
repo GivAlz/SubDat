@@ -42,7 +42,7 @@
 #define MAX_AUDIO_SAMPLES (35 * SAMPLE_RATE)
 #define VAD_RING_SIZE 50
 #define COMMITTED_TAIL_MAX 6
-#define DIARIZER_MIN_SAMPLES 7200U
+#define DIARIZER_MIN_SAMPLES 11200U
 
 /* ---------- Monotonic clock & math helpers ---------- */
 
@@ -1032,7 +1032,7 @@ static void session_init(ws_session *s, int fd) {
     wl_init(&s->prev_long_words);
     wl_init(&s->last_long_words);
     if (g_asr.diarizer) {
-        s->diarizer_session = rtsubs_diarizer_session_create(g_asr.diarizer, 8, 0.0f);
+        s->diarizer_session = rtsubs_diarizer_session_create(g_asr.diarizer, 0, 0.0f);
     }
     s->last_speaker_id = 0;
     s->utterance_id = 1;
@@ -1374,16 +1374,22 @@ static bool session_transcribe_long(ws_session *s, const float *samples, size_t 
     return true;
 }
 
-/* Partition timed words into acoustic turns (gap >= 0.30 s or sentence-ending .?! after >= 0.55 s),
- * slice matching audio from the active buffer, identify speakers for turns >= 7200 samples,
- * and stamp per-word speaker_id while updating s->last_speaker_id for fast tail words. */
+static void stamp_words_speaker(word_list *words, int speaker_id) {
+    if (!words) return;
+    for (size_t i = 0; i < words->len; i++) {
+        words->items[i].speaker_id = speaker_id;
+    }
+}
+
+/* Finalized-review-only speaker diarization:
+ * Partition timed words into acoustic turns (gap >= 0.35 s or sentence-ending .?! after >= 0.85 s),
+ * slice matching audio from the active buffer, identify speakers for turns >= 11200 samples (0.70 s),
+ * and stamp per-word speaker_id while updating s->last_speaker_id for subsequent live/fast words. */
 static void session_assign_speakers(ws_session *s, word_list *words, const float *audio,
                                     size_t audio_len, double window_start_sec) {
     if (!words || words->len == 0) return;
     if (!s->diarizer_session || !audio || audio_len == 0) {
-        for (size_t i = 0; i < words->len; i++) {
-            words->items[i].speaker_id = 0;
-        }
+        stamp_words_speaker(words, 0);
         s->last_speaker_id = 0;
         return;
     }
@@ -1400,8 +1406,8 @@ static void session_assign_speakers(ws_session *s, word_list *words, const float
                 (words->items[turn_end].start - words->items[turn_end - 1].end) / rate;
             double turn_dur_sec =
                 (words->items[turn_end - 1].end - words->items[turn_start].start) / rate;
-            if (gap_sec >= 0.30 ||
-                (is_sentence_boundary(words->items[turn_end - 1].text) && turn_dur_sec >= 0.55)) {
+            if (gap_sec >= 0.35 ||
+                (is_sentence_boundary(words->items[turn_end - 1].text) && turn_dur_sec >= 0.85)) {
                 break;
             }
             turn_end++;
@@ -1603,7 +1609,8 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
         return;
     }
 
-    session_assign_speakers(s, &words, s->audio, s->audio_len, start_sec);
+    /* Slower-review-only speaker schema: stamp all live/unfinalized words with last_speaker_id. */
+    stamp_words_speaker(&words, s->last_speaker_id);
 
     /* LocalAgreement-2: lock prefix words matching previous long pass behind 1.0 s live margin */
     size_t lcp = longest_common_normalized_prefix(&s->prev_long_words, &words);
@@ -1623,6 +1630,10 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             wl_init(&empty);
             wl_clone_slice(&words, 0, commit_count, &committed);
             wl_clone_slice(&words, commit_count, words.len, &remaining);
+
+            /* Diarize ONLY the finalized committed prefix, then carry updated speaker to remainder. */
+            session_assign_speakers(s, &committed, s->audio, s->audio_len, start_sec);
+            stamp_words_speaker(&remaining, s->last_speaker_id);
 
             double commit_span = committed.items[committed.len - 1].end - committed.items[0].start;
             double commit_audio_sec = commit_span > 0.0 ? (commit_span / rate) : 0.1;
@@ -1795,9 +1806,6 @@ static void session_run_fast_tail(ws_session *s) {
             size_t lcp = longest_common_normalized_prefix(&s->last_long_words, &timed);
             size_t lock_count = s->confirmed_word_count < lcp ? s->confirmed_word_count : lcp;
             if (lock_count > timed.len) lock_count = timed.len;
-            for (size_t i = 0; i < lock_count && i < s->last_long_words.len; i++) {
-                timed.items[i].speaker_id = s->last_long_words.items[i].speaker_id;
-            }
 
             wl_clone_slice(&timed, 0, lock_count, &confirmed_slice);
             wl_clone_slice(&timed, lock_count, timed.len, &live_slice);
@@ -1818,6 +1826,7 @@ static void session_run_fast_tail(ws_session *s) {
         merge_long_and_fast_tail(&s->last_long_words, &tail_tokens, slice_start_sec, slice_end_sec,
                                  s->last_speaker_id, &merged);
         if (merged.len > 0) {
+            stamp_words_speaker(&merged, s->last_speaker_id);
             size_t lock_count =
                 s->confirmed_word_count < merged.len ? s->confirmed_word_count : merged.len;
             wl_clone_slice(&merged, 0, lock_count, &confirmed_slice);

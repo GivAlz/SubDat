@@ -83,7 +83,13 @@ async function checkServerHealth(serverUrl) {
     const engineName = data.engine ? ` (${data.engine})` : '';
     els.serverPill.textContent = `${backendName}${engineName}`;
     els.serverPill.className = 'pill pill-ok';
-    els.backendMeta.textContent = `Connected: ${backendName} · ${data.model || 'Cohere Transcribe 2.0'}`;
+    const metaParts = [`Connected: ${backendName}`];
+    if (data.diarization) {
+      metaParts.push(`diarization: ${data.diarization}`);
+    } else {
+      metaParts.push(data.model || 'Cohere Transcribe 2.0');
+    }
+    els.backendMeta.textContent = metaParts.join(' · ');
     return true;
   } catch {
     currentState.serverHealth = null;

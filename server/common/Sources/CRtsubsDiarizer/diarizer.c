@@ -45,15 +45,18 @@
 #define RTSUBS_PCM16_SCALE      32768.0f
 #define RTSUBS_ENERGY_FLOOR     1e-10f
 
-#define RTSUBS_MIN_SAMPLES      7200u   /* ~0.45 s at 16 kHz */
-#define RTSUBS_MAX_EMB_DIM      512
-#define RTSUBS_FALLBACK_DIM     RTSUBS_NUM_MEL_BINS
-#define RTSUBS_DEFAULT_MAX_SPK  8
-#define RTSUBS_MAX_SPEAKERS_CAP 32
-#define RTSUBS_DEFAULT_SIM_ORT  0.50f
-#define RTSUBS_DEFAULT_SIM_FB   0.78f
-#define RTSUBS_EMA_OLD          0.82f
-#define RTSUBS_EMA_NEW          0.18f
+#define RTSUBS_MIN_SAMPLES              11200u  /* 0.70 s at 16 kHz (match existing speaker) */
+#define RTSUBS_MIN_NEW_SPEAKER_SAMPLES  17600u  /* 1.10 s at 16 kHz (register new speaker cluster) */
+#define RTSUBS_MAX_EMB_DIM              512
+#define RTSUBS_FALLBACK_DIM             RTSUBS_NUM_MEL_BINS
+#define RTSUBS_DEFAULT_MAX_SPK          6
+#define RTSUBS_MAX_SPEAKERS_CAP         32
+#define RTSUBS_DEFAULT_SIM_ORT          0.42f
+#define RTSUBS_DEFAULT_SIM_FB           0.78f
+#define RTSUBS_EMA_OLD                  0.88f
+#define RTSUBS_EMA_NEW                  0.12f
+#define RTSUBS_EMA_CONF_MARGIN          0.08f
+#define RTSUBS_SHORT_MATCH_MARGIN       0.10f
 
 struct rtsubs_diarizer {
     /* Precomputed DSP tables */
@@ -926,7 +929,7 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
         return 0;
     }
 
-    /* Guard against tiny noisy clips (< ~0.45 s) */
+    /* Guard against tiny noisy clips (< 0.70 s) */
     if (!pcm || count < RTSUBS_MIN_SAMPLES) {
         pthread_mutex_lock(&s->mutex);
         int id = s->last_speaker_id;
@@ -956,6 +959,12 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
     pthread_mutex_lock(&s->mutex);
 
     if (s->num_speakers == 0) {
+        if (count < RTSUBS_MIN_NEW_SPEAKER_SAMPLES) {
+            int id = s->last_speaker_id;
+            pthread_mutex_unlock(&s->mutex);
+            if (out_sim) *out_sim = 0.0f;
+            return id;
+        }
         s->emb_dim = emb_dim;
         memcpy(s->centroids[0], emb, (size_t)emb_dim * sizeof(float));
         s->num_speakers = 1;
@@ -977,17 +986,27 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
         }
     }
 
-    int assigned = best_id;
+    int assigned = s->last_speaker_id;
     if (best_sim >= s->sim_threshold) {
         assigned = best_id;
-        float *c = s->centroids[assigned];
-        for (int j = 0; j < dim; ++j) {
-            c[j] = RTSUBS_EMA_OLD * c[j] + RTSUBS_EMA_NEW * emb[j];
+        /* Only update centroid on high-confidence matches so noisy segments never cause drift */
+        if (best_sim >= s->sim_threshold + RTSUBS_EMA_CONF_MARGIN) {
+            float *c = s->centroids[assigned];
+            for (int j = 0; j < dim; ++j) {
+                c[j] = RTSUBS_EMA_OLD * c[j] + RTSUBS_EMA_NEW * emb[j];
+            }
+            (void)l2_normalize(c, dim);
         }
-        (void)l2_normalize(c, dim);
-    } else if (s->num_speakers < s->max_speakers) {
+    } else if (count >= RTSUBS_MIN_NEW_SPEAKER_SAMPLES && s->num_speakers < s->max_speakers) {
         assigned = s->num_speakers++;
         memcpy(s->centroids[assigned], emb, (size_t)dim * sizeof(float));
+    } else if (count < RTSUBS_MIN_NEW_SPEAKER_SAMPLES) {
+        /* Clip is 0.70–1.10 s: match softly or hold last speaker without spawning a noisy cluster */
+        if (best_sim >= s->sim_threshold - RTSUBS_SHORT_MATCH_MARGIN) {
+            assigned = best_id;
+        } else {
+            assigned = s->last_speaker_id;
+        }
     } else {
         assigned = best_id;
     }
