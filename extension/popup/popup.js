@@ -36,6 +36,8 @@ const els = {
   errorBanner: document.getElementById('error-banner'),
   languageSelect: document.getElementById('language-select'),
   modeSelect: document.getElementById('mode-select'),
+  qualitySelect: document.getElementById('quality-select'),
+  qualityHint: document.getElementById('quality-hint'),
   stepSelect: document.getElementById('step-select'),
   linesSelect: document.getElementById('lines-select'),
   fontRange: document.getElementById('font-range'),
@@ -68,6 +70,78 @@ function toHealthUrl(url) {
   return `${base}/health`;
 }
 
+function normalizeQualityMode(value) {
+  return value === 'hybrid' || value === '2b' ? value : 'nano';
+}
+
+function getActiveModels() {
+  const session = currentState.session;
+  if (session?.captureState === 'capturing' && session.backendInfo?.models) {
+    return session.backendInfo.models;
+  }
+  if (currentState.serverHealth?.models) {
+    return currentState.serverHealth.models;
+  }
+  if (session?.captureState === 'capturing') {
+    return session.backendInfo?.models || null;
+  }
+  return null;
+}
+
+function renderBackendMeta() {
+  const data = currentState.serverHealth;
+  if (!data) return;
+
+  const backendName = data.backend || 'cohere';
+  const models = getActiveModels();
+  const metaParts = [`Connected: ${backendName}`];
+  if (data.diarization) {
+    metaParts.push(`diarization: ${data.diarization}`);
+  } else {
+    metaParts.push(data.model || 'Cohere Transcribe 2.0');
+  }
+  if (models) {
+    const twoBState = models['2bLoaded']
+      ? 'loaded'
+      : models['2bAvailable']
+        ? 'available'
+        : 'off';
+    metaParts.push(`2B: ${twoBState}`);
+  }
+  els.backendMeta.textContent = metaParts.join(' · ');
+}
+
+function syncQualityAvailability() {
+  const models = getActiveModels();
+  const savedMode = normalizeQualityMode(currentState.settings?.qualityMode);
+  const hybridOption = els.qualitySelect.querySelector('option[value="hybrid"]');
+  const twoBOption = els.qualitySelect.querySelector('option[value="2b"]');
+
+  if (!models) {
+    if (hybridOption) hybridOption.disabled = false;
+    if (twoBOption) twoBOption.disabled = false;
+    els.qualitySelect.value = savedMode;
+    els.qualityHint.textContent = '';
+    return;
+  }
+
+  const has2b = Boolean(models['2bAvailable']);
+  const loaded2b = Boolean(models['2bLoaded']);
+
+  if (hybridOption) hybridOption.disabled = !has2b;
+  if (twoBOption) twoBOption.disabled = !has2b;
+
+  if (!has2b) {
+    els.qualitySelect.value = savedMode === 'hybrid' || savedMode === '2b' ? 'nano' : savedMode;
+    els.qualityHint.textContent = 'Run ./setup.sh --with-2b to enable Cohere 2B.';
+  } else {
+    els.qualitySelect.value = savedMode;
+    els.qualityHint.textContent = loaded2b
+      ? 'Cohere 2B loaded on GPU.'
+      : 'Cohere 2B available (loads on demand).';
+  }
+}
+
 async function checkServerHealth(serverUrl) {
   els.serverPill.textContent = 'Checking...';
   els.serverPill.className = 'pill pill-checking';
@@ -84,19 +158,15 @@ async function checkServerHealth(serverUrl) {
     const engineName = data.engine ? ` (${data.engine})` : '';
     els.serverPill.textContent = `${backendName}${engineName}`;
     els.serverPill.className = 'pill pill-ok';
-    const metaParts = [`Connected: ${backendName}`];
-    if (data.diarization) {
-      metaParts.push(`diarization: ${data.diarization}`);
-    } else {
-      metaParts.push(data.model || 'Cohere Transcribe 2.0');
-    }
-    els.backendMeta.textContent = metaParts.join(' · ');
+    renderBackendMeta();
+    syncQualityAvailability();
     return true;
   } catch {
     currentState.serverHealth = null;
     els.serverPill.textContent = 'Server offline';
     els.serverPill.className = 'pill pill-error';
     els.backendMeta.textContent = 'Run ./start-server.sh (Mac: cohere-metal · Other: cohere-asr.c)';
+    syncQualityAvailability();
     return false;
   } finally {
     clearTimeout(timer);
@@ -175,6 +245,8 @@ function renderSession() {
     els.errorBanner.textContent = '';
   }
 
+  syncQualityAvailability();
+  renderBackendMeta();
   renderTranscript();
 }
 
@@ -307,6 +379,8 @@ function applySettingsToForm(settings) {
   if (!settings) return;
   els.languageSelect.value = settings.language || 'auto';
   els.modeSelect.value = settings.mode || 'clean';
+  els.qualitySelect.value = normalizeQualityMode(settings.qualityMode);
+  syncQualityAvailability();
 
   const stepMs = Number(settings.stepMs) || 250;
   const validSteps = [250, 400, 750];
@@ -711,6 +785,10 @@ function wireEvents() {
 
   els.modeSelect.addEventListener('change', () => {
     saveSetting({ mode: els.modeSelect.value });
+  });
+
+  els.qualitySelect.addEventListener('change', () => {
+    saveSetting({ qualityMode: els.qualitySelect.value });
   });
 
   els.stepSelect.addEventListener('change', () => {

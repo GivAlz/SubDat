@@ -59,6 +59,7 @@ function sendConfigToServer() {
     type: 'config',
     language: currentConfig.language || 'auto',
     mode: currentConfig.mode || 'clean',
+    qualityMode: currentConfig.qualityMode || 'nano',
     stepMs: Number(currentConfig.stepMs) || 250,
     longStepMs: Number(currentConfig.longStepMs) || 1200,
     tailWindowSec: Number(currentConfig.tailWindowSec) || 3.5,

@@ -6,6 +6,7 @@ VENDOR_DIR="${ROOT_DIR}/vendor"
 MODELS_DIR="${ROOT_DIR}/models"
 
 SKIP_MODEL=0
+WITH_2B=0
 BACKEND=""
 MODEL_VARIANT="nano"
 
@@ -13,6 +14,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-model)
       SKIP_MODEL=1
+      shift
+      ;;
+    --with-2b)
+      WITH_2B=1
       shift
       ;;
     --backend)
@@ -29,12 +34,15 @@ Usage: ./setup.sh [options]
 
 Automatically sets up the native Cohere Transcribe 2.0 backend for this machine:
   - macOS (Apple Silicon): clones & builds BradleyFarquharson/cohere-metal (Swift + Metal)
+    plus vendor/cohere-asr.c (libcohere_asr_metal.a) for optional 2B Hybrid/Definitive modes
   - Other systems (Linux / WSL2 / x86_64): clones & builds antirez/cohere-asr.c (C11)
 
 Options:
   --skip-model               Build the server binary only without downloading/exporting weights
+  --with-2b                  Also download the ~4.3 GB Cohere Transcribe 2.0 2B model into
+                             models/cohere-transcribe-2.0 for Hybrid / Definitive 2B modes
   --backend blas|cuda|rocm   Force a specific cohere-asr.c backend on non-macOS systems
-  --model nano|2b            Model variant to download for cohere-asr.c (default: nano)
+  --model nano|2b            Primary model variant to download for cohere-asr.c (default: nano)
 EOF
       exit 0
       ;;
@@ -49,9 +57,11 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 mkdir -p "${VENDOR_DIR}" "${MODELS_DIR}"
+COHERE_ASR_DIR="${VENDOR_DIR}/cohere-asr.c"
+DOWNLOADED_2B=0
 
 if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && -z "${BACKEND}" ]]; then
-  echo "==> Detected macOS Apple Silicon — setting up cohere-metal"
+  echo "==> Detected macOS Apple Silicon — setting up cohere-metal + cohere-asr.c Metal (optional 2B)"
 
   COHERE_METAL_DIR="${VENDOR_DIR}/cohere-metal"
   if [[ ! -d "${COHERE_METAL_DIR}/.git" ]]; then
@@ -60,6 +70,16 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && -z "${BACKEND}" ]]; then
   else
     echo "==> vendor/cohere-metal already present"
   fi
+
+  if [[ ! -d "${COHERE_ASR_DIR}/.git" ]]; then
+    echo "==> Cloning antirez/cohere-asr.c (for built-in optional 2B support)..."
+    git clone --depth 1 https://github.com/antirez/cohere-asr.c.git "${COHERE_ASR_DIR}"
+  else
+    echo "==> vendor/cohere-asr.c already present"
+  fi
+
+  echo "==> Building vendor/cohere-asr.c libcohere_asr_metal.a..."
+  make -C "${COHERE_ASR_DIR}" -j4 libcohere_asr_metal.a
 
   echo "==> Building rtsubs-mac (release)..."
   (cd "${ROOT_DIR}/server/mac" && swift build -c release)
@@ -82,7 +102,6 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && -z "${BACKEND}" ]]; then
 else
   echo "==> Detected ${OS} (${ARCH}) — setting up antirez/cohere-asr.c"
 
-  COHERE_ASR_DIR="${VENDOR_DIR}/cohere-asr.c"
   if [[ ! -d "${COHERE_ASR_DIR}/.git" ]]; then
     echo "==> Cloning antirez/cohere-asr.c..."
     git clone --depth 1 https://github.com/antirez/cohere-asr.c.git "${COHERE_ASR_DIR}"
@@ -107,6 +126,7 @@ else
   if [[ "${SKIP_MODEL}" -eq 0 ]]; then
     if [[ "${MODEL_VARIANT}" == "2b" ]]; then
       TARGET_MODEL_DIR="${MODELS_DIR}/cohere-transcribe-2.0"
+      DOWNLOADED_2B=1
     else
       MODEL_VARIANT="nano"
       TARGET_MODEL_DIR="${MODELS_DIR}/cohere-transcribe-2.0-nano"
@@ -116,6 +136,12 @@ else
   else
     echo "==> Skipping model download (--skip-model)"
   fi
+fi
+
+if [[ "${SKIP_MODEL}" -eq 0 && "${WITH_2B}" -eq 1 && "${DOWNLOADED_2B}" -eq 0 ]]; then
+  MODEL_2B_DIR="${MODELS_DIR}/cohere-transcribe-2.0"
+  echo "==> Downloading Cohere Transcribe 2.0 (2B, ~4.3 GB) weights into ${MODEL_2B_DIR}..."
+  python3 "${COHERE_ASR_DIR}/download_model.py" 2b -d "${MODEL_2B_DIR}"
 fi
 
 if [[ "${SKIP_MODEL}" -eq 0 ]]; then

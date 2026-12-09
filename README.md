@@ -13,6 +13,8 @@ No cloud API keys, no audio leaves your machine, and the Chrome extension automa
 ## Key Features
 
 - **Two-tier streaming ASR + 10 ms word timestamps:** Fast short-chunk tail passes (~300 ms cadence) deliver instant live edge words, while periodic long-context passes (~1200 ms cadence) refine accuracy with LocalAgreement-2 word locking, word-boundary sliding windows, and 10 ms word-level timestamps.
+- **Runtime-switchable Model quality (Nano / Hybrid / 2B):** Switch directly in the extension popup between **Fast (Nano)**, **Hybrid (Nano live + 2B review)**, and **Definitive (2B only)**. The optional 2B model (~4.3 GB) is **lazy-loaded** on first switch to Hybrid or 2B, using zero extra RAM when running Nano.
+- **Optional off-script noise filtering:** Enable or disable **Filter off-script noise** (`scriptFilter`) in the popup to drop cross-script hallucinations and pure punctuation artifacts when a specific language is selected.
 - **Adaptive noise-floor VAD:** A 50-frame rolling 20th-percentile energy tracker adapts automatically to music, dialogue, and ambient background noise without clipping quiet speech.
 - **Broadcast 2-line × 42-char rolling subtitles + `.srt` export:** The fullscreen-safe Shadow DOM overlay formats live and committed speech into broadcast-style 2-line × 42-character cues and exports clean `.srt` (plus plain `.txt`) transcripts from the popup.
 - **Video time sync & instant IndexedDB cached replay:** Automatically tracks playback time, speed, pause, and seeks on **Netflix**, **YouTube**, and any **HTML5 `<video>`** element. Committed cues are cached locally in IndexedDB per `(title, language)`; seeking back or rewatching replays cached subtitles at 0 ms latency while muting redundant ASR inference.
@@ -62,8 +64,8 @@ chmod +x setup.sh start-server.sh
 
 What `./setup.sh` does automatically:
 - **On macOS (Apple Silicon, macOS 26+ / Xcode 26+):**
-  - Clones `BradleyFarquharson/cohere-metal` into `vendor/cohere-metal`
-  - Builds `server/mac/.build/release/rtsubs-mac`
+  - Clones `BradleyFarquharson/cohere-metal` into `vendor/cohere-metal` and `antirez/cohere-asr.c` into `vendor/cohere-asr.c`
+  - Builds `vendor/cohere-asr.c/libcohere_asr_metal.a` for built-in optional 2B support, then builds `server/mac/.build/release/rtsubs-mac`
   - Exports Cohere Transcribe 2.0 Nano weights once to `~/.cache/cohere-metal/nano`
   - Installs `onnxruntime` into `vendor/cohere-metal/.venv` (if present) for neural diarization
 - **On Linux / WSL2 / other systems:**
@@ -75,9 +77,10 @@ What `./setup.sh` does automatically:
   - Downloads the WeSpeaker CAM++ ONNX model (`~28 MB`, Apache-2.0 / CC-BY-4.0) to `~/.cache/rtsubs/wespeaker_campp.onnx` via `scripts/download_diarization.py`
 
 Optional flags for `./setup.sh`:
+- `./setup.sh --with-2b` — also download the ~4.3 GB Cohere Transcribe 2.0 2B model into `models/cohere-transcribe-2.0` to unlock **Hybrid (Nano live + 2B review)** and **Definitive (2B only)** modes
 - `./setup.sh --skip-model` — build binary only (skip ASR & diarization model downloads)
 - `./setup.sh --backend cuda` / `rocm` / `blas` / `metal` — override auto-detected `cohere-asr.c` backend
-- `./setup.sh --model 2b` — download the full 2B model for `cohere-asr.c`
+- `./setup.sh --model 2b` — download the full 2B model as the primary model for `cohere-asr.c`
 
 ### 2. Start the local ASR server
 
@@ -85,9 +88,11 @@ Optional flags for `./setup.sh`:
 ./start-server.sh
 ```
 
+If `models/cohere-transcribe-2.0/config.json` is present (installed via `./setup.sh --with-2b`), `./start-server.sh` automatically passes `--model-2b models/cohere-transcribe-2.0` on both macOS and other systems. The 2B model is **lazy-loaded** on first switch to Hybrid or 2B, so it consumes zero extra RAM unless selected.
+
 Server options:
-- **macOS (`rtsubs-mac`):** `--port 8765`, `--host 127.0.0.1`, `--model-dir PATH`, `--encoder gpu|ane`, `--no-keep-warm`, `--diarizer-model PATH`, `--ort-lib PATH`, `--no-diarization`
-- **Other (`rtsubs-server`):** `-d MODEL_DIR`, `--port 8765`, `--host 127.0.0.1`, `-t THREADS`, `--diarizer-model PATH`, `--ort-lib PATH`, `--no-diarization`
+- **macOS (`rtsubs-mac`):** `--port 8765`, `--host 127.0.0.1`, `--model-dir PATH`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--encoder gpu|ane`, `--no-keep-warm`, `--diarizer-model PATH`, `--ort-lib PATH`, `--no-diarization`, `-v` / `--verbose` (or `RTSUBS_VERBOSE=1`)
+- **Other (`rtsubs-server`):** `-d MODEL_DIR`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--port 8765`, `--host 127.0.0.1`, `-t THREADS`, `--diarizer-model PATH`, `--ort-lib PATH`, `--no-diarization`, `-v` / `--verbose` (or `RTSUBS_VERBOSE=1`)
 
 ### 3. Load the Chrome Extension
 
@@ -95,6 +100,15 @@ Server options:
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select the `extension/` folder in this repository.
 4. Open any tab with audio (Netflix, YouTube, Twitch, Google Meet, podcast, or any HTML5 `<video>`), click the **RTSubs** toolbar icon, confirm the green backend badge, and click **Start Live Subtitles**.
+
+### Popup Quality & Filtering Options
+
+- **Model quality** (switchable live during a session):
+  - **Fast (Nano):** Uses Cohere Transcribe 2.0 Nano for all live and finalized passes for minimum latency and memory footprint.
+  - **Hybrid (Nano live + 2B review):** Uses Nano for instant live edge updates while re-transcribing finalized pause and sliding-window commits with Cohere Transcribe 2.0 2B for higher final accuracy and `.srt` quality (lazy-loads 2B on first switch).
+  - **Definitive (2B only):** Runs Cohere Transcribe 2.0 2B for all passes (falls back gracefully to Nano if 2B weights are not installed).
+- **Filter off-script noise:** Optional toggle (enabled by default) that filters out cross-script hallucination tokens and pure punctuation noise whenever a specific language (other than `auto`) is selected.
+- **Verbose server diagnostics (`--verbose` / `-v`):** Logs per-pass timing, `model=nano|2b`, speaker similarity, script-filter drops, and text previews to `stderr`.
 
 ---
 
@@ -109,18 +123,18 @@ Arabic (`ar`), German (`de`), Greek (`el`), English (`en`), Spanish (`es`), Fren
 
 Both native servers expose the exact same local API on `127.0.0.1:8765`:
 
-- `GET /health` → JSON status `{ ok, backend, platform, engine, model, wordTimestamps, diarization, languages }`
+- `GET /health` → JSON status `{ ok, backend, platform, engine, model, wordTimestamps, diarization, models: { nano, 2bAvailable, 2bLoaded }, languages }`
 - `WS /ws`:
   - **Client → Server (Binary):** 16 kHz mono signed 16-bit little-endian PCM (`s16le`)
   - **Client → Server (Text JSON):**
-    - `{"type":"config","language":"auto","mode":"clean","stepMs":300,"longStepMs":1200,"tailWindowSec":3.5,"silenceCommitMs":650,"maxWindowSec":22,"silenceThreshold":0.008}`
+    - `{"type":"config","language":"auto","mode":"clean","qualityMode":"nano"|"hybrid"|"2b","scriptFilter":true,"stepMs":300,"longStepMs":1200,"tailWindowSec":3.5,"silenceCommitMs":650,"maxWindowSec":22,"silenceThreshold":0.008}`
     - `{"type":"mediaSync","currentTime":124.5,"playbackRate":1.0,"paused":false}` — anchor subtitle timestamps to video media time
     - `{"type":"seek","currentTime":42.0}` — reset active audio window on seek while preserving learned speaker centroids
     - `{"type":"muteAsr","muted":true}` — pause/resume ASR inference during cached IndexedDB replay
     - `{"type":"reset"}` — reset timeline, audio buffer, and speaker clusters
     - `{"type":"flush"}` — finalize any buffered speech and reply with `{"type":"flushed"}`
   - **Server → Client (Text JSON):**
-    - `{"type":"ready","backend":"...","platform":"...","engine":"...","model":"...","wordTimestamps":true,"diarization":"wespeaker-cam++"}`
-    - `{"type":"subtitle","id":1,"confirmedText":"...","liveText":"...","text":"...","tier":"fast"|"long","isFinal":false,"startSec":12.340,"endSec":14.560,"speakerId":0,"latencyMs":16.2,"audioSec":2.22,"words":[{"text":"Hello","start":12.340,"end":12.610,"speakerId":0}]}` (`words` is included on both `tier: "long"` and `isFinal: true` updates)
+    - `{"type":"ready","backend":"...","platform":"...","engine":"...","model":"...","wordTimestamps":true,"diarization":"wespeaker-cam++","qualityMode":"nano","models":{"nano":true,"2bAvailable":true,"2bLoaded":false}}` (sent on connect and updated whenever `qualityMode` changes)
+    - `{"type":"subtitle","id":1,"confirmedText":"...","liveText":"...","text":"...","tier":"fast"|"long","modelTier":"nano"|"2b","isFinal":false,"startSec":12.340,"endSec":14.560,"speakerId":0,"latencyMs":16.2,"audioSec":2.22,"words":[{"text":"Hello","start":12.340,"end":12.610,"speakerId":0}]}` (`words` is included on both `tier: "long"` and `isFinal: true` updates)
     - `{"type":"flushed"}`
     - `{"type":"error","message":"..."}`

@@ -10,11 +10,21 @@ let package = Package(
         .package(path: "../common"),
     ],
     targets: [
+        .target(
+            name: "CCohereAsr",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "rtsubs-mac",
             dependencies: [
+                "CCohereAsr",
                 .product(name: "CohereMetal", package: "cohere-metal"),
                 .product(name: "CRtsubsDiarizer", package: "common"),
+            ],
+            linkerSettings: [
+                .unsafeFlags(["../../vendor/cohere-asr.c/libcohere_asr_metal.a"]),
+                .linkedFramework("Foundation"),
+                .linkedFramework("Metal"),
             ]
         ),
     ],

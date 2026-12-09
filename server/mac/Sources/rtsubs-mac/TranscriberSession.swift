@@ -2,9 +2,16 @@ import CohereMetal
 import CRtsubsDiarizer
 import Foundation
 
+enum QualityMode: String {
+    case nano
+    case hybrid
+    case full2b = "2b"
+}
+
 struct SessionConfig {
     var language: String = "auto"
     var mode: Engine.Mode = .clean
+    var qualityMode: QualityMode = .nano
     var stepMs: Int = 250           // Fast short-chunk tail cadence
     var longStepMs: Int = 1200      // High-accuracy long-context refinement cadence
     var tailWindowSec: Double = 3.5 // Short-chunk window for ultra-low-latency edge words
@@ -217,12 +224,14 @@ final class TranscriberSession {
     ]
 
     private let engine: Engine
+    private let cohere2B: Cohere2BManager
     private let engineQueue: DispatchQueue
     private let conn: WebSocketConnection
     private let backendEngineLabel: String
     private let keepWarmEnabled: Bool
     private let diarizationBackend: String
     private let verbose: Bool
+    private let onQualityModeChange: ((String) -> Void)?
     private var diarizerSession: OpaquePointer?
     private var lastSpeakerId: Int = 0
 
@@ -267,21 +276,25 @@ final class TranscriberSession {
 
     init(
         engine: Engine,
+        cohere2B: Cohere2BManager,
         engineQueue: DispatchQueue,
         conn: WebSocketConnection,
         backendEngineLabel: String,
         keepWarmEnabled: Bool,
         diarizer: OpaquePointer?,
         diarizationBackend: String,
-        verbose: Bool = false
+        verbose: Bool = false,
+        onQualityModeChange: ((String) -> Void)? = nil
     ) {
         self.engine = engine
+        self.cohere2B = cohere2B
         self.engineQueue = engineQueue
         self.conn = conn
         self.backendEngineLabel = backendEngineLabel
         self.keepWarmEnabled = keepWarmEnabled
         self.diarizationBackend = diarizationBackend
         self.verbose = verbose
+        self.onQualityModeChange = onQualityModeChange
         if let diarizer {
             self.diarizerSession = rtsubs_diarizer_session_create(diarizer, 0, 0)
         } else {
@@ -297,17 +310,28 @@ final class TranscriberSession {
         }
     }
 
+    private func sendReady() {
+        sendJSON([
+            "type": "ready",
+            "backend": "cohere-metal",
+            "platform": "macos",
+            "engine": backendEngineLabel,
+            "model": engine.model.config.model,
+            "models": [
+                "nano": true,
+                "2bAvailable": cohere2B.isAvailable,
+                "2bLoaded": cohere2B.isLoaded,
+            ],
+            "qualityMode": config.qualityMode.rawValue,
+            "diarization": diarizationBackend,
+        ])
+    }
+
     func start() {
         engineQueue.async { [weak self] in
             guard let self, !self.closed else { return }
-            self.sendJSON([
-                "type": "ready",
-                "backend": "cohere-metal",
-                "platform": "macos",
-                "engine": self.backendEngineLabel,
-                "model": self.engine.model.config.model,
-                "diarization": self.diarizationBackend,
-            ])
+            self.onQualityModeChange?(self.config.qualityMode.rawValue)
+            self.sendReady()
 
             if self.keepWarmEnabled {
                 let timer = DispatchSource.makeTimerSource(queue: self.engineQueue)
@@ -315,7 +339,7 @@ final class TranscriberSession {
                 timer.setEventHandler { [weak self] in
                     guard let self, !self.closed else { return }
                     let idleSec = Double(DispatchTime.now().uptimeNanoseconds - self.lastActivityTime.uptimeNanoseconds) / 1e9
-                    if !self.isMuted && !self.isPaused && idleSec >= 1.5 && idleSec <= 12.0 {
+                    if !self.isMuted && !self.isPaused && self.config.qualityMode != .full2b && idleSec >= 1.5 && idleSec <= 12.0 {
                         try? self.engine.keepWarm()
                     }
                 }
@@ -378,6 +402,29 @@ final class TranscriberSession {
                     self.config.scriptFilter = sf
                 } else if let sfNum = obj["scriptFilter"] as? NSNumber {
                     self.config.scriptFilter = sfNum.boolValue
+                }
+                if let qmStr = obj["qualityMode"] as? String,
+                   let requested = QualityMode(rawValue: qmStr)
+                {
+                    let prevMode = self.config.qualityMode
+                    let wasLoaded = self.cohere2B.isLoaded
+                    if requested == .hybrid || requested == .full2b {
+                        if self.cohere2B.isAvailable {
+                            if self.cohere2B.ensureLoaded() {
+                                self.config.qualityMode = requested
+                            } else {
+                                self.config.qualityMode = .nano
+                            }
+                        } else {
+                            self.config.qualityMode = .nano
+                        }
+                    } else {
+                        self.config.qualityMode = .nano
+                    }
+                    self.onQualityModeChange?(self.config.qualityMode.rawValue)
+                    if self.config.qualityMode != prevMode || self.cohere2B.isLoaded != wasLoaded || requested != self.config.qualityMode {
+                        self.sendReady()
+                    }
                 }
 
             case "reset":
@@ -621,11 +668,45 @@ final class TranscriberSession {
         config.language != "zh" && config.language != "ja"
     }
 
-    private func transcribeLong(_ samples: [Float], startSec: Double) throws -> (text: String, words: [TimedWord], wallMs: Double) {
-        let t0 = DispatchTime.now().uptimeNanoseconds
+    private func transcribeLong(
+        _ samples: [Float],
+        startSec: Double,
+        use2B: Bool
+    ) throws -> (text: String, words: [TimedWord], wallMs: Double, modelTier: String) {
         let rate = effectivePlaybackRate
         let duration = (Double(samples.count) / Double(Self.sampleRate)) * rate
 
+        if use2B {
+            if let res2B = cohere2B.transcribe(
+                samples,
+                mode: config.mode,
+                language: config.language,
+                timestamps: supportsWordTimestamps
+            ) {
+                let trimmed = res2B.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !Engine.hasLoop(trimmed) {
+                    let words: [TimedWord]
+                    if !res2B.words.isEmpty {
+                        words = res2B.words.map {
+                            TimedWord(
+                                text: $0.0,
+                                start: roundMs(startSec + $0.1 * rate),
+                                end: roundMs(startSec + $0.2 * rate),
+                                speakerId: 0
+                            )
+                        }
+                    } else {
+                        words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
+                    }
+                    return (trimmed, words, res2B.wallMs, "2b")
+                }
+                return ("", [], res2B.wallMs, "2b")
+            } else if verbose {
+                stderrPrint("[rtsubs-mac] WARNING: Cohere 2B transcription failed; falling back to Nano")
+            }
+        }
+
+        let t0 = DispatchTime.now().uptimeNanoseconds
         if supportsWordTimestamps {
             do {
                 let res = try engine.transcribe(samples, mode: config.mode, language: config.language, timestamps: true)
@@ -645,9 +726,9 @@ final class TranscriberSession {
                     } else {
                         words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
                     }
-                    return (trimmed, words, wallMs)
+                    return (trimmed, words, wallMs, "nano")
                 }
-                return ("", [], wallMs)
+                return ("", [], wallMs, "nano")
             } catch {
                 // Fall back to untimed transcription if alignment heads aren't available in bundle
             }
@@ -656,18 +737,19 @@ final class TranscriberSession {
         let (rawText, _) = try engine.transcribe(samples, mode: config.mode, language: config.language)
         let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return ("", [], wallMs) }
+        guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return ("", [], wallMs, "nano") }
         let words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
-        return (trimmed, words, wallMs)
+        return (trimmed, words, wallMs, "nano")
     }
 
     private func runLongPass(forceSlide: Bool) {
         let rate = effectivePlaybackRate
         let startSec = sampleToTimeSec(windowStartSample)
         let endSec = sampleToTimeSec(windowStartSample + Int64(longBuffer.count))
+        let use2BForLong = (config.qualityMode == .full2b)
 
         do {
-            let (text, rawWords, wallMs) = try transcribeLong(longBuffer, startSec: startSec)
+            let (text, rawWords, wallMs, passModelTier) = try transcribeLong(longBuffer, startSec: startSec, use2B: use2BForLong)
             lastActivityTime = DispatchTime.now()
             guard !text.isEmpty else { return }
 
@@ -676,8 +758,8 @@ final class TranscriberSession {
             let wasFiltered = filteredWords.map(\.text) != rawWords.map(\.text)
             if filteredWords.isEmpty {
                 if verbose {
-                    stderrPrint(String(format: "[rtsubs-mac] [long] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       wallMs, longAudioSec, smoothedNoiseFloor, text))
+                    stderrPrint(String(format: "[rtsubs-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, text))
                 }
                 return
             }
@@ -702,30 +784,87 @@ final class TranscriberSession {
             if shouldSlide {
                 let commitCount = chooseSlideCommitCount(words: words, confirmedCount: newConfirmed, windowEndSec: endSec)
                 if commitCount > 0 && commitCount < words.count {
-                    let (committed, sim) = diarizeWords(
-                        Array(words[0..<commitCount]),
-                        audio: longBuffer,
-                        windowStartSec: startSec
-                    )
-                    let remaining = stampSpeaker(Array(words[commitCount...]), speakerId: lastSpeakerId)
-                    logFinalVerbose(words: committed, sim: sim, wallMs: wallMs, fallbackStartSec: startSec, filtered: wasFiltered)
-                    emitSubtitle(
-                        confirmedWords: committed,
-                        liveWords: [],
-                        tier: "long",
-                        isFinal: true,
-                        latencyMs: wallMs,
-                        audioSec: max(0.0, committed.last!.end - committed.first!.start)
-                    )
-                    rememberCommittedTail(committed)
-
-                    // Slide longBuffer cleanly right at the committed word's end timestamp
-                    let cutSec = committed.last!.end
+                    let cutSec = words[commitCount - 1].end
                     let cutAudioSec = (cutSec - startSec) / max(0.25, rate)
                     let cutOffsetSamples = max(
                         Self.sampleRate,
                         min(longBuffer.count - Self.sampleRate, Int(cutAudioSec * Double(Self.sampleRate)))
                     )
+
+                    if config.qualityMode == .hybrid {
+                        // Hybrid mode: re-transcribe the committed slide slice with Cohere 2B for final accuracy
+                        let committedSlice = Array(longBuffer[0..<cutOffsetSamples])
+                        let (rawText2B, rawWords2B, wallMs2B, commitTier) = try transcribeLong(
+                            committedSlice,
+                            startSec: startSec,
+                            use2B: true
+                        )
+                        lastActivityTime = DispatchTime.now()
+                        let filtered2B = ScriptFilter.filterWords(rawWords2B, language: config.language, enabled: config.scriptFilter)
+                        let filtered2BFlag = filtered2B.map(\.text) != rawWords2B.map(\.text)
+                        if filtered2B.isEmpty {
+                            if verbose && !rawText2B.isEmpty {
+                                let sliceAudioSec = Double(committedSlice.count) / Double(Self.sampleRate)
+                                stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                                   commitTier, wallMs2B, sliceAudioSec, smoothedNoiseFloor, rawText2B))
+                            }
+                        } else {
+                            let deduped2B = stripCommittedOverlap(filtered2B)
+                            if !deduped2B.isEmpty {
+                                let (committed, sim) = diarizeWords(
+                                    deduped2B,
+                                    audio: committedSlice,
+                                    windowStartSec: startSec
+                                )
+                                logFinalVerbose(
+                                    words: committed,
+                                    sim: sim,
+                                    wallMs: wallMs2B,
+                                    fallbackStartSec: startSec,
+                                    filtered: filtered2BFlag,
+                                    modelTier: commitTier
+                                )
+                                emitSubtitle(
+                                    confirmedWords: committed,
+                                    liveWords: [],
+                                    tier: "long",
+                                    modelTier: commitTier,
+                                    isFinal: true,
+                                    latencyMs: wallMs2B,
+                                    audioSec: Double(committedSlice.count) / Double(Self.sampleRate)
+                                )
+                                rememberCommittedTail(committed)
+                            }
+                        }
+                    } else {
+                        let (committed, sim) = diarizeWords(
+                            Array(words[0..<commitCount]),
+                            audio: longBuffer,
+                            windowStartSec: startSec
+                        )
+                        logFinalVerbose(
+                            words: committed,
+                            sim: sim,
+                            wallMs: wallMs,
+                            fallbackStartSec: startSec,
+                            filtered: wasFiltered,
+                            modelTier: passModelTier
+                        )
+                        emitSubtitle(
+                            confirmedWords: committed,
+                            liveWords: [],
+                            tier: "long",
+                            modelTier: passModelTier,
+                            isFinal: true,
+                            latencyMs: wallMs,
+                            audioSec: max(0.0, committed.last!.end - committed.first!.start)
+                        )
+                        rememberCommittedTail(committed)
+                    }
+
+                    let remaining = stampSpeaker(Array(words[commitCount...]), speakerId: lastSpeakerId)
+
+                    // Slide longBuffer cleanly right at the committed word's end timestamp
                     longBuffer.removeFirst(cutOffsetSamples)
                     windowStartSample += Int64(cutOffsetSamples)
                     utteranceId += 1
@@ -741,6 +880,7 @@ final class TranscriberSession {
                             confirmedWords: [],
                             liveWords: remaining,
                             tier: "long",
+                            modelTier: passModelTier,
                             isFinal: false,
                             latencyMs: wallMs,
                             audioSec: Double(longBuffer.count) / Double(Self.sampleRate)
@@ -752,14 +892,19 @@ final class TranscriberSession {
                     let splitIdx = findQuietestSplit(in: longBuffer)
                     let headSlice = Array(longBuffer[0..<splitIdx])
                     let tailSlice = Array(longBuffer[splitIdx...])
-                    let (headText, headWords, headMs) = try transcribeLong(headSlice, startSec: startSec)
+                    let use2BForCommit = (config.qualityMode == .hybrid || config.qualityMode == .full2b)
+                    let (headText, headWords, headMs, headModelTier) = try transcribeLong(
+                        headSlice,
+                        startSec: startSec,
+                        use2B: use2BForCommit
+                    )
                     let headFiltered = ScriptFilter.filterWords(headWords, language: config.language, enabled: config.scriptFilter)
                     let headWasFiltered = headFiltered.map(\.text) != headWords.map(\.text)
                     if headFiltered.isEmpty {
                         if verbose && !headText.isEmpty {
                             let headAudioSec = Double(headSlice.count) / Double(Self.sampleRate)
-                            stderrPrint(String(format: "[rtsubs-mac] [final] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                               headMs, headAudioSec, smoothedNoiseFloor, headText))
+                            stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                               headModelTier, headMs, headAudioSec, smoothedNoiseFloor, headText))
                         }
                     } else {
                         let headDeduped = stripCommittedOverlap(headFiltered)
@@ -769,11 +914,19 @@ final class TranscriberSession {
                                 audio: headSlice,
                                 windowStartSec: startSec
                             )
-                            logFinalVerbose(words: deduped, sim: sim, wallMs: headMs, fallbackStartSec: startSec, filtered: headWasFiltered)
+                            logFinalVerbose(
+                                words: deduped,
+                                sim: sim,
+                                wallMs: headMs,
+                                fallbackStartSec: startSec,
+                                filtered: headWasFiltered,
+                                modelTier: headModelTier
+                            )
                             emitSubtitle(
                                 confirmedWords: deduped,
                                 liveWords: [],
                                 tier: "long",
+                                modelTier: headModelTier,
                                 isFinal: true,
                                 latencyMs: headMs,
                                 audioSec: Double(headSlice.count) / Double(Self.sampleRate)
@@ -801,8 +954,8 @@ final class TranscriberSession {
             if verbose {
                 let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
                 let filteredTag = wasFiltered ? " [filtered]" : ""
-                stderrPrint(String(format: "[rtsubs-mac] [long] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
-                                   wallMs, longAudioSec, smoothedNoiseFloor, filteredTag, words.map(\.text).joined(separator: sep)))
+                stderrPrint(String(format: "[rtsubs-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
+                                   passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, filteredTag, words.map(\.text).joined(separator: sep)))
             }
 
             let confirmedSlice = Array(words[0..<confirmedWordCount])
@@ -811,6 +964,7 @@ final class TranscriberSession {
                 confirmedWords: confirmedSlice,
                 liveWords: liveSlice,
                 tier: "long",
+                modelTier: passModelTier,
                 isFinal: false,
                 latencyMs: wallMs,
                 audioSec: longAudioSec
@@ -835,10 +989,24 @@ final class TranscriberSession {
             slice = Array(longBuffer[tailStartOffset...])
         }
 
-        let t0 = DispatchTime.now().uptimeNanoseconds
         do {
-            let (rawText, _) = try engine.transcribe(slice, mode: config.mode, language: config.language)
-            let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+            let rawText: String
+            let wallMs: Double
+            let modelTier: String
+
+            if config.qualityMode == .full2b,
+               let res2B = cohere2B.transcribe(slice, mode: config.mode, language: config.language, timestamps: false)
+            {
+                rawText = res2B.text
+                wallMs = res2B.wallMs
+                modelTier = "2b"
+            } else {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                let (nanoText, _) = try engine.transcribe(slice, mode: config.mode, language: config.language)
+                wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+                rawText = nanoText
+                modelTier = "nano"
+            }
             lastActivityTime = DispatchTime.now()
 
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -854,8 +1022,8 @@ final class TranscriberSession {
             let wasFiltered = tailTokens != rawTailTokens
             if tailTokens.isEmpty {
                 if verbose {
-                    stderrPrint(String(format: "[rtsubs-mac] [fast] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       wallMs, sliceAudioSec, smoothedNoiseFloor, trimmed))
+                    stderrPrint(String(format: "[rtsubs-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, trimmed))
                 }
                 return
             }
@@ -863,8 +1031,8 @@ final class TranscriberSession {
             if verbose {
                 let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
                 let filteredTag = wasFiltered ? " [filtered]" : ""
-                stderrPrint(String(format: "[rtsubs-mac] [fast] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
-                                   wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, tailTokens.joined(separator: sep)))
+                stderrPrint(String(format: "[rtsubs-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
+                                   modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, tailTokens.joined(separator: sep)))
             }
 
             if tailStartOffset == 0 || lastLongWords.isEmpty {
@@ -883,6 +1051,7 @@ final class TranscriberSession {
                     confirmedWords: Array(timed[0..<lockCount]),
                     liveWords: Array(timed[lockCount...]),
                     tier: "fast",
+                    modelTier: modelTier,
                     isFinal: false,
                     latencyMs: wallMs,
                     audioSec: Double(slice.count) / Double(Self.sampleRate)
@@ -905,6 +1074,7 @@ final class TranscriberSession {
                     confirmedWords: Array(merged[0..<lockCount]),
                     liveWords: Array(merged[lockCount...]),
                     tier: "fast",
+                    modelTier: modelTier,
                     isFinal: false,
                     latencyMs: wallMs,
                     audioSec: Double(slice.count) / Double(Self.sampleRate)
@@ -926,26 +1096,36 @@ final class TranscriberSession {
             slice = longBuffer
         }
 
+        let use2BForCommit = (config.qualityMode == .hybrid || config.qualityMode == .full2b)
+
         do {
-            let (rawText, rawWords, wallMs) = try transcribeLong(slice, startSec: startSec)
+            let (rawText, rawWords, wallMs, modelTier) = try transcribeLong(slice, startSec: startSec, use2B: use2BForCommit)
             lastActivityTime = DispatchTime.now()
             let filteredWords = ScriptFilter.filterWords(rawWords, language: config.language, enabled: config.scriptFilter)
             let wasFiltered = filteredWords.map(\.text) != rawWords.map(\.text)
             if filteredWords.isEmpty {
                 if verbose && !rawText.isEmpty {
                     let sliceAudioSec = Double(slice.count) / Double(Self.sampleRate)
-                    stderrPrint(String(format: "[rtsubs-mac] [final] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       wallMs, sliceAudioSec, smoothedNoiseFloor, rawText))
+                    stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, rawText))
                 }
             } else {
                 let deduped = stripCommittedOverlap(filteredWords)
                 if !deduped.isEmpty {
                     let (words, sim) = diarizeWords(deduped, audio: slice, windowStartSec: startSec)
-                    logFinalVerbose(words: words, sim: sim, wallMs: wallMs, fallbackStartSec: startSec, filtered: wasFiltered)
+                    logFinalVerbose(
+                        words: words,
+                        sim: sim,
+                        wallMs: wallMs,
+                        fallbackStartSec: startSec,
+                        filtered: wasFiltered,
+                        modelTier: modelTier
+                    )
                     emitSubtitle(
                         confirmedWords: words,
                         liveWords: [],
                         tier: "long",
+                        modelTier: modelTier,
                         isFinal: true,
                         latencyMs: wallMs,
                         audioSec: Double(slice.count) / Double(Self.sampleRate)
@@ -960,7 +1140,14 @@ final class TranscriberSession {
         resetWindow(incrementId: true, resetTimeline: false)
     }
 
-    private func logFinalVerbose(words: [TimedWord], sim: Float?, wallMs: Double, fallbackStartSec: Double, filtered: Bool) {
+    private func logFinalVerbose(
+        words: [TimedWord],
+        sim: Float?,
+        wallMs: Double,
+        fallbackStartSec: Double,
+        filtered: Bool,
+        modelTier: String
+    ) {
         guard verbose, !words.isEmpty else { return }
         let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
         let fullText = words.map(\.text).joined(separator: sep)
@@ -969,8 +1156,8 @@ final class TranscriberSession {
         let s0 = words.first?.start ?? fallbackStartSec
         let s1 = words.last?.end ?? s0
         let filteredTag = filtered ? " [filtered]" : ""
-        stderrPrint(String(format: "[rtsubs-mac] [final] spk=%d sim=%@ %.1fms %.1fs->%.1fs%@ text=\"%@\"",
-                           spk, simStr, wallMs, s0, s1, filteredTag, fullText))
+        stderrPrint(String(format: "[rtsubs-mac] [final] [%@] spk=%d sim=%@ %.1fms %.1fs->%.1fs%@ text=\"%@\"",
+                           modelTier, spk, simStr, wallMs, s0, s1, filteredTag, fullText))
     }
 
     // MARK: - Speaker diarization (finalized-review-only pass)
@@ -1261,6 +1448,7 @@ final class TranscriberSession {
         confirmedWords: [TimedWord],
         liveWords: [TimedWord],
         tier: String,
+        modelTier: String,
         isFinal: Bool,
         latencyMs: Double,
         audioSec: Double
@@ -1274,7 +1462,7 @@ final class TranscriberSession {
 
         let speakerId = allWords.last?.speakerId ?? 0
         let speakerSig = allWords.map { String($0.speakerId) }.joined(separator: ",")
-        let signature = "\(utteranceId)|\(tier)|\(isFinal)|\(speakerId)|\(speakerSig)|\(confirmedText)|\(liveText)"
+        let signature = "\(utteranceId)|\(tier)|\(modelTier)|\(isFinal)|\(speakerId)|\(speakerSig)|\(confirmedText)|\(liveText)"
         if !isFinal && signature == lastEmittedSignature { return }
         lastEmittedSignature = signature
 
@@ -1289,6 +1477,7 @@ final class TranscriberSession {
             "liveText": liveText,
             "text": fullText,
             "tier": tier,
+            "modelTier": modelTier,
             "isFinal": isFinal,
             "startSec": roundMs(startSec),
             "endSec": roundMs(max(startSec, endSec)),

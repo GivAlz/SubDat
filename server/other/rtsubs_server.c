@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -30,12 +31,17 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "cohere_asr.h"
 #include "diarizer.h"
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #define SAMPLE_RATE 16000
 #define MAX_WS_FRAME (4 * 1024 * 1024)
@@ -956,19 +962,159 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
 
 /* ---------- Shared ASR context ---------- */
 
+enum {
+    QUALITY_NANO   = 0,
+    QUALITY_HYBRID = 1,
+    QUALITY_2B     = 2,
+};
+
+static const char *quality_mode_name(int qm) {
+    if (qm == QUALITY_HYBRID) return "hybrid";
+    if (qm == QUALITY_2B) return "2b";
+    return "nano";
+}
+
+/* cohere_variant() returns "Transcribe 2 Nano" (nenc==24) or "Transcribe 2" (2B). */
+static const char *normalize_cohere_variant(const cohere_ctx *ctx) {
+    const char *raw = ctx ? cohere_variant(ctx) : NULL;
+    if (!raw) return "nano";
+    for (const char *p = raw; *p; p++) {
+        if ((p[0] == 'n' || p[0] == 'N') &&
+            (p[1] == 'a' || p[1] == 'A') &&
+            (p[2] == 'n' || p[2] == 'N') &&
+            (p[3] == 'o' || p[3] == 'O')) {
+            return "nano";
+        }
+    }
+    return "2b";
+}
+
+static bool dir_has_config_json(const char *dir) {
+    if (!dir || !dir[0]) return false;
+    size_t dlen = strlen(dir);
+    if (dlen + sizeof("/config.json") > PATH_MAX) return false;
+    char path[PATH_MAX];
+    memcpy(path, dir, dlen);
+    memcpy(path + dlen, "/config.json", sizeof("/config.json"));
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 typedef struct {
     cohere_ctx *ctx;
     bool has_timed;
+    cohere_ctx *ctx_2b;
+    bool has_timed_2b;
+    char model_2b_dir[PATH_MAX];
+    int has_2b_available;
+    int is_2b_loaded;
+    int load_2b_failed;
+    int nano_only;
+    int threads;
     pthread_mutex_t mu;
     const char *backend;
     const char *variant;
+    const char *variant_2b;
     rtsubs_diarizer *diarizer;
     const char *diarization_backend;
     int verbose;
-    char health_json[1024];
 } shared_asr;
 
 static shared_asr g_asr;
+
+static void shared_asr_cleanup(void) {
+    rtsubs_diarizer_destroy(g_asr.diarizer);
+    g_asr.diarizer = NULL;
+    if (g_asr.ctx_2b && g_asr.ctx_2b != g_asr.ctx) {
+        cohere_free(g_asr.ctx_2b);
+    }
+    g_asr.ctx_2b = NULL;
+    if (g_asr.ctx) {
+        cohere_free(g_asr.ctx);
+        g_asr.ctx = NULL;
+    }
+}
+
+static void asr_snapshot_models(bool *out_nano, bool *out_2b_avail, bool *out_2b_loaded) {
+    pthread_mutex_lock(&g_asr.mu);
+    bool has_nano = g_asr.variant && strcmp(g_asr.variant, "nano") == 0;
+    bool avail = g_asr.has_2b_available != 0;
+    bool loaded = g_asr.is_2b_loaded != 0;
+    pthread_mutex_unlock(&g_asr.mu);
+    if (out_nano) *out_nano = has_nano;
+    if (out_2b_avail) *out_2b_avail = avail;
+    if (out_2b_loaded) *out_2b_loaded = loaded;
+}
+
+static bool asr_can_use_2b(void) {
+    pthread_mutex_lock(&g_asr.mu);
+    bool ok = !g_asr.nano_only &&
+              (g_asr.ctx_2b != NULL || (g_asr.has_2b_available && !g_asr.load_2b_failed));
+    pthread_mutex_unlock(&g_asr.mu);
+    return ok;
+}
+
+static bool asr_ensure_2b_loaded(bool is_preload) {
+    pthread_mutex_lock(&g_asr.mu);
+    if (g_asr.ctx_2b != NULL) {
+        pthread_mutex_unlock(&g_asr.mu);
+        return true;
+    }
+    if (g_asr.nano_only || !g_asr.has_2b_available || g_asr.load_2b_failed ||
+        !g_asr.model_2b_dir[0]) {
+        pthread_mutex_unlock(&g_asr.mu);
+        return false;
+    }
+
+    fprintf(stderr, "[rtsubs-server] %s Cohere 2B model from %s...\n",
+            is_preload ? "Preloading" : "Lazy-loading", g_asr.model_2b_dir);
+    double t0 = now_ms();
+    bool timed = true;
+    cohere_ctx *ctx2b = cohere_load_timed(g_asr.model_2b_dir, g_asr.threads);
+    if (!ctx2b) {
+        fprintf(stderr,
+                "[rtsubs-server] cohere_load_timed unavailable for 2B; falling back to cohere_load\n");
+        ctx2b = cohere_load(g_asr.model_2b_dir, g_asr.threads);
+        timed = false;
+    }
+
+    if (ctx2b) {
+        g_asr.ctx_2b = ctx2b;
+        g_asr.has_timed_2b = timed;
+        g_asr.variant_2b = normalize_cohere_variant(ctx2b);
+        g_asr.is_2b_loaded = 1;
+        fprintf(stderr, "[rtsubs-server] Cohere 2B ready (%s / %s) in %.0f ms\n",
+                g_asr.variant_2b, timed ? "timed" : "untimed", now_ms() - t0);
+    } else {
+        g_asr.load_2b_failed = 1;
+        g_asr.has_2b_available = 0;
+        g_asr.is_2b_loaded = 0;
+        fprintf(stderr,
+                "[rtsubs-server] ERROR: Failed to load Cohere 2B from %s; falling back to %s\n",
+                g_asr.model_2b_dir, g_asr.variant ? g_asr.variant : "nano");
+    }
+
+    bool ok = g_asr.ctx_2b != NULL;
+    pthread_mutex_unlock(&g_asr.mu);
+    return ok;
+}
+
+static void format_health_json(strbuf *sb) {
+    bool has_nano = false, avail_2b = false, loaded_2b = false;
+    asr_snapshot_models(&has_nano, &avail_2b, &loaded_2b);
+    sb_appendf(
+        sb,
+        "{\"ok\":true,\"backend\":\"cohere-asr.c\",\"platform\":\"other\",\"engine\":\"%s\","
+        "\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,\"diarization\":\"%s\","
+        "\"models\":{\"nano\":%s,\"2bAvailable\":%s,\"2bLoaded\":%s},"
+        "\"languages\":[\"auto\",\"ar\",\"de\",\"el\",\"en\",\"es\",\"fr\",\"it\",\"ja\",\"ko\",\"nl\",\"pl\",\"pt\",\"vi\",\"zh\"]}",
+        g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false",
+        g_asr.diarization_backend,
+        has_nano ? "true" : "false",
+        avail_2b ? "true" : "false",
+        loaded_2b ? "true" : "false"
+    );
+}
 
 /* ---------- Per-connection two-tier streaming session ---------- */
 
@@ -979,6 +1125,7 @@ typedef struct {
     char language[32];
     int clean;
     int script_filter;      /* Language-aware UTF-8 script/noise filter (default 1) */
+    int quality_mode;       /* 0 = nano, 1 = hybrid, 2 = 2b */
     int step_ms;            /* Fast short-chunk tail cadence (default 300 ms) */
     int long_step_ms;       /* Long-context refinement cadence (default 1200 ms) */
     double tail_window_sec; /* Short-chunk window (default 3.5 s) */
@@ -1039,6 +1186,8 @@ static void session_init(ws_session *s, int fd) {
     snprintf(s->language, sizeof(s->language), "auto");
     s->clean = 1;
     s->script_filter = 1;
+    s->quality_mode =
+        (g_asr.variant && strcmp(g_asr.variant, "2b") == 0) ? QUALITY_2B : QUALITY_NANO;
     s->step_ms = 300;
     s->long_step_ms = 1200;
     s->tail_window_sec = 3.5;
@@ -1566,11 +1715,41 @@ static void session_send_error(ws_session *s, const char *message) {
     sb_free(&msg);
 }
 
+static void session_send_ready(ws_session *s) {
+    bool has_nano = false, avail_2b = false, loaded_2b = false;
+    asr_snapshot_models(&has_nano, &avail_2b, &loaded_2b);
+
+    strbuf msg;
+    sb_init(&msg);
+    sb_appendf(
+        &msg,
+        "{\"type\":\"ready\",\"backend\":\"cohere-asr.c\",\"platform\":\"other\","
+        "\"engine\":\"%s\",\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,"
+        "\"diarization\":\"%s\",\"qualityMode\":\"%s\","
+        "\"models\":{\"nano\":%s,\"2bAvailable\":%s,\"2bLoaded\":%s}}",
+        g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false",
+        g_asr.diarization_backend, quality_mode_name(s->quality_mode),
+        has_nano ? "true" : "false",
+        avail_2b ? "true" : "false",
+        loaded_2b ? "true" : "false"
+    );
+    if (!msg.oom && msg.data) {
+        ws_send_text(s->fd, msg.data);
+    }
+    sb_free(&msg);
+}
+
 static bool session_transcribe_long(ws_session *s, const float *samples, size_t count,
-                                    double start_sec, word_list *out_words, double *out_wall_ms) {
+                                    double start_sec, bool use_2b, word_list *out_words,
+                                    double *out_wall_ms, const char **out_model_tier) {
     wl_clear(out_words);
     if (out_wall_ms) *out_wall_ms = 0.0;
+    if (out_model_tier) *out_model_tier = g_asr.variant ? g_asr.variant : "nano";
     if (count < SAMPLE_RATE / 5) return true;
+
+    if (use_2b) {
+        asr_ensure_2b_loaded(false);
+    }
 
     double rate = s->media_playback_rate;
     double duration = ((double)count / (double)SAMPLE_RATE) * rate;
@@ -1592,26 +1771,32 @@ static bool session_transcribe_long(ws_session *s, const float *samples, size_t 
     double t0 = now_ms();
     char *raw = NULL;
 
-    if (g_asr.has_timed) {
+    pthread_mutex_lock(&g_asr.mu);
+    cohere_ctx *active_ctx = g_asr.ctx;
+    bool active_timed = g_asr.has_timed;
+    const char *tier_label = g_asr.variant ? g_asr.variant : "nano";
+    if (use_2b && g_asr.ctx_2b) {
+        active_ctx = g_asr.ctx_2b;
+        active_timed = g_asr.has_timed_2b;
+        tier_label = g_asr.variant_2b ? g_asr.variant_2b : "2b";
+    }
+    if (active_timed) {
         opts.word = on_cohere_word;
         opts.userdata = &wctx;
-        pthread_mutex_lock(&g_asr.mu);
-        raw = cohere_transcribe(g_asr.ctx, samples, count, &opts, &stats);
-        pthread_mutex_unlock(&g_asr.mu);
+        raw = cohere_transcribe(active_ctx, samples, count, &opts, &stats);
         if (!raw) {
             /* Fall back to untimed transcription if alignment failed on this segment */
             wl_clear(out_words);
             opts.word = NULL;
             opts.userdata = NULL;
-            pthread_mutex_lock(&g_asr.mu);
-            raw = cohere_transcribe(g_asr.ctx, samples, count, &opts, &stats);
-            pthread_mutex_unlock(&g_asr.mu);
+            raw = cohere_transcribe(active_ctx, samples, count, &opts, &stats);
         }
     } else {
-        pthread_mutex_lock(&g_asr.mu);
-        raw = cohere_transcribe(g_asr.ctx, samples, count, &opts, &stats);
-        pthread_mutex_unlock(&g_asr.mu);
+        raw = cohere_transcribe(active_ctx, samples, count, &opts, &stats);
     }
+    pthread_mutex_unlock(&g_asr.mu);
+
+    if (out_model_tier) *out_model_tier = tier_label;
 
     double wall_ms = now_ms() - t0;
     if (out_wall_ms) *out_wall_ms = wall_ms;
@@ -1723,8 +1908,8 @@ static void join_word_list(const word_list *wl, const char *sep, strbuf *out) {
     }
 }
 
-static void session_log_verbose(const ws_session *s, const char *tag, int spk,
-                                bool has_sim, float sim, double latency_ms,
+static void session_log_verbose(const ws_session *s, const char *tag, const char *model_tier,
+                                int spk, bool has_sim, float sim, double latency_ms,
                                 double audio_sec, const script_filter_stats *sf,
                                 const word_list *words) {
     if (!g_asr.verbose) return;
@@ -1763,16 +1948,18 @@ static void session_log_verbose(const ws_session *s, const char *tag, int spk,
     }
 
     fprintf(stderr,
-            "[rtsubs-server] [%s] utt=%d lang=%s spk=%d sim=%s latency_ms=%.1f "
+            "[rtsubs-server] [%s] utt=%d model=%s lang=%s spk=%d sim=%s latency_ms=%.1f "
             "audio=%.2fs scriptFilter=%s text=\"%s\"\n",
-            tag, s->utterance_id, s->language, spk, sim_buf, latency_ms, audio_sec,
-            sf_buf, preview.data ? preview.data : "");
+            tag, s->utterance_id, model_tier ? model_tier : "nano", s->language, spk, sim_buf,
+            latency_ms, audio_sec, sf_buf, preview.data ? preview.data : "");
     sb_free(&preview);
 }
 
 static void session_emit_subtitle(ws_session *s, const word_list *confirmed_words,
-                                  const word_list *live_words, const char *tier, bool is_final,
+                                  const word_list *live_words, const char *tier,
+                                  const char *model_tier, bool is_final,
                                   double latency_ms, double audio_sec) {
+    const char *m_tier = (model_tier && model_tier[0]) ? model_tier : "nano";
     bool cjk = strcmp(s->language, "zh") == 0 || strcmp(s->language, "ja") == 0 ||
                (strcmp(s->language, "auto") == 0 && words_mostly_cjk(confirmed_words, live_words));
     const char *sep = cjk ? "" : " ";
@@ -1823,8 +2010,8 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
         }
     }
 
-    sb_appendf(&sig_sb, "%d|%d|%s|%d|%u|%s|%s", s->utterance_id, is_final ? 1 : 0, tier,
-               top_speaker_id, spk_sig, confirmed_str, live_str);
+    sb_appendf(&sig_sb, "%d|%d|%s|%s|%d|%u|%s|%s", s->utterance_id, is_final ? 1 : 0, tier,
+               m_tier, top_speaker_id, spk_sig, confirmed_str, live_str);
     if (sig_sb.oom || !sig_sb.data) goto cleanup;
 
     if (!is_final && s->last_emitted_sig && strcmp(s->last_emitted_sig, sig_sb.data) == 0) {
@@ -1859,10 +2046,10 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
     sb_append(&msg, ",\"text\":");
     sb_append_json_str(&msg, full_sb.data);
     sb_appendf(&msg,
-               ",\"tier\":\"%s\",\"isFinal\":%s,\"startSec\":%.3f,\"endSec\":%.3f,"
-               "\"speakerId\":%d,\"latencyMs\":%.1f,\"audioSec\":%.2f",
-               tier, is_final ? "true" : "false", r_start, r_end, top_speaker_id, r_latency,
-               r_audio);
+               ",\"tier\":\"%s\",\"modelTier\":\"%s\",\"isFinal\":%s,\"startSec\":%.3f,"
+               "\"endSec\":%.3f,\"speakerId\":%d,\"latencyMs\":%.1f,\"audioSec\":%.2f",
+               tier, m_tier, is_final ? "true" : "false", r_start, r_end, top_speaker_id,
+               r_latency, r_audio);
 
     if (include_words) {
         sb_append(&msg, ",\"words\":[");
@@ -1909,8 +2096,11 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
     wl_init(&raw_words);
     wl_init(&words);
 
+    bool use_2b_live = (s->quality_mode == QUALITY_2B);
+    const char *long_model_tier = g_asr.variant ? g_asr.variant : "nano";
     double wall_ms = 0.0;
-    if (!session_transcribe_long(s, s->audio, s->audio_len, start_sec, &raw_words, &wall_ms)) {
+    if (!session_transcribe_long(s, s->audio, s->audio_len, start_sec, use_2b_live,
+                                 &raw_words, &wall_ms, &long_model_tier)) {
         wl_free(&raw_words);
         return;
     }
@@ -1923,8 +2113,8 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
     filter_words_by_script(s, &raw_words, &sf_stats);
     if (raw_words.len == 0) {
         if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
-            session_log_verbose(s, "long", s->last_speaker_id, false, 0.0f, wall_ms,
-                                audio_sec, &sf_stats, NULL);
+            session_log_verbose(s, "long", long_model_tier, s->last_speaker_id, false, 0.0f,
+                                wall_ms, audio_sec, &sf_stats, NULL);
         }
         if (force_slide && s->audio_len > 2 * SAMPLE_RATE) {
             size_t split_idx = find_quietest_split(s->audio, s->audio_len);
@@ -1974,23 +2164,7 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             wl_clone_slice(&words, 0, commit_count, &committed);
             wl_clone_slice(&words, commit_count, words.len, &remaining);
 
-            /* Diarize ONLY the finalized committed prefix, then carry updated speaker to remainder. */
-            float spk_sim = 0.0f;
-            bool has_sim = false;
-            session_assign_speakers(s, &committed, s->audio, s->audio_len, start_sec,
-                                    &spk_sim, &has_sim);
-            stamp_words_speaker(&remaining, s->last_speaker_id);
-
-            double commit_span = committed.items[committed.len - 1].end - committed.items[0].start;
-            double commit_audio_sec = commit_span > 0.0 ? (commit_span / rate) : 0.1;
-
-            session_emit_subtitle(s, &committed, &empty, "long", true, wall_ms, commit_audio_sec);
-            session_log_verbose(s, "final", committed.items[committed.len - 1].speaker_id,
-                                has_sim, spk_sim, wall_ms, commit_audio_sec, &sf_stats,
-                                &committed);
-            session_remember_committed_tail(s, &committed);
-
-            /* Slide audio buffer right at the committed word's end timestamp */
+            /* Compute audio buffer cut boundary right at the committed word's end timestamp */
             double cut_sec = committed.items[committed.len - 1].end;
             double cut_audio_sec = (cut_sec - start_sec) / rate;
             long long raw_cut = llround(cut_audio_sec * (double)SAMPLE_RATE);
@@ -2003,6 +2177,66 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
                 cut_offset = max_cut;
             } else {
                 cut_offset = (size_t)raw_cut;
+            }
+
+            const char *commit_model_tier = long_model_tier;
+            double commit_wall_ms = wall_ms;
+            script_filter_stats commit_sf = sf_stats;
+
+            /* Hybrid mode: refine finalized committed slice with 2B model (lazy-loaded). */
+            if (s->quality_mode == QUALITY_HYBRID && asr_can_use_2b()) {
+                word_list review_raw, review_deduped;
+                wl_init(&review_raw);
+                wl_init(&review_deduped);
+                double review_ms = 0.0;
+                const char *review_tier = long_model_tier;
+                if (session_transcribe_long(s, s->audio, cut_offset, start_sec, true,
+                                            &review_raw, &review_ms, &review_tier)) {
+                    script_filter_stats review_sf;
+                    filter_words_by_script(s, &review_raw, &review_sf);
+                    session_strip_committed_overlap_words(s, &review_raw, &review_deduped);
+                    if (review_deduped.len > 0) {
+                        wl_clone_slice(&review_deduped, 0, review_deduped.len, &committed);
+                        commit_wall_ms = review_ms;
+                        commit_model_tier = review_tier;
+                        commit_sf = review_sf;
+                    } else if (review_sf.dropped_hypothesis || review_sf.dropped_tokens > 0) {
+                        wl_clear(&committed);
+                        commit_wall_ms = review_ms;
+                        commit_model_tier = review_tier;
+                        commit_sf = review_sf;
+                    }
+                }
+                wl_free(&review_raw);
+                wl_free(&review_deduped);
+            }
+
+            if (committed.len > 0) {
+                /* Diarize ONLY the finalized committed prefix, then carry updated speaker to remainder. */
+                float spk_sim = 0.0f;
+                bool has_sim = false;
+                session_assign_speakers(s, &committed, s->audio, s->audio_len, start_sec,
+                                        &spk_sim, &has_sim);
+                stamp_words_speaker(&remaining, s->last_speaker_id);
+
+                double commit_span =
+                    committed.items[committed.len - 1].end - committed.items[0].start;
+                double commit_audio_sec = commit_span > 0.0 ? (commit_span / rate) : 0.1;
+
+                session_emit_subtitle(s, &committed, &empty, "long", commit_model_tier, true,
+                                      commit_wall_ms, commit_audio_sec);
+                session_log_verbose(s, "final", commit_model_tier,
+                                    committed.items[committed.len - 1].speaker_id,
+                                    has_sim, spk_sim, commit_wall_ms, commit_audio_sec, &commit_sf,
+                                    &committed);
+                session_remember_committed_tail(s, &committed);
+            } else {
+                stamp_words_speaker(&remaining, s->last_speaker_id);
+                if (commit_sf.dropped_hypothesis || commit_sf.dropped_tokens > 0) {
+                    session_log_verbose(s, "final", commit_model_tier, s->last_speaker_id, false,
+                                        0.0f, commit_wall_ms,
+                                        (double)cut_offset / (double)SAMPLE_RATE, &commit_sf, NULL);
+                }
             }
 
             size_t tail_len = s->audio_len - cut_offset;
@@ -2019,8 +2253,8 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             s->last_emitted_sig = NULL;
 
             if (remaining.len > 0) {
-                session_emit_subtitle(s, &empty, &remaining, "long", false, wall_ms,
-                                      (double)s->audio_len / (double)SAMPLE_RATE);
+                session_emit_subtitle(s, &empty, &remaining, "long", long_model_tier, false,
+                                      wall_ms, (double)s->audio_len / (double)SAMPLE_RATE);
             }
 
             wl_free(&committed);
@@ -2036,7 +2270,11 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             wl_init(&empty);
             double head_ms = 0.0;
             double head_audio_sec = (double)split_idx / (double)SAMPLE_RATE;
-            if (session_transcribe_long(s, s->audio, split_idx, start_sec, &head_raw, &head_ms)) {
+            bool use_2b_commit =
+                (s->quality_mode == QUALITY_HYBRID || s->quality_mode == QUALITY_2B);
+            const char *head_model_tier = g_asr.variant ? g_asr.variant : "nano";
+            if (session_transcribe_long(s, s->audio, split_idx, start_sec, use_2b_commit,
+                                        &head_raw, &head_ms, &head_model_tier)) {
                 script_filter_stats head_sf;
                 filter_words_by_script(s, &head_raw, &head_sf);
                 session_strip_committed_overlap_words(s, &head_raw, &deduped);
@@ -2045,15 +2283,16 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
                     bool has_sim = false;
                     session_assign_speakers(s, &deduped, s->audio, split_idx, start_sec,
                                             &spk_sim, &has_sim);
-                    session_emit_subtitle(s, &deduped, &empty, "long", true, head_ms,
-                                          head_audio_sec);
-                    session_log_verbose(s, "final", deduped.items[deduped.len - 1].speaker_id,
+                    session_emit_subtitle(s, &deduped, &empty, "long", head_model_tier, true,
+                                          head_ms, head_audio_sec);
+                    session_log_verbose(s, "final", head_model_tier,
+                                        deduped.items[deduped.len - 1].speaker_id,
                                         has_sim, spk_sim, head_ms, head_audio_sec, &head_sf,
                                         &deduped);
                     session_remember_committed_tail(s, &deduped);
                 } else if (head_sf.dropped_hypothesis || head_sf.dropped_tokens > 0) {
-                    session_log_verbose(s, "final", s->last_speaker_id, false, 0.0f, head_ms,
-                                        head_audio_sec, &head_sf, NULL);
+                    session_log_verbose(s, "final", head_model_tier, s->last_speaker_id, false,
+                                        0.0f, head_ms, head_audio_sec, &head_sf, NULL);
                 }
             }
             wl_free(&head_raw);
@@ -2091,9 +2330,10 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
     wl_clone_slice(&words, 0, s->confirmed_word_count, &confirmed_slice);
     wl_clone_slice(&words, s->confirmed_word_count, words.len, &live_slice);
 
-    session_emit_subtitle(s, &confirmed_slice, &live_slice, "long", false, wall_ms, audio_sec);
-    session_log_verbose(s, "long", s->last_speaker_id, false, 0.0f, wall_ms, audio_sec,
-                        &sf_stats, &words);
+    session_emit_subtitle(s, &confirmed_slice, &live_slice, "long", long_model_tier, false,
+                          wall_ms, audio_sec);
+    session_log_verbose(s, "long", long_model_tier, s->last_speaker_id, false, 0.0f, wall_ms,
+                        audio_sec, &sf_stats, &words);
 
     wl_free(&confirmed_slice);
     wl_free(&live_slice);
@@ -2115,6 +2355,11 @@ static void session_run_fast_tail(ws_session *s) {
     size_t slice_len = s->audio_len - tail_start_offset;
     if (slice_len < SAMPLE_RATE / 5) return;
 
+    bool use_2b_fast = (s->quality_mode == QUALITY_2B);
+    if (use_2b_fast) {
+        asr_ensure_2b_loaded(false);
+    }
+
     cohere_options opts;
     memset(&opts, 0, sizeof(opts));
     opts.language = s->language;
@@ -2126,7 +2371,13 @@ static void session_run_fast_tail(ws_session *s) {
 
     double t0 = now_ms();
     pthread_mutex_lock(&g_asr.mu);
-    char *raw = cohere_transcribe(g_asr.ctx, slice, slice_len, &opts, &stats);
+    cohere_ctx *active_ctx = g_asr.ctx;
+    const char *fast_model_tier = g_asr.variant ? g_asr.variant : "nano";
+    if (use_2b_fast && g_asr.ctx_2b) {
+        active_ctx = g_asr.ctx_2b;
+        fast_model_tier = g_asr.variant_2b ? g_asr.variant_2b : "2b";
+    }
+    char *raw = cohere_transcribe(active_ctx, slice, slice_len, &opts, &stats);
     pthread_mutex_unlock(&g_asr.mu);
     double wall_ms = now_ms() - t0;
 
@@ -2154,8 +2405,8 @@ static void session_run_fast_tail(ws_session *s) {
     filter_tokens_by_script(s, &tail_tokens, &sf_stats);
     if (tail_tokens.len == 0) {
         if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
-            session_log_verbose(s, "fast", s->last_speaker_id, false, 0.0f, wall_ms,
-                                slice_audio_sec, &sf_stats, NULL);
+            session_log_verbose(s, "fast", fast_model_tier, s->last_speaker_id, false, 0.0f,
+                                wall_ms, slice_audio_sec, &sf_stats, NULL);
         }
         sl_free(&tail_tokens);
         return;
@@ -2178,10 +2429,10 @@ static void session_run_fast_tail(ws_session *s) {
 
             wl_clone_slice(&timed, 0, lock_count, &confirmed_slice);
             wl_clone_slice(&timed, lock_count, timed.len, &live_slice);
-            session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", false, wall_ms,
-                                  slice_audio_sec);
-            session_log_verbose(s, "fast", s->last_speaker_id, false, 0.0f, wall_ms,
-                                slice_audio_sec, &sf_stats, &timed);
+            session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", fast_model_tier, false,
+                                  wall_ms, slice_audio_sec);
+            session_log_verbose(s, "fast", fast_model_tier, s->last_speaker_id, false, 0.0f,
+                                wall_ms, slice_audio_sec, &sf_stats, &timed);
 
             wl_free(&timed);
             wl_free(&confirmed_slice);
@@ -2202,10 +2453,10 @@ static void session_run_fast_tail(ws_session *s) {
                 s->confirmed_word_count < merged.len ? s->confirmed_word_count : merged.len;
             wl_clone_slice(&merged, 0, lock_count, &confirmed_slice);
             wl_clone_slice(&merged, lock_count, merged.len, &live_slice);
-            session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", false, wall_ms,
-                                  slice_audio_sec);
-            session_log_verbose(s, "fast", s->last_speaker_id, false, 0.0f, wall_ms,
-                                slice_audio_sec, &sf_stats, &merged);
+            session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", fast_model_tier, false,
+                                  wall_ms, slice_audio_sec);
+            session_log_verbose(s, "fast", fast_model_tier, s->last_speaker_id, false, 0.0f,
+                                wall_ms, slice_audio_sec, &sf_stats, &merged);
         }
 
         wl_free(&merged);
@@ -2236,7 +2487,10 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
 
     double wall_ms = 0.0;
     double slice_audio_sec = (double)slice_len / (double)SAMPLE_RATE;
-    if (session_transcribe_long(s, s->audio, slice_len, start_sec, &raw_words, &wall_ms)) {
+    bool use_2b_commit = (s->quality_mode == QUALITY_HYBRID || s->quality_mode == QUALITY_2B);
+    const char *commit_model_tier = g_asr.variant ? g_asr.variant : "nano";
+    if (session_transcribe_long(s, s->audio, slice_len, start_sec, use_2b_commit,
+                                &raw_words, &wall_ms, &commit_model_tier)) {
         script_filter_stats sf_stats;
         filter_words_by_script(s, &raw_words, &sf_stats);
         session_strip_committed_overlap_words(s, &raw_words, &words);
@@ -2244,13 +2498,15 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
             float spk_sim = 0.0f;
             bool has_sim = false;
             session_assign_speakers(s, &words, s->audio, slice_len, start_sec, &spk_sim, &has_sim);
-            session_emit_subtitle(s, &words, &empty, "long", true, wall_ms, slice_audio_sec);
-            session_log_verbose(s, "final", words.items[words.len - 1].speaker_id, has_sim,
-                                spk_sim, wall_ms, slice_audio_sec, &sf_stats, &words);
+            session_emit_subtitle(s, &words, &empty, "long", commit_model_tier, true, wall_ms,
+                                  slice_audio_sec);
+            session_log_verbose(s, "final", commit_model_tier,
+                                words.items[words.len - 1].speaker_id, has_sim, spk_sim, wall_ms,
+                                slice_audio_sec, &sf_stats, &words);
             session_remember_committed_tail(s, &words);
         } else if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
-            session_log_verbose(s, "final", s->last_speaker_id, false, 0.0f, wall_ms,
-                                slice_audio_sec, &sf_stats, NULL);
+            session_log_verbose(s, "final", commit_model_tier, s->last_speaker_id, false, 0.0f,
+                                wall_ms, slice_audio_sec, &sf_stats, NULL);
         }
     }
 
@@ -2279,6 +2535,32 @@ static void session_handle_text(ws_session *s, const char *text) {
         }
         if (json_get_bool(text, "scriptFilter", &flag)) {
             s->script_filter = flag ? 1 : 0;
+        }
+        bool quality_changed = false;
+        if (json_get_string(text, "qualityMode", val, sizeof(val))) {
+            int next_qm = s->quality_mode;
+            if (strcmp(val, "nano") == 0) {
+                next_qm = QUALITY_NANO;
+            } else if (strcmp(val, "hybrid") == 0) {
+                next_qm = QUALITY_HYBRID;
+            } else if (strcmp(val, "2b") == 0) {
+                next_qm = QUALITY_2B;
+            }
+            if (next_qm != s->quality_mode) {
+                s->quality_mode = next_qm;
+                quality_changed = true;
+                if (next_qm == QUALITY_HYBRID || next_qm == QUALITY_2B) {
+                    asr_ensure_2b_loaded(false);
+                }
+                if (g_asr.verbose) {
+                    bool loaded_2b = false;
+                    asr_snapshot_models(NULL, NULL, &loaded_2b);
+                    fprintf(stderr,
+                            "[rtsubs-server] Quality mode switched to %s (2bLoaded=%s)\n",
+                            quality_mode_name(s->quality_mode),
+                            loaded_2b ? "true" : "false");
+                }
+            }
         }
         if (json_get_double(text, "stepMs", &num)) {
             int v = (int)num;
@@ -2314,6 +2596,9 @@ static void session_handle_text(ws_session *s, const char *text) {
             if (num < 0.001) num = 0.001;
             if (num > 0.1) num = 0.1;
             s->silence_threshold = (float)num;
+        }
+        if (quality_changed) {
+            session_send_ready(s);
         }
     } else if (strcmp(type, "mediaSync") == 0) {
         double cur_time = 0.0;
@@ -2558,17 +2843,7 @@ static void *client_thread(void *arg) {
 
         ws_session session;
         session_init(&session, fd);
-
-        char ready_msg[512];
-        snprintf(
-            ready_msg, sizeof(ready_msg),
-            "{\"type\":\"ready\",\"backend\":\"cohere-asr.c\",\"platform\":\"other\","
-            "\"engine\":\"%s\",\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,"
-            "\"diarization\":\"%s\"}",
-            g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false",
-            g_asr.diarization_backend
-        );
-        ws_send_text(fd, ready_msg);
+        session_send_ready(&session);
 
         size_t consumed = (size_t)((const uint8_t *)(hdr_end + 4) - req_buf);
         sock_reader reader = {
@@ -2668,7 +2943,11 @@ static void *client_thread(void *arg) {
     }
 
     if (strcmp(method, "GET") == 0 && (strcmp(path, "/health") == 0 || strcmp(path, "/") == 0)) {
-        size_t body_len = strlen(g_asr.health_json);
+        strbuf health_sb;
+        sb_init(&health_sb);
+        format_health_json(&health_sb);
+        const char *body = (!health_sb.oom && health_sb.data) ? health_sb.data : "{\"ok\":true}";
+        size_t body_len = strlen(body);
         char hdr[512];
         int hlen = snprintf(
             hdr, sizeof(hdr),
@@ -2680,7 +2959,8 @@ static void *client_thread(void *arg) {
             body_len
         );
         write_all(fd, hdr, (size_t)hlen);
-        write_all(fd, g_asr.health_json, body_len);
+        write_all(fd, body, body_len);
+        sb_free(&health_sb);
         close(fd);
         return NULL;
     }
@@ -2695,10 +2975,15 @@ static void print_usage(const char *prog) {
     printf(
         "rtsubs-server: Real-time local subtitle WebSocket server powered by antirez/cohere-asr.c.\n\n"
         "Usage:\n"
-        "  %s -d MODEL_DIR [--host 127.0.0.1] [--port 8765] [-t THREADS]\n"
+        "  %s -d MODEL_DIR [--model-2b PATH] [--nano-only] [--preload-2b]\n"
+        "     [--host 127.0.0.1] [--port 8765] [-t THREADS]\n"
         "     [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization] [-v|--verbose]\n\n"
         "Options:\n"
-        "  -d, --model-dir PATH   Path to Cohere Transcribe 2.0 model directory (required)\n"
+        "  -d, --model-dir PATH   Path to primary Cohere Transcribe 2.0 model directory (required)\n"
+        "  --model-2b PATH        Path to Cohere Transcribe 2.0 2B directory for hybrid/2b modes\n"
+        "                         (fallback: $COHERE_2B_DIR or models/cohere-transcribe-2.0)\n"
+        "  --nano-only            Disable optional 2B model even if present on disk\n"
+        "  --preload-2b           Load the 2B model at startup instead of lazily on first switch\n"
         "  --host IP              Bind IPv4 address (default: 127.0.0.1)\n"
         "  --port PORT            TCP port (default: 8765)\n"
         "  -t, --threads N        CPU worker threads for OpenBLAS backend (default: 8)\n"
@@ -2712,10 +2997,13 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char **argv) {
     const char *model_dir = NULL;
+    const char *model_2b_arg = NULL;
     const char *host = "127.0.0.1";
     const char *diarizer_model = NULL;
     const char *ort_lib = NULL;
     bool disable_diarization = false;
+    bool nano_only = false;
+    bool preload_2b = false;
     int port = 8765;
     int threads = 8;
 
@@ -2732,6 +3020,12 @@ int main(int argc, char **argv) {
             return 0;
         } else if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--model-dir") == 0) && i + 1 < argc) {
             model_dir = argv[++i];
+        } else if (strcmp(argv[i], "--model-2b") == 0 && i + 1 < argc) {
+            model_2b_arg = argv[++i];
+        } else if (strcmp(argv[i], "--nano-only") == 0) {
+            nano_only = true;
+        } else if (strcmp(argv[i], "--preload-2b") == 0) {
+            preload_2b = true;
         } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             host = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -2777,7 +3071,65 @@ int main(int argc, char **argv) {
     }
     pthread_mutex_init(&g_asr.mu, NULL);
     g_asr.backend = cohere_backend();
-    g_asr.variant = cohere_variant(g_asr.ctx);
+    g_asr.variant = normalize_cohere_variant(g_asr.ctx);
+    g_asr.threads = threads;
+    g_asr.nano_only = nano_only ? 1 : 0;
+
+    if (strcmp(g_asr.variant, "2b") == 0) {
+        g_asr.ctx_2b = g_asr.ctx;
+        g_asr.has_timed_2b = g_asr.has_timed;
+        g_asr.variant_2b = g_asr.variant;
+        g_asr.has_2b_available = 1;
+        g_asr.is_2b_loaded = 1;
+        snprintf(g_asr.model_2b_dir, sizeof(g_asr.model_2b_dir), "%s", model_dir);
+    } else if (!g_asr.nano_only) {
+        const char *resolved_2b = NULL;
+        char sibling_2b[PATH_MAX];
+        sibling_2b[0] = '\0';
+
+        if (model_2b_arg && model_2b_arg[0]) {
+            if (dir_has_config_json(model_2b_arg)) {
+                resolved_2b = model_2b_arg;
+            } else {
+                fprintf(stderr,
+                        "[rtsubs-server] WARNING: --model-2b path has no config.json: %s\n",
+                        model_2b_arg);
+            }
+        } else {
+            const char *env_2b = getenv("COHERE_2B_DIR");
+            if (env_2b && env_2b[0] && dir_has_config_json(env_2b)) {
+                resolved_2b = env_2b;
+            } else if (dir_has_config_json("models/cohere-transcribe-2.0")) {
+                resolved_2b = "models/cohere-transcribe-2.0";
+            } else {
+                const char *slash = strrchr(model_dir, '/');
+                if (slash && slash > model_dir) {
+                    size_t dir_len = (size_t)(slash - model_dir);
+                    if (dir_len + sizeof("/cohere-transcribe-2.0") <= sizeof(sibling_2b)) {
+                        memcpy(sibling_2b, model_dir, dir_len);
+                        memcpy(sibling_2b + dir_len, "/cohere-transcribe-2.0",
+                               sizeof("/cohere-transcribe-2.0"));
+                        if (strcmp(sibling_2b, model_dir) != 0 &&
+                            dir_has_config_json(sibling_2b)) {
+                            resolved_2b = sibling_2b;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (resolved_2b) {
+            snprintf(g_asr.model_2b_dir, sizeof(g_asr.model_2b_dir), "%s", resolved_2b);
+            g_asr.has_2b_available = 1;
+            if (preload_2b) {
+                asr_ensure_2b_loaded(true);
+            } else {
+                fprintf(stderr,
+                        "[rtsubs-server] Cohere 2B model available at %s (lazy-load on hybrid/2b)\n",
+                        g_asr.model_2b_dir);
+            }
+        }
+    }
 
     if (!disable_diarization) {
         g_asr.diarizer = rtsubs_diarizer_create(diarizer_model, ort_lib);
@@ -2788,26 +3140,21 @@ int main(int argc, char **argv) {
         g_asr.diarization_backend = "disabled";
     }
 
-    snprintf(
-        g_asr.health_json, sizeof(g_asr.health_json),
-        "{\"ok\":true,\"backend\":\"cohere-asr.c\",\"platform\":\"other\",\"engine\":\"%s\","
-        "\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,\"diarization\":\"%s\","
-        "\"languages\":[\"auto\",\"ar\",\"de\",\"el\",\"en\",\"es\",\"fr\",\"it\",\"ja\",\"ko\",\"nl\",\"pl\",\"pt\",\"vi\",\"zh\"]}",
-        g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false",
-        g_asr.diarization_backend
-    );
+    const char *status_2b = "none";
+    if (g_asr.is_2b_loaded) status_2b = "loaded";
+    else if (g_asr.has_2b_available) status_2b = "lazy";
+    else if (g_asr.nano_only) status_2b = "disabled";
 
     fprintf(stderr,
-            "[rtsubs-server] Ready (%s / %s / %s / diarization: %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
+            "[rtsubs-server] Ready (%s / %s / %s / 2b: %s / diarization: %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
             g_asr.backend, g_asr.variant, g_asr.has_timed ? "timed" : "untimed",
-            g_asr.diarization_backend,
+            status_2b, g_asr.diarization_backend,
             now_ms() - t0, host, port, host, port);
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
-        rtsubs_diarizer_destroy(g_asr.diarizer);
-        cohere_free(g_asr.ctx);
+        shared_asr_cleanup();
         return 1;
     }
 
@@ -2823,24 +3170,21 @@ int main(int argc, char **argv) {
     } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
         fprintf(stderr, "[rtsubs-server] Invalid IPv4 host: %s\n", host);
         close(listen_fd);
-        rtsubs_diarizer_destroy(g_asr.diarizer);
-        cohere_free(g_asr.ctx);
+        shared_asr_cleanup();
         return 1;
     }
 
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
         close(listen_fd);
-        rtsubs_diarizer_destroy(g_asr.diarizer);
-        cohere_free(g_asr.ctx);
+        shared_asr_cleanup();
         return 1;
     }
 
     if (listen(listen_fd, 16) != 0) {
         perror("listen");
         close(listen_fd);
-        rtsubs_diarizer_destroy(g_asr.diarizer);
-        cohere_free(g_asr.ctx);
+        shared_asr_cleanup();
         return 1;
     }
 

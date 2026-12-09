@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:8765',
   language: 'auto',
   mode: 'clean',
+  qualityMode: 'nano',
   stepMs: 250,
   longStepMs: 1200,
   tailWindowSec: 3.5,
@@ -259,7 +260,9 @@ async function handleAsrEvent(tabId, payload) {
       backend: payload.backend,
       engine: payload.engine,
       model: payload.model,
-      platform: payload.platform
+      platform: payload.platform,
+      models: payload.models || null,
+      qualityMode: payload.qualityMode || null
     };
     await chrome.storage.session.set({ backendInfo, lastError: '' });
     if (session.captureState === 'capturing') {

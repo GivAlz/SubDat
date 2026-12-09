@@ -3,14 +3,15 @@ import CRtsubsDiarizer
 import Foundation
 
 let cliUsage = """
-rtsubs-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE).
+rtsubs-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE) with optional Cohere Transcribe 2.0 (2B).
 
 Usage:
-  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization] [--verbose|-v]
+  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--model-2b PATH] [--nano-only] [--preload-2b] [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization] [--verbose|-v]
 
 Environment:
-  COHERE_METAL_DIR      Model bundle directory (default: ~/.cache/cohere-metal/nano)
+  COHERE_METAL_DIR      Nano model bundle directory (default: ~/.cache/cohere-metal/nano)
   COHERE_METAL_ENCODER  gpu (default) or ane (Neural Engine encoder)
+  COHERE_2B_DIR         Optional Cohere Transcribe 2.0 (2B) model directory for hybrid/2b quality modes
   RTSUBS_VERBOSE        Set to 1 to log per-pass diagnostics to stderr
 """
 
@@ -41,6 +42,9 @@ let modelDirURL: URL = {
 let encoderStr = (parseArg("--encoder", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_ENCODER"] ?? "gpu").lowercased()
 let encoderBackend: Engine.EncoderBackend = (encoderStr == "ane" || encoderStr == "neuralengine") ? .neuralEngine : .gpu
 let keepWarmEnabled = !args.contains("--no-keep-warm")
+let model2BPath: String? = parseArg("--model-2b", in: args)
+let nanoOnly = args.contains("--nano-only")
+let preload2B = args.contains("--preload-2b")
 let diarizationDisabled = args.contains("--no-diarization")
 let diarizerModelPath: String? = parseArg("--diarizer-model", in: args).map { ($0 as NSString).expandingTildeInPath }
 let ortLibPath: String? = parseArg("--ort-lib", in: args).map { ($0 as NSString).expandingTildeInPath }
@@ -65,6 +69,19 @@ do {
 
 let loadMs = Double(DispatchTime.now().uptimeNanoseconds - loadStart) / 1e6
 
+let cohere2B = Cohere2BManager(explicitPath: model2BPath, disabled: nanoOnly)
+if nanoOnly {
+    stderrPrint("[rtsubs-mac] Cohere 2B disabled (--nano-only)")
+} else if let path2B = cohere2B.modelPath {
+    if preload2B {
+        _ = cohere2B.ensureLoaded()
+    } else {
+        stderrPrint("[rtsubs-mac] Cohere 2B available at \(path2B) (lazy-loaded on hybrid/2b mode)")
+    }
+} else {
+    stderrPrint("[rtsubs-mac] Cohere 2B weights not found (Nano-only; pass --model-2b or set COHERE_2B_DIR to enable hybrid/2b)")
+}
+
 let diarizer: OpaquePointer?
 let diarizerBackend: String
 if diarizationDisabled {
@@ -88,7 +105,14 @@ stderrPrint(String(format: "[rtsubs-mac] Ready on %@ (%.0f ms). Listening on htt
 let engineQueue = DispatchQueue(label: "rtsubs.cohere-metal.engine", qos: .userInteractive)
 let languages = ["auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
 
-let healthJSON: String = {
+let qualityModeLock = NSLock()
+var activeQualityMode = "nano"
+
+let makeHealthJSON: () -> String = {
+    qualityModeLock.lock()
+    let currentQualityMode = activeQualityMode
+    qualityModeLock.unlock()
+
     let payload: [String: Any] = [
         "ok": true,
         "backend": "cohere-metal",
@@ -96,28 +120,40 @@ let healthJSON: String = {
         "engine": encoderBackend.rawValue,
         "device": engine.device.name,
         "model": engine.model.config.model,
+        "models": [
+            "nano": true,
+            "2bAvailable": cohere2B.isAvailable,
+            "2bLoaded": cohere2B.isLoaded,
+        ],
+        "qualityMode": currentQualityMode,
         "diarization": diarizerBackend,
         "languages": languages,
     ]
     let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":true}".utf8)
     return String(data: data, encoding: .utf8) ?? "{\"ok\":true}"
-}()
+}
 
 let server = LocalWebSocketServer(
     host: host,
     port: port,
-    healthProvider: { healthJSON },
+    healthProvider: makeHealthJSON,
     onConnect: { conn in
         stderrPrint("[rtsubs-mac] Client connected")
         let session = TranscriberSession(
             engine: engine,
+            cohere2B: cohere2B,
             engineQueue: engineQueue,
             conn: conn,
             backendEngineLabel: encoderBackend.rawValue,
             keepWarmEnabled: keepWarmEnabled,
             diarizer: diarizer,
             diarizationBackend: diarizerBackend,
-            verbose: verboseEnabled
+            verbose: verboseEnabled,
+            onQualityModeChange: { newMode in
+                qualityModeLock.lock()
+                activeQualityMode = newMode
+                qualityModeLock.unlock()
+            }
         )
         session.start()
         return (

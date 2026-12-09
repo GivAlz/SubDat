@@ -72,6 +72,16 @@
         </select>
       </div>
 
+      <div class="field field-full">
+        <label for="quality-select">Model quality</label>
+        <select id="quality-select" name="qualityMode" aria-describedby="quality-hint">
+          <option value="nano">Fast (Nano only)</option>
+          <option value="hybrid">Hybrid (Nano live + 2B review)</option>
+          <option value="2b">Definitive (2B only)</option>
+        </select>
+        <span id="quality-hint" class="field-hint"></span>
+      </div>
+
       <div class="field">
         <label for="step-select">Update cadence</label>
         <select id="step-select">
