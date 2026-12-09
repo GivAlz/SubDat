@@ -15,8 +15,16 @@ struct SessionConfig {
 
 struct TimedWord {
     let text: String
-    let start: Double // absolute session seconds
-    let end: Double   // absolute session seconds
+    let start: Double // timeline seconds (video.currentTime when synced, else session seconds)
+    let end: Double   // timeline seconds
+    let speakerId: Int
+
+    init(text: String, start: Double, end: Double, speakerId: Int = 0) {
+        self.text = text
+        self.start = start
+        self.end = end
+        self.speakerId = speakerId
+    }
 }
 
 /// Two-tier real-time streaming ASR session:
@@ -27,6 +35,7 @@ struct TimedWord {
 ///    timed words for accurate .srt export.
 final class TranscriberSession {
     static let sampleRate = 16000
+    static let rmsHistoryCapacity = 50 // ~5 s at 100 ms frames
     static let supportedLanguages: Set<String> = [
         "auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
     ]
@@ -42,6 +51,20 @@ final class TranscriberSession {
     // Absolute session timeline (in samples at 16 kHz, including silence)
     private var totalSamplesReceived: Int64 = 0
     private var windowStartSample: Int64 = 0
+
+    // Media timeline sync & cache-skip state
+    private var mediaBaseTimeSec: Double?
+    private var mediaBaseSample: Int64 = 0
+    private var playbackRate: Double = 1.0
+    private var isPaused = false
+    private var isMuted = false
+
+    // Adaptive noise-floor VAD state
+    private var rmsHistory: [Float] = []
+    private var rmsHistoryIndex = 0
+    private var smoothedNoiseFloor: Float = 0
+    private var hasNoiseFloorEstimate = false
+    private var consecutiveSpeechFrames = 0
 
     // Long-context audio buffer & state
     private var longBuffer: [Float] = []
@@ -94,7 +117,7 @@ final class TranscriberSession {
                 timer.setEventHandler { [weak self] in
                     guard let self, !self.closed else { return }
                     let idleSec = Double(DispatchTime.now().uptimeNanoseconds - self.lastActivityTime.uptimeNanoseconds) / 1e9
-                    if idleSec >= 1.5 && idleSec <= 12.0 {
+                    if !self.isMuted && !self.isPaused && idleSec >= 1.5 && idleSec <= 12.0 {
                         try? self.engine.keepWarm()
                     }
                 }
@@ -154,11 +177,77 @@ final class TranscriberSession {
                 self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: true)
 
             case "flush":
-                if self.longBuffer.count >= Self.sampleRate / 4 {
+                if !self.isMuted && self.longBuffer.count >= Self.sampleRate / 4 {
                     self.commitPause(trimTrailingSilence: false)
                 } else {
-                    self.resetWindow(incrementId: false, resetTimeline: false)
+                    self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: false)
                 }
+                self.sendJSON(["type": "flushed"])
+
+            case "mediaSync":
+                let currentTime = (obj["currentTime"] as? NSNumber)?.doubleValue
+                let paused = (obj["paused"] as? Bool) ?? ((obj["paused"] as? NSNumber)?.boolValue ?? self.isPaused)
+                let rawRate = (obj["playbackRate"] as? NSNumber)?.doubleValue
+                let newRate = rawRate.map { max(0.25, min(4.0, $0)) } ?? self.playbackRate
+                let rateChanged = abs(newRate - self.playbackRate) > 0.01
+
+                if paused {
+                    if self.mediaBaseTimeSec == nil, let t = currentTime, t.isFinite {
+                        self.mediaBaseTimeSec = max(0.0, t)
+                        self.mediaBaseSample = self.totalSamplesReceived
+                    }
+                    if !self.isPaused {
+                        let minUtteranceSamples = (Self.sampleRate * 3) / 10 // 0.3 s
+                        if !self.isMuted && self.longBuffer.count >= minUtteranceSamples {
+                            self.commitPause(trimTrailingSilence: true)
+                        } else {
+                            self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: false)
+                        }
+                        self.isPaused = true
+                    }
+                    self.playbackRate = newRate
+                    if let t = currentTime, t.isFinite {
+                        self.mediaBaseTimeSec = max(0.0, t)
+                        self.mediaBaseSample = self.totalSamplesReceived
+                    }
+                } else {
+                    let wasPaused = self.isPaused
+                    self.isPaused = false
+                    if let t = currentTime, t.isFinite {
+                        let clampedT = max(0.0, t)
+                        let shouldReanchor: Bool
+                        if self.mediaBaseTimeSec == nil || wasPaused || rateChanged {
+                            shouldReanchor = true
+                        } else {
+                            let predicted = self.sampleToTimeSec(self.totalSamplesReceived)
+                            shouldReanchor = abs(predicted - clampedT) > 0.6
+                        }
+                        self.playbackRate = newRate
+                        if shouldReanchor {
+                            self.mediaBaseTimeSec = clampedT
+                            self.mediaBaseSample = self.totalSamplesReceived
+                        }
+                    } else {
+                        self.playbackRate = newRate
+                    }
+                }
+
+            case "seek":
+                self.resetWindow(incrementId: true, resetTimeline: false)
+                self.lastCommittedTail.removeAll(keepingCapacity: false)
+                self.resetAdaptiveVad()
+                if let t = (obj["currentTime"] as? NSNumber)?.doubleValue, t.isFinite {
+                    self.mediaBaseTimeSec = max(0.0, t)
+                    self.mediaBaseSample = self.totalSamplesReceived
+                }
+
+            case "muteAsr":
+                let muted = (obj["muted"] as? Bool) ?? ((obj["muted"] as? NSNumber)?.boolValue ?? false)
+                if muted && !self.isMuted {
+                    self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: false)
+                    self.lastCommittedTail.removeAll(keepingCapacity: false)
+                }
+                self.isMuted = muted
 
             default:
                 break
@@ -188,16 +277,77 @@ final class TranscriberSession {
         }
     }
 
+    // MARK: - Timeline & adaptive VAD helpers
+
+    private var effectivePlaybackRate: Double {
+        mediaBaseTimeSec != nil ? playbackRate : 1.0
+    }
+
+    private func sampleToTimeSec(_ sample: Int64) -> Double {
+        if let baseTime = mediaBaseTimeSec {
+            let deltaSec = Double(sample - mediaBaseSample) / Double(Self.sampleRate)
+            return max(0.0, baseTime + deltaSec * playbackRate)
+        }
+        return Double(sample) / Double(Self.sampleRate)
+    }
+
+    private func updateAdaptiveThreshold(rms: Float) -> Float {
+        if rmsHistory.count < Self.rmsHistoryCapacity {
+            rmsHistory.append(rms)
+        } else {
+            rmsHistory[rmsHistoryIndex] = rms
+            rmsHistoryIndex = (rmsHistoryIndex + 1) % Self.rmsHistoryCapacity
+        }
+
+        let noiseFloor: Float
+        if rmsHistory.count >= 8 {
+            let sorted = rmsHistory.sorted()
+            let p20Index = Int(Float(sorted.count - 1) * 0.20)
+            let p20 = sorted[p20Index]
+            if hasNoiseFloorEstimate {
+                // Drop faster when background music fades so quiet dialogue is captured promptly;
+                // rise smoothly when music swells so speech isn't prematurely cut off.
+                let alpha: Float = (p20 < smoothedNoiseFloor) ? 0.35 : 0.15
+                smoothedNoiseFloor += alpha * (p20 - smoothedNoiseFloor)
+            } else {
+                smoothedNoiseFloor = p20
+                hasNoiseFloorEstimate = true
+            }
+            noiseFloor = smoothedNoiseFloor
+        } else {
+            noiseFloor = 0
+        }
+
+        return max(config.silenceThreshold, min(0.06, noiseFloor * 2.2 + 0.003))
+    }
+
+    private func resetAdaptiveVad() {
+        rmsHistory.removeAll(keepingCapacity: true)
+        rmsHistoryIndex = 0
+        smoothedNoiseFloor = 0
+        hasNoiseFloorEstimate = false
+        consecutiveSpeechFrames = 0
+    }
+
     // MARK: - Two-tier streaming pipeline
 
     private func ingest(samples: [Float], rms: Float) {
         let frameStartSample = totalSamplesReceived
         totalSamplesReceived += Int64(samples.count)
 
-        let isSilent = rms < config.silenceThreshold
+        if isMuted || isPaused {
+            if !longBuffer.isEmpty {
+                resetWindow(incrementId: true, resetTimeline: false)
+            }
+            return
+        }
+
+        let effectiveThreshold = updateAdaptiveThreshold(rms: rms)
+        let isSilent = rms < effectiveThreshold
 
         // Drop leading silence before speech starts, while still advancing totalSamplesReceived
         if longBuffer.isEmpty && isSilent {
+            consecutiveSpeechFrames = 0
             return
         }
 
@@ -210,11 +360,19 @@ final class TranscriberSession {
         samplesSinceLongInfer += samples.count
 
         if isSilent {
+            consecutiveSpeechFrames = 0
             trailingSilentSamples += samples.count
         } else {
-            trailingSilentSamples = 0
+            consecutiveSpeechFrames += 1
+            // Require either clearly above-threshold audio or 2 consecutive voiced frames to
+            // clear trailing silence, preventing single music transients from blocking pause-commits.
+            if trailingSilentSamples == 0 || rms >= effectiveThreshold * 1.25 || consecutiveSpeechFrames >= 2 {
+                trailingSilentSamples = 0
+            }
             lastActivityTime = DispatchTime.now()
         }
+
+        let activeSpeech = !isSilent && trailingSilentSamples == 0
 
         let commitSamples = (config.silenceCommitMs * Self.sampleRate) / 1000
         let minUtteranceSamples = (Self.sampleRate * 3) / 10 // 0.3 s
@@ -238,7 +396,7 @@ final class TranscriberSession {
         }
 
         // 3. Periodic high-accuracy long-context refinement pass (with LocalAgreement-2 & word timestamps)
-        if !isSilent && samplesSinceLongInfer >= longStepSamples && longBuffer.count >= (Self.sampleRate * 8) / 10 {
+        if activeSpeech && samplesSinceLongInfer >= longStepSamples && longBuffer.count >= (Self.sampleRate * 8) / 10 {
             runLongPass(forceSlide: false)
             samplesSinceLongInfer = 0
             samplesSinceFastInfer = 0
@@ -246,7 +404,7 @@ final class TranscriberSession {
         }
 
         // 4. Fast short-chunk pass for instant edge words ("Hey, mum" -> "Hey, Maria, did you" -> ...)
-        if !isSilent && samplesSinceFastInfer >= fastStepSamples && longBuffer.count >= minUtteranceSamples {
+        if activeSpeech && samplesSinceFastInfer >= fastStepSamples && longBuffer.count >= minUtteranceSamples {
             runFastTailPass()
             samplesSinceFastInfer = 0
         }
@@ -258,7 +416,8 @@ final class TranscriberSession {
 
     private func transcribeLong(_ samples: [Float], startSec: Double) throws -> (text: String, words: [TimedWord], wallMs: Double) {
         let t0 = DispatchTime.now().uptimeNanoseconds
-        let duration = Double(samples.count) / Double(Self.sampleRate)
+        let rate = effectivePlaybackRate
+        let duration = (Double(samples.count) / Double(Self.sampleRate)) * rate
 
         if supportsWordTimestamps {
             do {
@@ -269,7 +428,12 @@ final class TranscriberSession {
                     let words: [TimedWord]
                     if !res.words.isEmpty {
                         words = res.words.map {
-                            TimedWord(text: $0.text, start: roundMs(startSec + $0.start), end: roundMs(startSec + $0.end))
+                            TimedWord(
+                                text: $0.text,
+                                start: roundMs(startSec + $0.start * rate),
+                                end: roundMs(startSec + $0.end * rate),
+                                speakerId: 0
+                            )
                         }
                     } else {
                         words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
@@ -291,8 +455,9 @@ final class TranscriberSession {
     }
 
     private func runLongPass(forceSlide: Bool) {
-        let startSec = Double(windowStartSample) / Double(Self.sampleRate)
-        let endSec = startSec + Double(longBuffer.count) / Double(Self.sampleRate)
+        let rate = effectivePlaybackRate
+        let startSec = sampleToTimeSec(windowStartSample)
+        let endSec = sampleToTimeSec(windowStartSample + Int64(longBuffer.count))
 
         do {
             let (text, rawWords, wallMs) = try transcribeLong(longBuffer, startSec: startSec)
@@ -304,7 +469,7 @@ final class TranscriberSession {
 
             // LocalAgreement-2: lock prefix words that matched previous long pass AND are >= 1.0 s behind live edge
             let lcp = Self.longestCommonNormalizedPrefix(prevLongWords, words)
-            let stableHorizon = endSec - 1.0
+            let stableHorizon = endSec - 1.0 * rate
             var newConfirmed = 0
             while newConfirmed < lcp && words[newConfirmed].end <= stableHorizon {
                 newConfirmed += 1
@@ -324,15 +489,16 @@ final class TranscriberSession {
                         tier: "long",
                         isFinal: true,
                         latencyMs: wallMs,
-                        audioSec: committed.last!.end - committed.first!.start
+                        audioSec: max(0.0, committed.last!.end - committed.first!.start)
                     )
                     rememberCommittedTail(committed)
 
                     // Slide longBuffer cleanly right at the committed word's end timestamp
                     let cutSec = committed.last!.end
+                    let cutAudioSec = (cutSec - startSec) / max(0.25, rate)
                     let cutOffsetSamples = max(
                         Self.sampleRate,
-                        min(longBuffer.count - Self.sampleRate, Int((cutSec - startSec) * Double(Self.sampleRate)))
+                        min(longBuffer.count - Self.sampleRate, Int(cutAudioSec * Double(Self.sampleRate)))
                     )
                     longBuffer.removeFirst(cutOffsetSamples)
                     windowStartSample += Int64(cutOffsetSamples)
@@ -406,7 +572,7 @@ final class TranscriberSession {
     }
 
     private func runFastTailPass() {
-        let startSec = Double(windowStartSample) / Double(Self.sampleRate)
+        let startSec = sampleToTimeSec(windowStartSample)
         let tailSamples = Int(config.tailWindowSec * Double(Self.sampleRate))
         let shortThreshold = Int((config.tailWindowSec + 1.0) * Double(Self.sampleRate))
 
@@ -429,8 +595,8 @@ final class TranscriberSession {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return }
 
-            let sliceStartSec = startSec + Double(tailStartOffset) / Double(Self.sampleRate)
-            let sliceEndSec = startSec + Double(longBuffer.count) / Double(Self.sampleRate)
+            let sliceStartSec = sampleToTimeSec(windowStartSample + Int64(tailStartOffset))
+            let sliceEndSec = sampleToTimeSec(windowStartSample + Int64(longBuffer.count))
             let tailTokens = Self.tokenizeWords(trimmed)
             guard !tailTokens.isEmpty else { return }
 
@@ -473,7 +639,7 @@ final class TranscriberSession {
     }
 
     private func commitPause(trimTrailingSilence: Bool) {
-        let startSec = Double(windowStartSample) / Double(Self.sampleRate)
+        let startSec = sampleToTimeSec(windowStartSample)
         let minUtteranceSamples = (Self.sampleRate * 3) / 10
         let slice: [Float]
         if trimTrailingSilence {
@@ -623,7 +789,7 @@ final class TranscriberSession {
             return cap
         }
         // Fallback when speaker never paused and agreement didn't lock: commit words older than 4 s
-        let cutoffSec = windowEndSec - 4.0
+        let cutoffSec = windowEndSec - 4.0 * effectivePlaybackRate
         var count = 0
         while count < words.count - 1 && words[count].end <= cutoffSec {
             count += 1
@@ -724,12 +890,14 @@ final class TranscriberSession {
         if !isFinal && signature == lastEmittedSignature { return }
         lastEmittedSignature = signature
 
-        let startSec = allWords.first?.start ?? (Double(windowStartSample) / Double(Self.sampleRate))
-        let endSec = allWords.last?.end ?? (startSec + audioSec)
+        let startSec = allWords.first?.start ?? sampleToTimeSec(windowStartSample)
+        let endSec = allWords.last?.end ?? (startSec + audioSec * effectivePlaybackRate)
+        let speakerId = allWords.first?.speakerId ?? 0
 
         var payload: [String: Any] = [
             "type": "subtitle",
             "id": utteranceId,
+            "speakerId": speakerId,
             "confirmedText": confirmedText,
             "liveText": liveText,
             "text": fullText,
@@ -743,7 +911,12 @@ final class TranscriberSession {
 
         if isFinal {
             payload["words"] = allWords.map { w -> [String: Any] in
-                ["text": w.text, "start": roundMs(w.start), "end": roundMs(w.end)]
+                [
+                    "text": w.text,
+                    "start": roundMs(w.start),
+                    "end": roundMs(w.end),
+                    "speakerId": w.speakerId,
+                ]
             }
         }
 
@@ -753,6 +926,7 @@ final class TranscriberSession {
     private func resetWindow(incrementId: Bool, resetTimeline: Bool) {
         longBuffer.removeAll(keepingCapacity: true)
         trailingSilentSamples = 0
+        consecutiveSpeechFrames = 0
         samplesSinceFastInfer = 0
         samplesSinceLongInfer = 0
         lastLongBufferCount = 0
@@ -767,6 +941,12 @@ final class TranscriberSession {
             totalSamplesReceived = 0
             windowStartSample = 0
             lastCommittedTail.removeAll(keepingCapacity: false)
+            mediaBaseTimeSec = nil
+            mediaBaseSample = 0
+            playbackRate = 1.0
+            isPaused = false
+            isMuted = false
+            resetAdaptiveVad()
         }
     }
 

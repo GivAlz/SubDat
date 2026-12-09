@@ -3,9 +3,13 @@
  * antirez/cohere-asr.c (OpenBLAS CPU, CUDA, ROCm, or Metal).
  *
  * Zero external dependencies beyond libc, pthreads, and libcohere_asr*.a.
- * Implements the exact same /health HTTP endpoint and /ws binary PCM16 protocol
- * as the macOS cohere-metal server so the Chrome extension works seamlessly
- * across macOS, Linux, and Windows (WSL2).
+ * Implements the exact same /health HTTP endpoint and /ws binary PCM16 +
+ * JSON control protocol as the macOS cohere-metal server:
+ *   - 10 ms word timestamps via cohere_load_timed() with untimed fallback
+ *   - Two-tier streaming ASR (fast short-chunk tail + long-context refinement
+ *     with LocalAgreement-2 and word-boundary sliding window commits)
+ *   - Adaptive 50-frame 20th-percentile noise-floor VAD
+ *   - Media timeline sync (mediaSync / seek), cache-skip (muteAsr), and flush
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -17,6 +21,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,14 +37,22 @@
 
 #define SAMPLE_RATE 16000
 #define MAX_WS_FRAME (4 * 1024 * 1024)
-#define MAX_AUDIO_SAMPLES (32 * SAMPLE_RATE)
+#define MAX_AUDIO_SAMPLES (35 * SAMPLE_RATE)
+#define VAD_RING_SIZE 50
+#define COMMITTED_TAIL_MAX 6
 
-/* ---------- Monotonic clock helper ---------- */
+/* ---------- Monotonic clock & math helpers ---------- */
 
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static double round_ms(double sec) {
+    if (!isfinite(sec) || sec <= 0.0) return 0.0;
+    double r = round(sec * 1000.0) / 1000.0;
+    return r == 0.0 ? 0.0 : r;
 }
 
 /* ---------- Minimal RFC 3174 SHA-1 + Base64 for WebSocket handshake ---------- */
@@ -132,7 +145,7 @@ static void base64_encode(const uint8_t *in, size_t len, char *out) {
     out[j] = '\0';
 }
 
-/* ---------- Socket helpers ---------- */
+/* ---------- Socket & WebSocket framing helpers ---------- */
 
 static bool write_all(int fd, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
@@ -206,48 +219,191 @@ static bool ws_send_text(int fd, const char *text) {
     return ws_send_frame(fd, 0x1, (const uint8_t *)text, strlen(text));
 }
 
-/* ---------- JSON helpers (escaping + lightweight config parser) ---------- */
+/* ---------- Dynamic string buffer & safe UTF-8 JSON helpers ---------- */
 
-static char *json_escape_alloc(const char *s) {
-    size_t len = strlen(s);
-    char *out = malloc(len * 6 + 1);
-    if (!out) return NULL;
-    size_t j = 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '"') {
-            out[j++] = '\\';
-            out[j++] = '"';
-        } else if (c == '\\') {
-            out[j++] = '\\';
-            out[j++] = '\\';
-        } else if (c == '\n') {
-            out[j++] = '\\';
-            out[j++] = 'n';
-        } else if (c == '\r') {
-            out[j++] = '\\';
-            out[j++] = 'r';
-        } else if (c == '\t') {
-            out[j++] = '\\';
-            out[j++] = 't';
-        } else if (c < 0x20) {
-            j += (size_t)snprintf(out + j, 7, "\\u%04x", c);
-        } else {
-            out[j++] = (char)c;
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    bool oom;
+} strbuf;
+
+static void sb_init(strbuf *sb) {
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    sb->oom = false;
+}
+
+static void sb_free(strbuf *sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    sb->oom = false;
+}
+
+static bool sb_reserve(strbuf *sb, size_t extra) {
+    if (sb->oom) return false;
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap) return true;
+    size_t new_cap = sb->cap ? sb->cap * 2 : 256;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) {
+            sb->oom = true;
+            return false;
+        }
+        new_cap *= 2;
+    }
+    char *grown = realloc(sb->data, new_cap);
+    if (!grown) {
+        sb->oom = true;
+        return false;
+    }
+    sb->data = grown;
+    sb->cap = new_cap;
+    return true;
+}
+
+static void sb_append_n(strbuf *sb, const char *s, size_t n) {
+    if (!sb_reserve(sb, n)) return;
+    if (n > 0) memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append(strbuf *sb, const char *s) {
+    sb_append_n(sb, s, strlen(s));
+}
+
+static void sb_append_char(strbuf *sb, char c) {
+    if (!sb_reserve(sb, 1)) return;
+    sb->data[sb->len++] = c;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_appendf(strbuf *sb, const char *fmt, ...) {
+    if (sb->oom) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int needed = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (needed < 0) return;
+    if (!sb_reserve(sb, (size_t)needed)) return;
+    va_start(ap, fmt);
+    vsnprintf(sb->data + sb->len, (size_t)needed + 1, fmt, ap);
+    va_end(ap);
+    sb->len += (size_t)needed;
+}
+
+/* Decode one UTF-8 scalar at p[0..rem-1]; returns byte length (1..4) if valid, else 0. */
+static size_t utf8_decode_valid(const unsigned char *p, size_t rem, uint32_t *cp_out) {
+    if (rem == 0) return 0;
+    unsigned char b0 = p[0];
+    if (b0 < 0x80) {
+        if (cp_out) *cp_out = b0;
+        return 1;
+    }
+    if ((b0 & 0xE0) == 0xC0 && rem >= 2) {
+        unsigned char b1 = p[1];
+        if ((b1 & 0xC0) != 0x80) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(b1 & 0x3F);
+        if (cp < 0x80) return 0;
+        if (cp_out) *cp_out = cp;
+        return 2;
+    }
+    if ((b0 & 0xF0) == 0xE0 && rem >= 3) {
+        unsigned char b1 = p[1], b2 = p[2];
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) |
+                      (uint32_t)(b2 & 0x3F);
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+        if (cp_out) *cp_out = cp;
+        return 3;
+    }
+    if ((b0 & 0xF8) == 0xF0 && rem >= 4) {
+        unsigned char b1 = p[1], b2 = p[2], b3 = p[3];
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) |
+                      ((uint32_t)(b2 & 0x3F) << 6) | (uint32_t)(b3 & 0x3F);
+        if (cp < 0x10000 || cp > 0x10FFFF) return 0;
+        if (cp_out) *cp_out = cp;
+        return 4;
+    }
+    return 0;
+}
+
+static void sb_append_json_str(strbuf *sb, const char *s) {
+    sb_append_char(sb, '"');
+    if (s) {
+        size_t len = strlen(s);
+        const unsigned char *p = (const unsigned char *)s;
+        size_t i = 0;
+        while (i < len) {
+            unsigned char c = p[i];
+            if (c == '"') {
+                sb_append_n(sb, "\\\"", 2);
+                i++;
+            } else if (c == '\\') {
+                sb_append_n(sb, "\\\\", 2);
+                i++;
+            } else if (c == '\b') {
+                sb_append_n(sb, "\\b", 2);
+                i++;
+            } else if (c == '\f') {
+                sb_append_n(sb, "\\f", 2);
+                i++;
+            } else if (c == '\n') {
+                sb_append_n(sb, "\\n", 2);
+                i++;
+            } else if (c == '\r') {
+                sb_append_n(sb, "\\r", 2);
+                i++;
+            } else if (c == '\t') {
+                sb_append_n(sb, "\\t", 2);
+                i++;
+            } else if (c < 0x20) {
+                sb_appendf(sb, "\\u%04x", (unsigned int)c);
+                i++;
+            } else if (c < 0x80) {
+                sb_append_char(sb, (char)c);
+                i++;
+            } else {
+                size_t n = utf8_decode_valid(p + i, len - i, NULL);
+                if (n > 0) {
+                    sb_append_n(sb, (const char *)(p + i), n);
+                    i += n;
+                } else {
+                    sb_append_n(sb, "\\uFFFD", 6);
+                    i++;
+                }
+            }
         }
     }
-    out[j] = '\0';
-    return out;
+    sb_append_char(sb, '"');
+}
+
+static const char *json_find_value(const char *json, const char *key) {
+    char pat[128];
+    int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (plen <= 0 || (size_t)plen >= sizeof(pat)) return NULL;
+    const char *p = json;
+    while ((p = strstr(p, pat)) != NULL) {
+        p += plen;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == ':') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            return p;
+        }
+    }
+    return NULL;
 }
 
 static bool json_get_string(const char *json, const char *key, char *out, size_t out_sz) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return false;
-    p += strlen(pat);
-    while (*p && (*p == ' ' || *p == '\t' || *p == ':')) p++;
-    if (*p != '"') return false;
+    if (out_sz == 0) return false;
+    const char *p = json_find_value(json, key);
+    if (!p || *p != '"') return false;
     p++;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < out_sz) {
@@ -259,23 +415,519 @@ static bool json_get_string(const char *json, const char *key, char *out, size_t
 }
 
 static bool json_get_double(const char *json, const char *key, double *out) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+    const char *p = json_find_value(json, key);
     if (!p) return false;
-    p += strlen(pat);
-    while (*p && (*p == ' ' || *p == '\t' || *p == ':')) p++;
     char *end = NULL;
     double v = strtod(p, &end);
-    if (end == p) return false;
+    if (end == p || !isfinite(v)) return false;
     *out = v;
     return true;
+}
+
+static bool json_get_bool(const char *json, const char *key, bool *out) {
+    const char *p = json_find_value(json, key);
+    if (!p) return false;
+    if (strncmp(p, "true", 4) == 0 && !isalnum((unsigned char)p[4])) {
+        *out = true;
+        return true;
+    }
+    if (strncmp(p, "false", 5) == 0 && !isalnum((unsigned char)p[5])) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+/* ---------- Word list & string list containers ---------- */
+
+typedef struct {
+    char *text;
+    double start;
+    double end;
+} timed_word;
+
+typedef struct {
+    timed_word *items;
+    size_t len;
+    size_t cap;
+} word_list;
+
+static void wl_init(word_list *wl) {
+    wl->items = NULL;
+    wl->len = 0;
+    wl->cap = 0;
+}
+
+static void wl_clear(word_list *wl) {
+    for (size_t i = 0; i < wl->len; i++) {
+        free(wl->items[i].text);
+    }
+    wl->len = 0;
+}
+
+static void wl_free(word_list *wl) {
+    wl_clear(wl);
+    free(wl->items);
+    wl->items = NULL;
+    wl->cap = 0;
+}
+
+static bool wl_push(word_list *wl, const char *text, double start, double end) {
+    if (!text) return false;
+    if (wl->len == wl->cap) {
+        size_t new_cap = wl->cap ? wl->cap * 2 : 32;
+        timed_word *grown = realloc(wl->items, new_cap * sizeof(timed_word));
+        if (!grown) return false;
+        wl->items = grown;
+        wl->cap = new_cap;
+    }
+    char *copy = strdup(text);
+    if (!copy) return false;
+    wl->items[wl->len].text = copy;
+    wl->items[wl->len].start = start;
+    wl->items[wl->len].end = end;
+    wl->len++;
+    return true;
+}
+
+static bool wl_clone_slice(const word_list *src, size_t from, size_t to, word_list *dst) {
+    word_list tmp;
+    wl_init(&tmp);
+    if (to > src->len) to = src->len;
+    if (from < to) {
+        tmp.items = malloc((to - from) * sizeof(timed_word));
+        if (!tmp.items) return false;
+        tmp.cap = to - from;
+        for (size_t i = from; i < to; i++) {
+            char *copy = strdup(src->items[i].text);
+            if (!copy) {
+                wl_free(&tmp);
+                return false;
+            }
+            tmp.items[tmp.len].text = copy;
+            tmp.items[tmp.len].start = src->items[i].start;
+            tmp.items[tmp.len].end = src->items[i].end;
+            tmp.len++;
+        }
+    }
+    wl_free(dst);
+    *dst = tmp;
+    return true;
+}
+
+typedef struct {
+    char **items;
+    size_t len;
+    size_t cap;
+} str_list;
+
+static void sl_init(str_list *sl) {
+    sl->items = NULL;
+    sl->len = 0;
+    sl->cap = 0;
+}
+
+static void sl_free(str_list *sl) {
+    for (size_t i = 0; i < sl->len; i++) {
+        free(sl->items[i]);
+    }
+    free(sl->items);
+    sl->items = NULL;
+    sl->len = 0;
+    sl->cap = 0;
+}
+
+static bool sl_push_n(str_list *sl, const char *s, size_t n) {
+    if (sl->len == sl->cap) {
+        size_t new_cap = sl->cap ? sl->cap * 2 : 32;
+        char **grown = realloc(sl->items, new_cap * sizeof(char *));
+        if (!grown) return false;
+        sl->items = grown;
+        sl->cap = new_cap;
+    }
+    char *copy = malloc(n + 1);
+    if (!copy) return false;
+    if (n > 0) memcpy(copy, s, n);
+    copy[n] = '\0';
+    sl->items[sl->len++] = copy;
+    return true;
+}
+
+static bool sl_push(str_list *sl, const char *s) {
+    return sl_push_n(sl, s, strlen(s));
+}
+
+/* ---------- Text normalization, tokenization, CJK & loop detection ---------- */
+
+static char *trim_whitespace(char *str) {
+    while (*str && isspace((unsigned char)*str)) str++;
+    size_t n = strlen(str);
+    while (n > 0 && isspace((unsigned char)str[n - 1])) {
+        str[--n] = '\0';
+    }
+    return str;
+}
+
+static bool is_unicode_punct(uint32_t cp) {
+    if (cp >= 0x2000 && cp <= 0x206F) return true; /* General Punctuation */
+    if (cp >= 0x3000 && cp <= 0x303F) return true; /* CJK Symbols and Punctuation */
+    if (cp >= 0xFF00 && cp <= 0xFF0F) return true; /* Fullwidth punctuation */
+    if (cp >= 0xFF1A && cp <= 0xFF20) return true;
+    if (cp >= 0xFF3B && cp <= 0xFF40) return true;
+    if (cp >= 0xFF5B && cp <= 0xFF65) return true;
+    if (cp == 0x00A1 || cp == 0x00BF || cp == 0x00AB || cp == 0x00BB) return true;
+    return false;
+}
+
+static char *normalize_word_alloc(const char *word) {
+    size_t len = strlen(word);
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    const unsigned char *p = (const unsigned char *)word;
+    size_t i = 0;
+    while (i < len) {
+        if (p[i] < 0x80) {
+            if (isalnum(p[i])) {
+                out[j++] = (char)tolower(p[i]);
+            }
+            i++;
+        } else {
+            uint32_t cp = 0;
+            size_t n = utf8_decode_valid(p + i, len - i, &cp);
+            if (n > 0) {
+                if (!is_unicode_punct(cp)) {
+                    memcpy(out + j, p + i, n);
+                    j += n;
+                }
+                i += n;
+            } else {
+                i++;
+            }
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
+static void tokenize_words(const char *text, str_list *out) {
+    const char *p = text;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        sl_push_n(out, start, (size_t)(p - start));
+    }
+}
+
+static bool is_cjk_codepoint(uint32_t cp) {
+    return (cp >= 0x3040 && cp <= 0x30FF) || /* Hiragana / Katakana */
+           (cp >= 0x3400 && cp <= 0x4DBF) || /* CJK Extension A */
+           (cp >= 0x4E00 && cp <= 0x9FFF) || /* CJK Unified Ideographs */
+           (cp >= 0xF900 && cp <= 0xFAFF);
+}
+
+static bool words_mostly_cjk(const word_list *a, const word_list *b) {
+    size_t cjk = 0, total = 0;
+    const word_list *lists[2] = {a, b};
+    for (int k = 0; k < 2; k++) {
+        if (!lists[k]) continue;
+        for (size_t w = 0; w < lists[k]->len; w++) {
+            const unsigned char *p = (const unsigned char *)lists[k]->items[w].text;
+            size_t len = strlen((const char *)p);
+            size_t i = 0;
+            while (i < len) {
+                uint32_t cp = 0;
+                size_t n = utf8_decode_valid(p + i, len - i, &cp);
+                if (n == 0) {
+                    i++;
+                    continue;
+                }
+                if (cp > 0x20 && !is_unicode_punct(cp)) {
+                    total++;
+                    if (is_cjk_codepoint(cp)) cjk++;
+                }
+                i += n;
+            }
+        }
+    }
+    return total > 0 && cjk * 2 >= total;
+}
+
+static bool is_sentence_boundary(const char *text) {
+    size_t len = strlen(text);
+    if (len == 0) return false;
+    char last = text[len - 1];
+    if (last == '.' || last == '?' || last == '!') return true;
+    /* Check UTF-8 CJK sentence-ending punctuation (。 ？ ！) */
+    if (len >= 3) {
+        const unsigned char *tail = (const unsigned char *)(text + len - 3);
+        if ((tail[0] == 0xE3 && tail[1] == 0x80 && tail[2] == 0x82) || /* 。 */
+            (tail[0] == 0xEF && tail[1] == 0xBC && tail[2] == 0x9F) || /* ？ */
+            (tail[0] == 0xEF && tail[1] == 0xBC && tail[2] == 0x81)) { /* ！ */
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Repetition loop detector matching CohereMetal Engine.hasLoop(). */
+static bool has_repetition_loop(const char *text) {
+    str_list words;
+    sl_init(&words);
+
+    const unsigned char *p = (const unsigned char *)text;
+    size_t len = strlen(text);
+    size_t i = 0;
+    strbuf cur;
+    sb_init(&cur);
+
+    while (i < len) {
+        if (p[i] < 0x80) {
+            if (isalnum(p[i]) || p[i] == '\'') {
+                sb_append_char(&cur, (char)tolower(p[i]));
+            } else if (cur.len > 0) {
+                sl_push_n(&words, cur.data, cur.len);
+                cur.len = 0;
+            }
+            i++;
+        } else {
+            uint32_t cp = 0;
+            size_t n = utf8_decode_valid(p + i, len - i, &cp);
+            if (n > 0 && !is_unicode_punct(cp)) {
+                sb_append_n(&cur, (const char *)(p + i), n);
+                i += n;
+            } else {
+                if (cur.len > 0) {
+                    sl_push_n(&words, cur.data, cur.len);
+                    cur.len = 0;
+                }
+                i += (n > 0 ? n : 1);
+            }
+        }
+    }
+    if (cur.len > 0) {
+        sl_push_n(&words, cur.data, cur.len);
+    }
+    sb_free(&cur);
+
+    bool loop = false;
+    if (words.len >= 10) {
+        for (size_t span = 1; span <= 4 && words.len >= span * 5 && !loop; span++) {
+            size_t run = 1;
+            size_t idx = span;
+            while (idx + span <= words.len) {
+                bool eq = true;
+                for (size_t k = 0; k < span; k++) {
+                    if (strcmp(words.items[idx + k], words.items[idx - span + k]) != 0) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    run++;
+                    if (run >= 5) {
+                        loop = true;
+                        break;
+                    }
+                    idx += span;
+                } else {
+                    run = 1;
+                    idx++;
+                }
+            }
+        }
+
+        size_t max_span = words.len / 3;
+        if (max_span > 8) max_span = 8;
+        for (size_t span = 2; span <= max_span && !loop; span++) {
+            size_t limit = words.len - span + 1;
+            size_t max_count = 0;
+            for (size_t a = 0; a < limit; a++) {
+                size_t count = 1;
+                for (size_t b = a + 1; b < limit; b++) {
+                    bool eq = true;
+                    for (size_t k = 0; k < span; k++) {
+                        if (strcmp(words.items[a + k], words.items[b + k]) != 0) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (eq) count++;
+                }
+                if (count > max_count) max_count = count;
+            }
+            if (max_count >= 4 && max_count * span * 2 >= words.len) {
+                loop = true;
+            }
+        }
+    }
+
+    sl_free(&words);
+    return loop;
+}
+
+static size_t longest_common_normalized_prefix(const word_list *a, const word_list *b) {
+    size_t limit = a->len < b->len ? a->len : b->len;
+    size_t i = 0;
+    while (i < limit) {
+        char *na = normalize_word_alloc(a->items[i].text);
+        char *nb = normalize_word_alloc(b->items[i].text);
+        bool match = na && nb && na[0] != '\0' && nb[0] != '\0' && strcmp(na, nb) == 0;
+        free(na);
+        free(nb);
+        if (!match) break;
+        i++;
+    }
+    return i;
+}
+
+static void synthesize_timed_words_append(const str_list *tokens, size_t from, size_t to,
+                                          double start_sec, double end_sec, word_list *out) {
+    if (to > tokens->len) to = tokens->len;
+    if (from >= to) return;
+    size_t count = to - from;
+    double dur = end_sec - start_sec;
+    if (dur < 0.1) dur = 0.1;
+    double step = dur / (double)count;
+    for (size_t idx = 0; idx < count; idx++) {
+        double s = round_ms(start_sec + (double)idx * step);
+        double e = round_ms(start_sec + (double)(idx + 1) * step);
+        if (e < s + 0.01) e = round_ms(s + 0.01);
+        wl_push(out, tokens->items[from + idx], s, e);
+    }
+}
+
+static void synthesize_timed_words_from_text(const char *text, double start_sec, double end_sec,
+                                             word_list *out) {
+    wl_clear(out);
+    if (!text || !text[0]) return;
+    str_list tokens;
+    sl_init(&tokens);
+    tokenize_words(text, &tokens);
+    if (tokens.len == 0) {
+        double s = round_ms(start_sec);
+        double e = round_ms(end_sec > start_sec + 0.1 ? end_sec : start_sec + 0.1);
+        wl_push(out, text, s, e);
+    } else {
+        synthesize_timed_words_append(&tokens, 0, tokens.len, start_sec, end_sec, out);
+    }
+    sl_free(&tokens);
+}
+
+/* Classic suffix/prefix word-overlap merger: anchors the fast short-chunk tail onto
+ * the high-accuracy long-context transcript while allowing edge words to be refined. */
+static void merge_long_and_fast_tail(const word_list *long_words, const str_list *tail_tokens,
+                                     double tail_start_sec, double tail_end_sec, word_list *out) {
+    wl_clear(out);
+    if (long_words->len == 0) {
+        synthesize_timed_words_append(tail_tokens, 0, tail_tokens->len, tail_start_sec,
+                                      tail_end_sec, out);
+        return;
+    }
+
+    str_list norm_long, norm_tail;
+    sl_init(&norm_long);
+    sl_init(&norm_tail);
+    for (size_t i = 0; i < long_words->len; i++) {
+        char *nw = normalize_word_alloc(long_words->items[i].text);
+        sl_push(&norm_long, nw ? nw : "");
+        free(nw);
+    }
+    for (size_t i = 0; i < tail_tokens->len; i++) {
+        char *nw = normalize_word_alloc(tail_tokens->items[i]);
+        sl_push(&norm_tail, nw ? nw : "");
+        free(nw);
+    }
+
+    size_t search_start = long_words->len > 16 ? long_words->len - 16 : 0;
+    for (size_t i = 0; i < long_words->len; i++) {
+        if (long_words->items[i].end >= tail_start_sec - 1.5) {
+            search_start = i;
+            break;
+        }
+    }
+
+    /* 1. Longest contiguous overlap (>= 2 words) */
+    bool found = false;
+    size_t best_li = 0, best_ti = 0, best_len = 0;
+    size_t ti_limit = norm_tail.len < 10 ? norm_tail.len : 10;
+
+    for (size_t li = search_start; li < norm_long.len; li++) {
+        for (size_t ti = 0; ti < ti_limit; ti++) {
+            size_t k = 0;
+            while (li + k < norm_long.len && ti + k < norm_tail.len) {
+                const char *a = norm_long.items[li + k];
+                const char *b = norm_tail.items[ti + k];
+                if (!a[0] || !b[0] || strcmp(a, b) != 0) break;
+                k++;
+            }
+            if (k >= 2 && (!found || k > best_len || (k == best_len && li > best_li))) {
+                found = true;
+                best_len = k;
+                best_li = li;
+                best_ti = ti;
+            }
+        }
+    }
+
+    if (found) {
+        wl_clone_slice(long_words, 0, best_li + best_len, out);
+        size_t fresh_start = best_ti + best_len;
+        if (fresh_start < tail_tokens->len) {
+            double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
+            if (fs > tail_end_sec) fs = tail_end_sec;
+            synthesize_timed_words_append(tail_tokens, fresh_start, tail_tokens->len, fs,
+                                          tail_end_sec, out);
+        }
+        sl_free(&norm_long);
+        sl_free(&norm_tail);
+        return;
+    }
+
+    /* 2. Single-word fallback within last 3 words of long_words */
+    size_t tail3 = long_words->len > 3 ? long_words->len - 3 : 0;
+    size_t single_start = search_start > tail3 ? search_start : tail3;
+    size_t ti_limit6 = norm_tail.len < 6 ? norm_tail.len : 6;
+
+    for (size_t li = long_words->len; li-- > single_start;) {
+        if (!norm_long.items[li][0]) continue;
+        for (size_t ti = 0; ti < ti_limit6; ti++) {
+            if (strcmp(norm_long.items[li], norm_tail.items[ti]) == 0) {
+                wl_clone_slice(long_words, 0, li + 1, out);
+                if (ti + 1 < tail_tokens->len) {
+                    double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
+                    if (fs > tail_end_sec) fs = tail_end_sec;
+                    synthesize_timed_words_append(tail_tokens, ti + 1, tail_tokens->len, fs,
+                                                  tail_end_sec, out);
+                }
+                sl_free(&norm_long);
+                sl_free(&norm_tail);
+                return;
+            }
+        }
+    }
+
+    /* 3. Timestamp-based fallback */
+    for (size_t i = 0; i < long_words->len; i++) {
+        if (long_words->items[i].end <= tail_start_sec + 0.15) {
+            wl_push(out, long_words->items[i].text, long_words->items[i].start,
+                    long_words->items[i].end);
+        }
+    }
+    synthesize_timed_words_append(tail_tokens, 0, tail_tokens->len, tail_start_sec, tail_end_sec,
+                                  out);
+
+    sl_free(&norm_long);
+    sl_free(&norm_tail);
 }
 
 /* ---------- Shared ASR context ---------- */
 
 typedef struct {
     cohere_ctx *ctx;
+    bool has_timed;
     pthread_mutex_t mu;
     const char *backend;
     const char *variant;
@@ -284,56 +936,156 @@ typedef struct {
 
 static shared_asr g_asr;
 
-/* ---------- Per-connection streaming session ---------- */
+/* ---------- Per-connection two-tier streaming session ---------- */
 
 typedef struct {
     int fd;
+
+    /* Configuration */
     char language[32];
     int clean;
-    int step_ms;
-    int silence_commit_ms;
-    double max_window_sec;
+    int step_ms;            /* Fast short-chunk tail cadence (default 300 ms) */
+    int long_step_ms;       /* Long-context refinement cadence (default 1200 ms) */
+    double tail_window_sec; /* Short-chunk window (default 3.5 s) */
+    int silence_commit_ms;  /* Natural pause commit threshold (default 650 ms) */
+    double slide_trigger_sec;
+    double max_window_sec;  /* Hard window cap (default 22.0 s) */
     float silence_threshold;
 
+    /* Timeline & media sync state */
+    int64_t total_samples_received;
+    double window_start_sec;
+    bool has_media_time;
+    double media_anchor_time;
+    int64_t media_anchor_sample;
+    double media_playback_rate;
+    bool media_paused;
+    bool asr_muted;
+
+    /* Adaptive noise-floor VAD (50-frame rolling 20th-percentile) */
+    float rms_ring[VAD_RING_SIZE];
+    size_t rms_count;
+    size_t rms_idx;
+
+    /* Long-context audio buffer & counters */
     float *audio;
     size_t audio_len;
     size_t audio_cap;
     size_t trailing_silent;
-    size_t samples_since_infer;
-    size_t last_transcribed_len;
-    char *last_emitted_text;
+    size_t samples_since_fast;
+    size_t samples_since_long;
+
+    /* Long-context LocalAgreement-2 & deduplication state */
+    word_list prev_long_words;
+    word_list last_long_words;
+    size_t confirmed_word_count;
+    char *committed_tail[COMMITTED_TAIL_MAX];
+    size_t committed_tail_len;
+
+    char *last_emitted_sig;
     int utterance_id;
 } ws_session;
+
+static void session_clear_committed_tail(ws_session *s) {
+    for (size_t i = 0; i < s->committed_tail_len; i++) {
+        free(s->committed_tail[i]);
+        s->committed_tail[i] = NULL;
+    }
+    s->committed_tail_len = 0;
+}
 
 static void session_init(ws_session *s, int fd) {
     memset(s, 0, sizeof(*s));
     s->fd = fd;
     snprintf(s->language, sizeof(s->language), "auto");
     s->clean = 1;
-    s->step_ms = 500;
+    s->step_ms = 300;
+    s->long_step_ms = 1200;
+    s->tail_window_sec = 3.5;
     s->silence_commit_ms = 650;
-    s->max_window_sec = 12.0;
+    s->slide_trigger_sec = 16.0;
+    s->max_window_sec = 22.0;
     s->silence_threshold = 0.008f;
-    s->audio_cap = SAMPLE_RATE * 16;
+    s->media_playback_rate = 1.0;
+
+    s->audio_cap = SAMPLE_RATE * 24;
     s->audio = malloc(s->audio_cap * sizeof(float));
+    if (!s->audio) s->audio_cap = 0;
+    wl_init(&s->prev_long_words);
+    wl_init(&s->last_long_words);
     s->utterance_id = 1;
 }
 
-static void session_reset(ws_session *s, bool inc_id) {
+static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline) {
     s->audio_len = 0;
     s->trailing_silent = 0;
-    s->samples_since_infer = 0;
-    s->last_transcribed_len = 0;
-    free(s->last_emitted_text);
-    s->last_emitted_text = NULL;
+    s->samples_since_fast = 0;
+    s->samples_since_long = 0;
+    wl_clear(&s->prev_long_words);
+    wl_clear(&s->last_long_words);
+    s->confirmed_word_count = 0;
+    free(s->last_emitted_sig);
+    s->last_emitted_sig = NULL;
     if (inc_id) s->utterance_id++;
+    if (reset_timeline) {
+        s->total_samples_received = 0;
+        s->window_start_sec = 0.0;
+        s->has_media_time = false;
+        s->media_anchor_time = 0.0;
+        s->media_anchor_sample = 0;
+        s->media_playback_rate = 1.0;
+        s->media_paused = false;
+        s->asr_muted = false;
+        s->rms_count = 0;
+        s->rms_idx = 0;
+        session_clear_committed_tail(s);
+    }
 }
 
 static void session_free(ws_session *s) {
     free(s->audio);
-    free(s->last_emitted_text);
     s->audio = NULL;
-    s->last_emitted_text = NULL;
+    wl_free(&s->prev_long_words);
+    wl_free(&s->last_long_words);
+    session_clear_committed_tail(s);
+    free(s->last_emitted_sig);
+    s->last_emitted_sig = NULL;
+}
+
+static double session_sample_to_sec(const ws_session *s, int64_t sample_pos) {
+    if (s->has_media_time) {
+        double dt = (double)(sample_pos - s->media_anchor_sample) / (double)SAMPLE_RATE;
+        double rate = s->media_paused ? 0.0 : s->media_playback_rate;
+        double t = s->media_anchor_time + dt * rate;
+        return t < 0.0 ? 0.0 : t;
+    }
+    return (double)sample_pos / (double)SAMPLE_RATE;
+}
+
+static int cmp_float_asc(const void *a, const void *b) {
+    float fa = *(const float *)a;
+    float fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static float session_update_vad_threshold(ws_session *s, float rms) {
+    s->rms_ring[s->rms_idx] = rms;
+    s->rms_idx = (s->rms_idx + 1) % VAD_RING_SIZE;
+    if (s->rms_count < VAD_RING_SIZE) s->rms_count++;
+
+    if (s->rms_count < 10) {
+        return s->silence_threshold;
+    }
+
+    float sorted[VAD_RING_SIZE];
+    memcpy(sorted, s->rms_ring, s->rms_count * sizeof(float));
+    qsort(sorted, s->rms_count, sizeof(float), cmp_float_asc);
+    size_t p20_idx = (s->rms_count * 20) / 100;
+    if (p20_idx >= s->rms_count) p20_idx = s->rms_count - 1;
+    float floor_val = sorted[p20_idx];
+    float adaptive = floor_val * 2.2f + 0.003f;
+    if (adaptive > 0.06f) adaptive = 0.06f;
+    return adaptive > s->silence_threshold ? adaptive : s->silence_threshold;
 }
 
 static bool session_append_audio(ws_session *s, const float *samples, size_t count) {
@@ -342,7 +1094,7 @@ static bool session_append_audio(ws_session *s, const float *samples, size_t cou
     }
     if (count == 0) return true;
     if (s->audio_len + count > s->audio_cap) {
-        size_t new_cap = s->audio_cap ? s->audio_cap * 2 : SAMPLE_RATE * 16;
+        size_t new_cap = s->audio_cap ? s->audio_cap * 2 : SAMPLE_RATE * 24;
         while (new_cap < s->audio_len + count) new_cap *= 2;
         if (new_cap > MAX_AUDIO_SAMPLES) new_cap = MAX_AUDIO_SAMPLES;
         float *grown = realloc(s->audio, new_cap * sizeof(float));
@@ -355,13 +1107,96 @@ static bool session_append_audio(ws_session *s, const float *samples, size_t cou
     return true;
 }
 
-static char *trim_whitespace(char *str) {
-    while (*str && isspace((unsigned char)*str)) str++;
-    size_t n = strlen(str);
-    while (n > 0 && isspace((unsigned char)str[n - 1])) {
-        str[--n] = '\0';
+static void session_remember_committed_tail(ws_session *s, const word_list *words) {
+    str_list norms;
+    sl_init(&norms);
+    for (size_t i = 0; i < words->len; i++) {
+        char *nw = normalize_word_alloc(words->items[i].text);
+        if (nw && nw[0] != '\0') {
+            sl_push(&norms, nw);
+        }
+        free(nw);
     }
-    return str;
+    session_clear_committed_tail(s);
+    size_t start = norms.len > COMMITTED_TAIL_MAX ? norms.len - COMMITTED_TAIL_MAX : 0;
+    for (size_t i = start; i < norms.len; i++) {
+        char *copy = strdup(norms.items[i]);
+        if (copy) {
+            s->committed_tail[s->committed_tail_len++] = copy;
+        }
+    }
+    sl_free(&norms);
+}
+
+static void session_strip_committed_overlap_words(const ws_session *s, const word_list *in,
+                                                  word_list *out) {
+    if (s->committed_tail_len == 0 || in->len == 0) {
+        wl_clone_slice(in, 0, in->len, out);
+        return;
+    }
+    str_list norms;
+    sl_init(&norms);
+    for (size_t i = 0; i < in->len; i++) {
+        char *nw = normalize_word_alloc(in->items[i].text);
+        sl_push(&norms, nw ? nw : "");
+        free(nw);
+    }
+
+    size_t max_ov = s->committed_tail_len < norms.len ? s->committed_tail_len : norms.len;
+    size_t cut = 0;
+    for (size_t k = max_ov; k >= 1; k--) {
+        bool match = true;
+        size_t tail_off = s->committed_tail_len - k;
+        for (size_t j = 0; j < k; j++) {
+            if (strcmp(s->committed_tail[tail_off + j], norms.items[j]) != 0) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            cut = k;
+            break;
+        }
+    }
+    sl_free(&norms);
+    wl_clone_slice(in, cut, in->len, out);
+}
+
+static void session_strip_committed_overlap_tokens(const ws_session *s, const str_list *in,
+                                                   str_list *out) {
+    sl_free(out);
+    if (in->len == 0) return;
+
+    size_t cut = 0;
+    if (s->committed_tail_len > 0) {
+        str_list norms;
+        sl_init(&norms);
+        for (size_t i = 0; i < in->len; i++) {
+            char *nw = normalize_word_alloc(in->items[i]);
+            sl_push(&norms, nw ? nw : "");
+            free(nw);
+        }
+        size_t max_ov = s->committed_tail_len < norms.len ? s->committed_tail_len : norms.len;
+        for (size_t k = max_ov; k >= 1; k--) {
+            bool match = true;
+            size_t tail_off = s->committed_tail_len - k;
+            for (size_t j = 0; j < k; j++) {
+                if (strcmp(s->committed_tail[tail_off + j], norms.items[j]) != 0) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                cut = k;
+                break;
+            }
+        }
+        sl_free(&norms);
+    }
+
+    for (size_t i = cut; i < in->len; i++) {
+        sl_push(out, in->items[i]);
+    }
 }
 
 static size_t find_quietest_split(const float *samples, size_t count) {
@@ -371,6 +1206,7 @@ static size_t find_quietest_split(const float *samples, size_t count) {
     size_t start = count > search ? count - search : SAMPLE_RATE;
     if (start < SAMPLE_RATE && count > SAMPLE_RATE) start = SAMPLE_RATE;
     size_t end = count > win ? count - win : start;
+    if (end < start) end = start;
 
     size_t best_pos = end;
     double best_energy = 1e30;
@@ -385,12 +1221,69 @@ static size_t find_quietest_split(const float *samples, size_t count) {
             best_pos = pos + win / 2;
         }
     }
+    if (best_pos >= count) best_pos = count / 2;
     return best_pos;
 }
 
-static void session_run_inference(ws_session *s, const float *samples, size_t count, bool is_final) {
-    if (!is_final && count == s->last_transcribed_len) return;
-    if (count < SAMPLE_RATE / 5) return;
+static size_t choose_slide_commit_count(const word_list *words, size_t confirmed_count,
+                                        double window_end_sec, double rate) {
+    if (words->len <= 1) return 0;
+    size_t cap = confirmed_count < words->len - 1 ? confirmed_count : words->len - 1;
+    if (cap > 0) {
+        size_t lower = cap > 10 ? cap - 10 : 0;
+        for (size_t i = cap; i-- > lower;) {
+            if (is_sentence_boundary(words->items[i].text)) {
+                return i + 1;
+            }
+        }
+        return cap;
+    }
+    /* Fallback when speaker never paused and agreement didn't lock: commit words older than 4 s */
+    double cutoff_sec = window_end_sec - 4.0 * rate;
+    size_t count = 0;
+    while (count < words->len - 1 && words->items[count].end <= cutoff_sec) {
+        count++;
+    }
+    return count;
+}
+
+/* ---------- Word timestamp callback & long-context transcription ---------- */
+
+typedef struct {
+    word_list *words;
+    double base_sec;
+    double rate;
+} word_collect_ctx;
+
+static void on_cohere_word(const char *word, double start, double end, void *userdata) {
+    word_collect_ctx *ctx = (word_collect_ctx *)userdata;
+    if (!word || !word[0]) return;
+    double s = round_ms(ctx->base_sec + start * ctx->rate);
+    double e = round_ms(ctx->base_sec + end * ctx->rate);
+    if (e < s + 0.01) e = round_ms(s + 0.01);
+    wl_push(ctx->words, word, s, e);
+}
+
+static void session_send_error(ws_session *s, const char *message) {
+    strbuf msg;
+    sb_init(&msg);
+    sb_append(&msg, "{\"type\":\"error\",\"message\":");
+    sb_append_json_str(&msg, message);
+    sb_append_char(&msg, '}');
+    if (!msg.oom && msg.data) {
+        ws_send_text(s->fd, msg.data);
+    }
+    sb_free(&msg);
+}
+
+static bool session_transcribe_long(ws_session *s, const float *samples, size_t count,
+                                    double start_sec, word_list *out_words, double *out_wall_ms) {
+    wl_clear(out_words);
+    if (out_wall_ms) *out_wall_ms = 0.0;
+    if (count < SAMPLE_RATE / 5) return true;
+
+    double rate = s->media_playback_rate;
+    double duration = ((double)count / (double)SAMPLE_RATE) * rate;
 
     cohere_options opts;
     memset(&opts, 0, sizeof(opts));
@@ -400,51 +1293,464 @@ static void session_run_inference(ws_session *s, const float *samples, size_t co
     cohere_stats stats;
     memset(&stats, 0, sizeof(stats));
 
+    word_collect_ctx wctx = {
+        .words = out_words,
+        .base_sec = start_sec,
+        .rate = rate,
+    };
+
+    double t0 = now_ms();
+    char *raw = NULL;
+
+    if (g_asr.has_timed) {
+        opts.word = on_cohere_word;
+        opts.userdata = &wctx;
+        pthread_mutex_lock(&g_asr.mu);
+        raw = cohere_transcribe(g_asr.ctx, samples, count, &opts, &stats);
+        pthread_mutex_unlock(&g_asr.mu);
+        if (!raw) {
+            /* Fall back to untimed transcription if alignment failed on this segment */
+            wl_clear(out_words);
+            opts.word = NULL;
+            opts.userdata = NULL;
+            pthread_mutex_lock(&g_asr.mu);
+            raw = cohere_transcribe(g_asr.ctx, samples, count, &opts, &stats);
+            pthread_mutex_unlock(&g_asr.mu);
+        }
+    } else {
+        pthread_mutex_lock(&g_asr.mu);
+        raw = cohere_transcribe(g_asr.ctx, samples, count, &opts, &stats);
+        pthread_mutex_unlock(&g_asr.mu);
+    }
+
+    double wall_ms = now_ms() - t0;
+    if (out_wall_ms) *out_wall_ms = wall_ms;
+
+    if (!raw) {
+        wl_clear(out_words);
+        session_send_error(s, "cohere-asr.c inference failed");
+        return false;
+    }
+
+    char *trimmed = trim_whitespace(raw);
+    if (trimmed[0] == '\0' || has_repetition_loop(trimmed)) {
+        wl_clear(out_words);
+        free(raw);
+        return true;
+    }
+
+    if (out_words->len == 0) {
+        synthesize_timed_words_from_text(trimmed, start_sec, start_sec + duration, out_words);
+    }
+
+    free(raw);
+    return true;
+}
+
+/* ---------- Subtitle JSON emitter ---------- */
+
+static void join_word_list(const word_list *wl, const char *sep, strbuf *out) {
+    size_t sep_len = strlen(sep);
+    for (size_t i = 0; i < wl->len; i++) {
+        if (i > 0 && sep_len > 0) sb_append_n(out, sep, sep_len);
+        sb_append(out, wl->items[i].text);
+    }
+}
+
+static void session_emit_subtitle(ws_session *s, const word_list *confirmed_words,
+                                  const word_list *live_words, const char *tier, bool is_final,
+                                  double latency_ms, double audio_sec) {
+    bool cjk = strcmp(s->language, "zh") == 0 || strcmp(s->language, "ja") == 0 ||
+               (strcmp(s->language, "auto") == 0 && words_mostly_cjk(confirmed_words, live_words));
+    const char *sep = cjk ? "" : " ";
+
+    strbuf confirmed_sb, live_sb, full_sb, sig_sb, msg;
+    sb_init(&confirmed_sb);
+    sb_init(&live_sb);
+    sb_init(&full_sb);
+    sb_init(&sig_sb);
+    sb_init(&msg);
+
+    if (confirmed_words) join_word_list(confirmed_words, sep, &confirmed_sb);
+    if (live_words) join_word_list(live_words, sep, &live_sb);
+
+    const char *confirmed_str = confirmed_sb.data ? confirmed_sb.data : "";
+    const char *live_str = live_sb.data ? live_sb.data : "";
+
+    if (confirmed_str[0] && live_str[0]) {
+        sb_append(&full_sb, confirmed_str);
+        if (sep[0]) sb_append(&full_sb, sep);
+        sb_append(&full_sb, live_str);
+    } else if (confirmed_str[0]) {
+        sb_append(&full_sb, confirmed_str);
+    } else if (live_str[0]) {
+        sb_append(&full_sb, live_str);
+    }
+
+    if (confirmed_sb.oom || live_sb.oom || full_sb.oom || full_sb.len == 0) {
+        goto cleanup;
+    }
+
+    sb_appendf(&sig_sb, "%d|%d|%s|%s", s->utterance_id, is_final ? 1 : 0, confirmed_str, live_str);
+    if (sig_sb.oom || !sig_sb.data) goto cleanup;
+
+    if (!is_final && s->last_emitted_sig && strcmp(s->last_emitted_sig, sig_sb.data) == 0) {
+        goto cleanup;
+    }
+
+    free(s->last_emitted_sig);
+    s->last_emitted_sig = strdup(sig_sb.data);
+
+    double start_sec = s->window_start_sec;
+    double end_sec = start_sec + audio_sec * s->media_playback_rate;
+    if (confirmed_words && confirmed_words->len > 0) {
+        start_sec = confirmed_words->items[0].start;
+    } else if (live_words && live_words->len > 0) {
+        start_sec = live_words->items[0].start;
+    }
+    if (live_words && live_words->len > 0) {
+        end_sec = live_words->items[live_words->len - 1].end;
+    } else if (confirmed_words && confirmed_words->len > 0) {
+        end_sec = confirmed_words->items[confirmed_words->len - 1].end;
+    }
+
+    double r_start = round_ms(start_sec);
+    double r_end = round_ms(end_sec > start_sec ? end_sec : start_sec);
+    double r_latency = round(latency_ms * 10.0) / 10.0;
+    double r_audio = round(audio_sec * 100.0) / 100.0;
+
+    sb_appendf(&msg, "{\"type\":\"subtitle\",\"id\":%d,\"confirmedText\":", s->utterance_id);
+    sb_append_json_str(&msg, confirmed_str);
+    sb_append(&msg, ",\"liveText\":");
+    sb_append_json_str(&msg, live_str);
+    sb_append(&msg, ",\"text\":");
+    sb_append_json_str(&msg, full_sb.data);
+    sb_appendf(&msg,
+               ",\"tier\":\"%s\",\"isFinal\":%s,\"startSec\":%.3f,\"endSec\":%.3f,"
+               "\"speakerId\":0,\"latencyMs\":%.1f,\"audioSec\":%.2f",
+               tier, is_final ? "true" : "false", r_start, r_end, r_latency, r_audio);
+
+    if (is_final) {
+        sb_append(&msg, ",\"words\":[");
+        bool first = true;
+        const word_list *parts[2] = {confirmed_words, live_words};
+        for (int p = 0; p < 2; p++) {
+            if (!parts[p]) continue;
+            for (size_t i = 0; i < parts[p]->len; i++) {
+                if (!first) sb_append_char(&msg, ',');
+                first = false;
+                const timed_word *w = &parts[p]->items[i];
+                sb_append(&msg, "{\"text\":");
+                sb_append_json_str(&msg, w->text);
+                sb_appendf(&msg, ",\"start\":%.3f,\"end\":%.3f,\"speakerId\":0}",
+                           round_ms(w->start), round_ms(w->end));
+            }
+        }
+        sb_append_char(&msg, ']');
+    }
+
+    sb_append_char(&msg, '}');
+
+    if (!msg.oom && msg.data) {
+        ws_send_text(s->fd, msg.data);
+    }
+
+cleanup:
+    sb_free(&confirmed_sb);
+    sb_free(&live_sb);
+    sb_free(&full_sb);
+    sb_free(&sig_sb);
+    sb_free(&msg);
+}
+
+/* ---------- Two-tier streaming passes ---------- */
+
+static void session_run_long_pass(ws_session *s, bool force_slide) {
+    double start_sec = s->window_start_sec;
+    double rate = s->media_playback_rate;
+    double audio_sec = (double)s->audio_len / (double)SAMPLE_RATE;
+    double end_sec = start_sec + audio_sec * rate;
+
+    word_list raw_words, words;
+    wl_init(&raw_words);
+    wl_init(&words);
+
+    double wall_ms = 0.0;
+    if (!session_transcribe_long(s, s->audio, s->audio_len, start_sec, &raw_words, &wall_ms)) {
+        wl_free(&raw_words);
+        return;
+    }
+    if (raw_words.len == 0) {
+        wl_free(&raw_words);
+        return;
+    }
+
+    session_strip_committed_overlap_words(s, &raw_words, &words);
+    wl_free(&raw_words);
+    if (words.len == 0) {
+        wl_free(&words);
+        return;
+    }
+
+    /* LocalAgreement-2: lock prefix words matching previous long pass behind 1.0 s live margin */
+    size_t lcp = longest_common_normalized_prefix(&s->prev_long_words, &words);
+    double stable_horizon = end_sec - 1.0 * rate;
+    size_t new_confirmed = 0;
+    while (new_confirmed < lcp && words.items[new_confirmed].end <= stable_horizon) {
+        new_confirmed++;
+    }
+
+    bool should_slide = force_slide || (audio_sec >= s->slide_trigger_sec && new_confirmed >= 4);
+    if (should_slide) {
+        size_t commit_count = choose_slide_commit_count(&words, new_confirmed, end_sec, rate);
+        if (commit_count > 0 && commit_count < words.len && s->audio_len > 2 * SAMPLE_RATE) {
+            word_list committed, remaining, empty;
+            wl_init(&committed);
+            wl_init(&remaining);
+            wl_init(&empty);
+            wl_clone_slice(&words, 0, commit_count, &committed);
+            wl_clone_slice(&words, commit_count, words.len, &remaining);
+
+            double commit_span = committed.items[committed.len - 1].end - committed.items[0].start;
+            double commit_audio_sec = commit_span > 0.0 ? (commit_span / rate) : 0.1;
+
+            session_emit_subtitle(s, &committed, &empty, "long", true, wall_ms, commit_audio_sec);
+            session_remember_committed_tail(s, &committed);
+
+            /* Slide audio buffer right at the committed word's end timestamp */
+            double cut_sec = committed.items[committed.len - 1].end;
+            double cut_audio_sec = (cut_sec - start_sec) / rate;
+            long long raw_cut = llround(cut_audio_sec * (double)SAMPLE_RATE);
+            size_t min_cut = SAMPLE_RATE;
+            size_t max_cut = s->audio_len - SAMPLE_RATE;
+            size_t cut_offset;
+            if (raw_cut < (long long)min_cut) {
+                cut_offset = min_cut;
+            } else if ((size_t)raw_cut > max_cut) {
+                cut_offset = max_cut;
+            } else {
+                cut_offset = (size_t)raw_cut;
+            }
+
+            size_t tail_len = s->audio_len - cut_offset;
+            if (tail_len > 0) {
+                memmove(s->audio, s->audio + cut_offset, tail_len * sizeof(float));
+            }
+            s->audio_len = tail_len;
+            s->window_start_sec += ((double)cut_offset / (double)SAMPLE_RATE) * rate;
+            s->utterance_id++;
+            wl_clone_slice(&remaining, 0, remaining.len, &s->prev_long_words);
+            wl_clone_slice(&remaining, 0, remaining.len, &s->last_long_words);
+            s->confirmed_word_count = 0;
+            free(s->last_emitted_sig);
+            s->last_emitted_sig = NULL;
+
+            if (remaining.len > 0) {
+                session_emit_subtitle(s, &empty, &remaining, "long", false, wall_ms,
+                                      (double)s->audio_len / (double)SAMPLE_RATE);
+            }
+
+            wl_free(&committed);
+            wl_free(&remaining);
+            wl_free(&words);
+            return;
+        } else if (force_slide) {
+            /* Fallback quiet-cut commit if no interior word boundary was found */
+            size_t split_idx = find_quietest_split(s->audio, s->audio_len);
+            word_list head_raw, deduped, empty;
+            wl_init(&head_raw);
+            wl_init(&deduped);
+            wl_init(&empty);
+            double head_ms = 0.0;
+            if (session_transcribe_long(s, s->audio, split_idx, start_sec, &head_raw, &head_ms)) {
+                session_strip_committed_overlap_words(s, &head_raw, &deduped);
+                if (deduped.len > 0) {
+                    session_emit_subtitle(s, &deduped, &empty, "long", true, head_ms,
+                                          (double)split_idx / (double)SAMPLE_RATE);
+                    session_remember_committed_tail(s, &deduped);
+                }
+            }
+            wl_free(&head_raw);
+            wl_free(&deduped);
+
+            size_t tail_len = s->audio_len - split_idx;
+            if (tail_len > 0) {
+                memmove(s->audio, s->audio + split_idx, tail_len * sizeof(float));
+            }
+            s->audio_len = tail_len;
+            s->window_start_sec += ((double)split_idx / (double)SAMPLE_RATE) * rate;
+            s->utterance_id++;
+            wl_clear(&s->prev_long_words);
+            wl_clear(&s->last_long_words);
+            s->confirmed_word_count = 0;
+            free(s->last_emitted_sig);
+            s->last_emitted_sig = NULL;
+
+            wl_free(&words);
+            return;
+        }
+    }
+
+    size_t next_confirmed =
+        s->confirmed_word_count > new_confirmed ? s->confirmed_word_count : new_confirmed;
+    if (next_confirmed > words.len) next_confirmed = words.len;
+    s->confirmed_word_count = next_confirmed;
+
+    wl_clone_slice(&words, 0, words.len, &s->prev_long_words);
+    wl_clone_slice(&words, 0, words.len, &s->last_long_words);
+
+    word_list confirmed_slice, live_slice;
+    wl_init(&confirmed_slice);
+    wl_init(&live_slice);
+    wl_clone_slice(&words, 0, s->confirmed_word_count, &confirmed_slice);
+    wl_clone_slice(&words, s->confirmed_word_count, words.len, &live_slice);
+
+    session_emit_subtitle(s, &confirmed_slice, &live_slice, "long", false, wall_ms, audio_sec);
+
+    wl_free(&confirmed_slice);
+    wl_free(&live_slice);
+    wl_free(&words);
+}
+
+static void session_run_fast_tail(ws_session *s) {
+    double start_sec = s->window_start_sec;
+    double rate = s->media_playback_rate;
+    size_t tail_samples = (size_t)(s->tail_window_sec * SAMPLE_RATE);
+    size_t short_threshold = (size_t)((s->tail_window_sec + 1.0) * SAMPLE_RATE);
+
+    size_t tail_start_offset = 0;
+    if (s->audio_len > short_threshold && s->last_long_words.len > 0) {
+        tail_start_offset = s->audio_len > tail_samples ? s->audio_len - tail_samples : 0;
+    }
+
+    const float *slice = s->audio + tail_start_offset;
+    size_t slice_len = s->audio_len - tail_start_offset;
+    if (slice_len < SAMPLE_RATE / 5) return;
+
+    cohere_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.language = s->language;
+    opts.clean = s->clean;
+    opts.word = NULL; /* Fast pass skips word alignment for lowest latency */
+
+    cohere_stats stats;
+    memset(&stats, 0, sizeof(stats));
+
     double t0 = now_ms();
     pthread_mutex_lock(&g_asr.mu);
-    char *raw = cohere_transcribe(g_asr.ctx, samples, count, &opts, &stats);
+    char *raw = cohere_transcribe(g_asr.ctx, slice, slice_len, &opts, &stats);
     pthread_mutex_unlock(&g_asr.mu);
     double wall_ms = now_ms() - t0;
 
-    s->last_transcribed_len = count;
-
     if (!raw) {
-        ws_send_text(s->fd, "{\"type\":\"error\",\"message\":\"cohere-asr.c inference failed\"}");
+        session_send_error(s, "cohere-asr.c fast pass failed");
         return;
     }
 
     char *trimmed = trim_whitespace(raw);
-    if (trimmed[0] == '\0') {
+    if (trimmed[0] == '\0' || has_repetition_loop(trimmed)) {
         free(raw);
         return;
     }
 
-    if (!is_final && s->last_emitted_text && strcmp(s->last_emitted_text, trimmed) == 0) {
-        free(raw);
-        return;
-    }
-
-    free(s->last_emitted_text);
-    s->last_emitted_text = strdup(trimmed);
-
-    char *escaped = json_escape_alloc(trimmed);
+    str_list tail_tokens;
+    sl_init(&tail_tokens);
+    tokenize_words(trimmed, &tail_tokens);
     free(raw);
-    if (!escaped) return;
 
-    double audio_sec = (double)count / (double)SAMPLE_RATE;
-    size_t msg_cap = strlen(escaped) + 256;
-    char *msg = malloc(msg_cap);
-    if (msg) {
-        snprintf(
-            msg, msg_cap,
-            "{\"type\":\"subtitle\",\"id\":%d,\"text\":\"%s\",\"isFinal\":%s,\"latencyMs\":%.1f,\"audioSec\":%.2f}",
-            s->utterance_id, escaped, is_final ? "true" : "false", wall_ms, audio_sec
-        );
-        ws_send_text(s->fd, msg);
-        free(msg);
+    if (tail_tokens.len == 0) {
+        sl_free(&tail_tokens);
+        return;
     }
-    free(escaped);
+
+    double slice_start_sec = start_sec + ((double)tail_start_offset / (double)SAMPLE_RATE) * rate;
+    double slice_end_sec = start_sec + ((double)s->audio_len / (double)SAMPLE_RATE) * rate;
+    double slice_audio_sec = (double)slice_len / (double)SAMPLE_RATE;
+
+    if (tail_start_offset == 0 || s->last_long_words.len == 0) {
+        str_list deduped;
+        sl_init(&deduped);
+        session_strip_committed_overlap_tokens(s, &tail_tokens, &deduped);
+        if (deduped.len > 0) {
+            word_list timed, confirmed_slice, live_slice;
+            wl_init(&timed);
+            wl_init(&confirmed_slice);
+            wl_init(&live_slice);
+            synthesize_timed_words_append(&deduped, 0, deduped.len, start_sec, slice_end_sec,
+                                          &timed);
+            size_t lcp = longest_common_normalized_prefix(&s->last_long_words, &timed);
+            size_t lock_count = s->confirmed_word_count < lcp ? s->confirmed_word_count : lcp;
+            if (lock_count > timed.len) lock_count = timed.len;
+
+            wl_clone_slice(&timed, 0, lock_count, &confirmed_slice);
+            wl_clone_slice(&timed, lock_count, timed.len, &live_slice);
+            session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", false, wall_ms,
+                                  slice_audio_sec);
+
+            wl_free(&timed);
+            wl_free(&confirmed_slice);
+            wl_free(&live_slice);
+        }
+        sl_free(&deduped);
+    } else {
+        word_list merged, confirmed_slice, live_slice;
+        wl_init(&merged);
+        wl_init(&confirmed_slice);
+        wl_init(&live_slice);
+
+        merge_long_and_fast_tail(&s->last_long_words, &tail_tokens, slice_start_sec, slice_end_sec,
+                                 &merged);
+        if (merged.len > 0) {
+            size_t lock_count =
+                s->confirmed_word_count < merged.len ? s->confirmed_word_count : merged.len;
+            wl_clone_slice(&merged, 0, lock_count, &confirmed_slice);
+            wl_clone_slice(&merged, lock_count, merged.len, &live_slice);
+            session_emit_subtitle(s, &confirmed_slice, &live_slice, "fast", false, wall_ms,
+                                  slice_audio_sec);
+        }
+
+        wl_free(&merged);
+        wl_free(&confirmed_slice);
+        wl_free(&live_slice);
+    }
+
+    sl_free(&tail_tokens);
 }
+
+static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
+    double start_sec = s->window_start_sec;
+    size_t min_utt = (SAMPLE_RATE * 3) / 10;
+    size_t slice_len = s->audio_len;
+
+    if (trim_trailing_silence) {
+        size_t keep_pad = SAMPLE_RATE / 6;
+        size_t trim = s->trailing_silent > keep_pad ? s->trailing_silent - keep_pad : 0;
+        slice_len = s->audio_len > trim ? s->audio_len - trim : min_utt;
+        if (slice_len < min_utt) slice_len = min_utt;
+        if (slice_len > s->audio_len) slice_len = s->audio_len;
+    }
+
+    word_list raw_words, words, empty;
+    wl_init(&raw_words);
+    wl_init(&words);
+    wl_init(&empty);
+
+    double wall_ms = 0.0;
+    if (session_transcribe_long(s, s->audio, slice_len, start_sec, &raw_words, &wall_ms)) {
+        session_strip_committed_overlap_words(s, &raw_words, &words);
+        if (words.len > 0) {
+            session_emit_subtitle(s, &words, &empty, "long", true, wall_ms,
+                                  (double)slice_len / (double)SAMPLE_RATE);
+            session_remember_committed_tail(s, &words);
+        }
+    }
+
+    wl_free(&raw_words);
+    wl_free(&words);
+    session_reset_window(s, true, false);
+}
+
+/* ---------- WebSocket control & PCM16 handlers ---------- */
 
 static void session_handle_text(ws_session *s, const char *text) {
     char type[64] = {0};
@@ -452,7 +1758,7 @@ static void session_handle_text(ws_session *s, const char *text) {
 
     if (strcmp(type, "config") == 0) {
         char val[64];
-        double num = 0;
+        double num = 0.0;
         if (json_get_string(text, "language", val, sizeof(val))) {
             if (cohere_language_id(val) >= 0) {
                 snprintf(s->language, sizeof(s->language), "%s", val);
@@ -464,8 +1770,19 @@ static void session_handle_text(ws_session *s, const char *text) {
         if (json_get_double(text, "stepMs", &num)) {
             int v = (int)num;
             if (v < 150) v = 150;
-            if (v > 3000) v = 3000;
+            if (v > 2000) v = 2000;
             s->step_ms = v;
+        }
+        if (json_get_double(text, "longStepMs", &num)) {
+            int v = (int)num;
+            if (v < 600) v = 600;
+            if (v > 5000) v = 5000;
+            s->long_step_ms = v;
+        }
+        if (json_get_double(text, "tailWindowSec", &num)) {
+            if (num < 1.5) num = 1.5;
+            if (num > 6.0) num = 6.0;
+            s->tail_window_sec = num;
         }
         if (json_get_double(text, "silenceCommitMs", &num)) {
             int v = (int)num;
@@ -474,28 +1791,84 @@ static void session_handle_text(ws_session *s, const char *text) {
             s->silence_commit_ms = v;
         }
         if (json_get_double(text, "maxWindowSec", &num)) {
-            if (num < 4.0) num = 4.0;
+            if (num < 8.0) num = 8.0;
             if (num > 30.0) num = 30.0;
             s->max_window_sec = num;
+            double slide = num - 4.0;
+            s->slide_trigger_sec = slide > 6.0 ? slide : 6.0;
         }
         if (json_get_double(text, "silenceThreshold", &num)) {
             if (num < 0.001) num = 0.001;
             if (num > 0.1) num = 0.1;
             s->silence_threshold = (float)num;
         }
-    } else if (strcmp(type, "reset") == 0) {
-        session_reset(s, s->audio_len > 0);
-    } else if (strcmp(type, "flush") == 0) {
-        if (s->audio_len >= SAMPLE_RATE / 4) {
-            session_run_inference(s, s->audio, s->audio_len, true);
+    } else if (strcmp(type, "mediaSync") == 0) {
+        double cur_time = 0.0;
+        double rate = 1.0;
+        bool paused = false;
+        bool was_synced = s->has_media_time;
+
+        if (json_get_double(text, "playbackRate", &rate) && rate >= 0.25 && rate <= 4.0) {
+            s->media_playback_rate = rate;
         }
-        session_reset(s, true);
+        if (json_get_bool(text, "paused", &paused)) {
+            s->media_paused = paused;
+        }
+        if (json_get_double(text, "currentTime", &cur_time) && cur_time >= 0.0) {
+            s->has_media_time = true;
+            s->media_anchor_time = cur_time;
+            s->media_anchor_sample = s->total_samples_received;
+            if (!was_synced && s->audio_len > 0) {
+                double buf_media_sec =
+                    ((double)s->audio_len / (double)SAMPLE_RATE) * s->media_playback_rate;
+                double aligned = cur_time - buf_media_sec;
+                s->window_start_sec = aligned > 0.0 ? aligned : 0.0;
+            }
+        }
+    } else if (strcmp(type, "seek") == 0) {
+        double cur_time = 0.0;
+        bool had_audio = s->audio_len > 0;
+        session_reset_window(s, had_audio, false);
+        session_clear_committed_tail(s);
+        s->rms_count = 0;
+        s->rms_idx = 0;
+        if (json_get_double(text, "currentTime", &cur_time) && cur_time >= 0.0) {
+            s->has_media_time = true;
+            s->media_anchor_time = cur_time;
+            s->media_anchor_sample = s->total_samples_received;
+            s->window_start_sec = cur_time;
+        }
+    } else if (strcmp(type, "muteAsr") == 0) {
+        bool muted = false;
+        if (json_get_bool(text, "muted", &muted)) {
+            if (muted && !s->asr_muted) {
+                session_reset_window(s, s->audio_len > 0, false);
+                session_clear_committed_tail(s);
+            } else if (!muted && s->asr_muted) {
+                session_reset_window(s, false, false);
+            }
+            s->asr_muted = muted;
+        }
+    } else if (strcmp(type, "reset") == 0) {
+        session_reset_window(s, s->audio_len > 0, true);
+    } else if (strcmp(type, "flush") == 0) {
+        if (!s->asr_muted && s->audio_len >= SAMPLE_RATE / 4) {
+            session_commit_pause(s, false);
+        } else {
+            session_reset_window(s, false, false);
+        }
+        ws_send_text(s->fd, "{\"type\":\"flushed\"}");
     }
 }
 
 static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len) {
     size_t count = len / 2;
     if (count == 0) return;
+
+    int64_t frame_start_sample = s->total_samples_received;
+    s->total_samples_received += (int64_t)count;
+
+    if (s->asr_muted) return;
 
     float *chunk = malloc(count * sizeof(float));
     if (!chunk) return;
@@ -508,16 +1881,26 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
         sum_sq += (double)f * (double)f;
     }
     float rms = (float)sqrt(sum_sq / (double)count);
-    bool is_silent = rms < s->silence_threshold;
+    float effective_thresh = session_update_vad_threshold(s, rms);
+    bool is_silent = rms < effective_thresh;
 
     if (s->audio_len == 0 && is_silent) {
         free(chunk);
         return;
     }
 
-    session_append_audio(s, chunk, count);
+    if (s->audio_len == 0) {
+        s->window_start_sec = session_sample_to_sec(s, frame_start_sample);
+    }
+
+    if (!session_append_audio(s, chunk, count)) {
+        free(chunk);
+        return;
+    }
     free(chunk);
-    s->samples_since_infer += count;
+
+    s->samples_since_fast += count;
+    s->samples_since_long += count;
 
     if (is_silent) {
         s->trailing_silent += count;
@@ -526,43 +1909,40 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     }
 
     size_t commit_samples = (size_t)((s->silence_commit_ms * (long long)SAMPLE_RATE) / 1000LL);
-    size_t min_utt = (SAMPLE_RATE * 4) / 10; /* 0.4 s */
+    size_t min_utt = (SAMPLE_RATE * 3) / 10; /* 0.3 s */
+    size_t slide_trigger = (size_t)(s->slide_trigger_sec * SAMPLE_RATE);
     size_t max_win = (size_t)(s->max_window_sec * SAMPLE_RATE);
+    size_t long_step = (size_t)((s->long_step_ms * (long long)SAMPLE_RATE) / 1000LL);
+    size_t fast_step = (size_t)((s->step_ms * (long long)SAMPLE_RATE) / 1000LL);
 
-    /* 1. Natural pause commit */
+    /* 1. Natural pause commit -> full long-context pass with word timestamps */
     if (s->trailing_silent >= commit_samples && s->audio_len >= min_utt) {
-        size_t keep_pad = SAMPLE_RATE / 5;
-        size_t trim = s->trailing_silent > keep_pad ? s->trailing_silent - keep_pad : 0;
-        size_t slice_len = s->audio_len > trim ? s->audio_len - trim : min_utt;
-        if (slice_len < min_utt) slice_len = min_utt;
-        session_run_inference(s, s->audio, slice_len, true);
-        session_reset(s, true);
+        session_commit_pause(s, true);
         return;
     }
 
-    /* 2. Max-window split at quietest 100 ms frame */
-    if (s->audio_len >= max_win) {
-        size_t split = find_quietest_split(s->audio, s->audio_len);
-        session_run_inference(s, s->audio, split, true);
-        size_t tail_len = s->audio_len - split;
-        if (tail_len > 0) {
-            memmove(s->audio, s->audio + split, tail_len * sizeof(float));
-        }
-        s->audio_len = tail_len;
-        s->trailing_silent = 0;
-        s->samples_since_infer = 0;
-        s->last_transcribed_len = 0;
-        free(s->last_emitted_text);
-        s->last_emitted_text = NULL;
-        s->utterance_id++;
+    /* 2. Long continuous speech -> slide window cleanly on word boundaries */
+    if (s->audio_len >= max_win ||
+        (s->audio_len >= slide_trigger && s->samples_since_long >= long_step)) {
+        session_run_long_pass(s, s->audio_len >= max_win);
+        s->samples_since_long = 0;
+        s->samples_since_fast = 0;
         return;
     }
 
-    /* 3. Periodic live partial hypothesis */
-    size_t step_samples = (size_t)((s->step_ms * (long long)SAMPLE_RATE) / 1000LL);
-    if (!is_silent && s->samples_since_infer >= step_samples && s->audio_len >= min_utt) {
-        session_run_inference(s, s->audio, s->audio_len, false);
-        s->samples_since_infer = 0;
+    /* 3. Periodic high-accuracy long-context refinement pass */
+    if (!is_silent && s->samples_since_long >= long_step &&
+        s->audio_len >= (SAMPLE_RATE * 8) / 10) {
+        session_run_long_pass(s, false);
+        s->samples_since_long = 0;
+        s->samples_since_fast = 0;
+        return;
+    }
+
+    /* 4. Fast short-chunk tail pass for instant edge words */
+    if (!is_silent && s->samples_since_fast >= fast_step && s->audio_len >= min_utt) {
+        session_run_fast_tail(s);
+        s->samples_since_fast = 0;
     }
 }
 
@@ -669,8 +2049,9 @@ static void *client_thread(void *arg) {
         char ready_msg[512];
         snprintf(
             ready_msg, sizeof(ready_msg),
-            "{\"type\":\"ready\",\"backend\":\"cohere-asr.c\",\"platform\":\"other\",\"engine\":\"%s\",\"model\":\"cohere-transcribe-2.0-%s\"}",
-            g_asr.backend, g_asr.variant
+            "{\"type\":\"ready\",\"backend\":\"cohere-asr.c\",\"platform\":\"other\","
+            "\"engine\":\"%s\",\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s}",
+            g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false"
         );
         ws_send_text(fd, ready_msg);
 
@@ -843,7 +2224,15 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "[rtsubs-server] Loading cohere-asr.c (%s) model from %s...\n", cohere_backend(), model_dir);
     double t0 = now_ms();
-    g_asr.ctx = cohere_load(model_dir, threads);
+    g_asr.ctx = cohere_load_timed(model_dir, threads);
+    if (g_asr.ctx) {
+        g_asr.has_timed = true;
+    } else {
+        fprintf(stderr,
+                "[rtsubs-server] cohere_load_timed unavailable; falling back to cohere_load (untimed)\n");
+        g_asr.ctx = cohere_load(model_dir, threads);
+        g_asr.has_timed = false;
+    }
     if (!g_asr.ctx) {
         fprintf(stderr, "[rtsubs-server] ERROR: Failed to load model from %s\n", model_dir);
         return 1;
@@ -855,13 +2244,15 @@ int main(int argc, char **argv) {
     snprintf(
         g_asr.health_json, sizeof(g_asr.health_json),
         "{\"ok\":true,\"backend\":\"cohere-asr.c\",\"platform\":\"other\",\"engine\":\"%s\","
-        "\"model\":\"cohere-transcribe-2.0-%s\","
+        "\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,"
         "\"languages\":[\"auto\",\"ar\",\"de\",\"el\",\"en\",\"es\",\"fr\",\"it\",\"ja\",\"ko\",\"nl\",\"pl\",\"pt\",\"vi\",\"zh\"]}",
-        g_asr.backend, g_asr.variant
+        g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false"
     );
 
-    fprintf(stderr, "[rtsubs-server] Ready (%s / %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
-            g_asr.backend, g_asr.variant, now_ms() - t0, host, port, host, port);
+    fprintf(stderr,
+            "[rtsubs-server] Ready (%s / %s / %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
+            g_asr.backend, g_asr.variant, g_asr.has_timed ? "timed" : "untimed",
+            now_ms() - t0, host, port, host, port);
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
