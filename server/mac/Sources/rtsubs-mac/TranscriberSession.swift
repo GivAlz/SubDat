@@ -1,0 +1,788 @@
+import CohereMetal
+import Foundation
+
+struct SessionConfig {
+    var language: String = "auto"
+    var mode: Engine.Mode = .clean
+    var stepMs: Int = 250           // Fast short-chunk tail cadence
+    var longStepMs: Int = 1200      // High-accuracy long-context refinement cadence
+    var tailWindowSec: Double = 3.5 // Short-chunk window for ultra-low-latency edge words
+    var silenceCommitMs: Int = 650  // Natural pause commit threshold
+    var slideTriggerSec: Double = 16.0
+    var maxWindowSec: Double = 22.0
+    var silenceThreshold: Float = 0.008
+}
+
+struct TimedWord {
+    let text: String
+    let start: Double // absolute session seconds
+    let end: Double   // absolute session seconds
+}
+
+/// Two-tier real-time streaming ASR session:
+/// 1. Fast short-chunk pass (~250 ms cadence, ~3.5 s window) for instant edge words.
+/// 2. Long-context pass (~1.2 s cadence, up to 22 s window, with 10 ms word timestamps)
+///    that retroactively refines earlier words, locks stable prefixes via LocalAgreement-2,
+///    slides windows cleanly on word boundaries with overlap deduplication, and emits
+///    timed words for accurate .srt export.
+final class TranscriberSession {
+    static let sampleRate = 16000
+    static let supportedLanguages: Set<String> = [
+        "auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    ]
+
+    private let engine: Engine
+    private let engineQueue: DispatchQueue
+    private let conn: WebSocketConnection
+    private let backendEngineLabel: String
+    private let keepWarmEnabled: Bool
+
+    private var config = SessionConfig()
+
+    // Absolute session timeline (in samples at 16 kHz, including silence)
+    private var totalSamplesReceived: Int64 = 0
+    private var windowStartSample: Int64 = 0
+
+    // Long-context audio buffer & state
+    private var longBuffer: [Float] = []
+    private var trailingSilentSamples = 0
+    private var samplesSinceFastInfer = 0
+    private var samplesSinceLongInfer = 0
+    private var lastLongBufferCount = 0
+
+    // Long-context agreement & refinement state
+    private var prevLongWords: [TimedWord] = []
+    private var lastLongWords: [TimedWord] = []
+    private var confirmedWordCount = 0
+    private var lastCommittedTail: [String] = [] // normalized last ~6 committed words for overlap dedup
+
+    private var lastEmittedSignature = ""
+    private var utteranceId = 1
+    private var closed = false
+    private var lastActivityTime = DispatchTime.now()
+    private var warmTimer: DispatchSourceTimer?
+
+    init(
+        engine: Engine,
+        engineQueue: DispatchQueue,
+        conn: WebSocketConnection,
+        backendEngineLabel: String,
+        keepWarmEnabled: Bool
+    ) {
+        self.engine = engine
+        self.engineQueue = engineQueue
+        self.conn = conn
+        self.backendEngineLabel = backendEngineLabel
+        self.keepWarmEnabled = keepWarmEnabled
+        self.longBuffer.reserveCapacity(Self.sampleRate * 24)
+    }
+
+    func start() {
+        engineQueue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.sendJSON([
+                "type": "ready",
+                "backend": "cohere-metal",
+                "platform": "macos",
+                "engine": self.backendEngineLabel,
+                "model": self.engine.model.config.model,
+            ])
+
+            if self.keepWarmEnabled {
+                let timer = DispatchSource.makeTimerSource(queue: self.engineQueue)
+                timer.schedule(deadline: .now() + .seconds(2), repeating: .milliseconds(800))
+                timer.setEventHandler { [weak self] in
+                    guard let self, !self.closed else { return }
+                    let idleSec = Double(DispatchTime.now().uptimeNanoseconds - self.lastActivityTime.uptimeNanoseconds) / 1e9
+                    if idleSec >= 1.5 && idleSec <= 12.0 {
+                        try? self.engine.keepWarm()
+                    }
+                }
+                timer.resume()
+                self.warmTimer = timer
+            }
+        }
+    }
+
+    func stop() {
+        engineQueue.async { [weak self] in
+            guard let self else { return }
+            self.closed = true
+            self.warmTimer?.cancel()
+            self.warmTimer = nil
+            self.longBuffer.removeAll(keepingCapacity: false)
+        }
+    }
+
+    func handleControlMessage(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["type"] as? String
+        else { return }
+
+        engineQueue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            switch type {
+            case "config":
+                if let lang = obj["language"] as? String, Self.supportedLanguages.contains(lang) {
+                    self.config.language = lang
+                }
+                if let modeStr = obj["mode"] as? String {
+                    self.config.mode = (modeStr == "verbatim") ? .verbatim : .clean
+                }
+                if let step = obj["stepMs"] as? NSNumber {
+                    self.config.stepMs = max(150, min(2000, step.intValue))
+                }
+                if let longStep = obj["longStepMs"] as? NSNumber {
+                    self.config.longStepMs = max(600, min(5000, longStep.intValue))
+                }
+                if let tailSec = obj["tailWindowSec"] as? NSNumber {
+                    self.config.tailWindowSec = max(1.5, min(6.0, tailSec.doubleValue))
+                }
+                if let commit = obj["silenceCommitMs"] as? NSNumber {
+                    self.config.silenceCommitMs = max(250, min(4000, commit.intValue))
+                }
+                if let maxWin = obj["maxWindowSec"] as? NSNumber {
+                    self.config.maxWindowSec = max(8.0, min(30.0, maxWin.doubleValue))
+                    self.config.slideTriggerSec = max(6.0, self.config.maxWindowSec - 4.0)
+                }
+                if let thresh = obj["silenceThreshold"] as? NSNumber {
+                    self.config.silenceThreshold = max(0.001, min(0.1, thresh.floatValue))
+                }
+
+            case "reset":
+                self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: true)
+
+            case "flush":
+                if self.longBuffer.count >= Self.sampleRate / 4 {
+                    self.commitPause(trimTrailingSilence: false)
+                } else {
+                    self.resetWindow(incrementId: false, resetTimeline: false)
+                }
+
+            default:
+                break
+            }
+        }
+    }
+
+    func handleAudioPCM16(_ data: Data) {
+        guard data.count >= 2 else { return }
+        let sampleCount = data.count / 2
+        var floats = [Float](repeating: 0, count: sampleCount)
+        var sumSq: Float = 0
+
+        data.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: Int16.self)
+            for i in 0..<sampleCount {
+                let s = Float(Int16(littleEndian: ptr[i])) / 32768.0
+                floats[i] = s
+                sumSq += s * s
+            }
+        }
+        let rms = sqrtf(sumSq / Float(max(1, sampleCount)))
+
+        engineQueue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.ingest(samples: floats, rms: rms)
+        }
+    }
+
+    // MARK: - Two-tier streaming pipeline
+
+    private func ingest(samples: [Float], rms: Float) {
+        let frameStartSample = totalSamplesReceived
+        totalSamplesReceived += Int64(samples.count)
+
+        let isSilent = rms < config.silenceThreshold
+
+        // Drop leading silence before speech starts, while still advancing totalSamplesReceived
+        if longBuffer.isEmpty && isSilent {
+            return
+        }
+
+        if longBuffer.isEmpty {
+            windowStartSample = frameStartSample
+        }
+
+        longBuffer.append(contentsOf: samples)
+        samplesSinceFastInfer += samples.count
+        samplesSinceLongInfer += samples.count
+
+        if isSilent {
+            trailingSilentSamples += samples.count
+        } else {
+            trailingSilentSamples = 0
+            lastActivityTime = DispatchTime.now()
+        }
+
+        let commitSamples = (config.silenceCommitMs * Self.sampleRate) / 1000
+        let minUtteranceSamples = (Self.sampleRate * 3) / 10 // 0.3 s
+        let slideTriggerSamples = Int(config.slideTriggerSec * Double(Self.sampleRate))
+        let maxWindowSamples = Int(config.maxWindowSec * Double(Self.sampleRate))
+        let longStepSamples = (config.longStepMs * Self.sampleRate) / 1000
+        let fastStepSamples = (config.stepMs * Self.sampleRate) / 1000
+
+        // 1. Natural pause commit -> full long-context pass with exact word timestamps
+        if trailingSilentSamples >= commitSamples && longBuffer.count >= minUtteranceSamples {
+            commitPause(trimTrailingSilence: true)
+            return
+        }
+
+        // 2. Long continuous speech -> slide window cleanly using confirmed word timestamps
+        if longBuffer.count >= slideTriggerSamples {
+            runLongPass(forceSlide: longBuffer.count >= maxWindowSamples)
+            samplesSinceLongInfer = 0
+            samplesSinceFastInfer = 0
+            return
+        }
+
+        // 3. Periodic high-accuracy long-context refinement pass (with LocalAgreement-2 & word timestamps)
+        if !isSilent && samplesSinceLongInfer >= longStepSamples && longBuffer.count >= (Self.sampleRate * 8) / 10 {
+            runLongPass(forceSlide: false)
+            samplesSinceLongInfer = 0
+            samplesSinceFastInfer = 0
+            return
+        }
+
+        // 4. Fast short-chunk pass for instant edge words ("Hey, mum" -> "Hey, Maria, did you" -> ...)
+        if !isSilent && samplesSinceFastInfer >= fastStepSamples && longBuffer.count >= minUtteranceSamples {
+            runFastTailPass()
+            samplesSinceFastInfer = 0
+        }
+    }
+
+    private var supportsWordTimestamps: Bool {
+        config.language != "zh" && config.language != "ja"
+    }
+
+    private func transcribeLong(_ samples: [Float], startSec: Double) throws -> (text: String, words: [TimedWord], wallMs: Double) {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let duration = Double(samples.count) / Double(Self.sampleRate)
+
+        if supportsWordTimestamps {
+            do {
+                let res = try engine.transcribe(samples, mode: config.mode, language: config.language, timestamps: true)
+                let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+                let trimmed = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !Engine.hasLoop(trimmed) {
+                    let words: [TimedWord]
+                    if !res.words.isEmpty {
+                        words = res.words.map {
+                            TimedWord(text: $0.text, start: roundMs(startSec + $0.start), end: roundMs(startSec + $0.end))
+                        }
+                    } else {
+                        words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
+                    }
+                    return (trimmed, words, wallMs)
+                }
+                return ("", [], wallMs)
+            } catch {
+                // Fall back to untimed transcription if alignment heads aren't available in bundle
+            }
+        }
+
+        let (rawText, _) = try engine.transcribe(samples, mode: config.mode, language: config.language)
+        let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return ("", [], wallMs) }
+        let words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
+        return (trimmed, words, wallMs)
+    }
+
+    private func runLongPass(forceSlide: Bool) {
+        let startSec = Double(windowStartSample) / Double(Self.sampleRate)
+        let endSec = startSec + Double(longBuffer.count) / Double(Self.sampleRate)
+
+        do {
+            let (text, rawWords, wallMs) = try transcribeLong(longBuffer, startSec: startSec)
+            lastActivityTime = DispatchTime.now()
+            guard !text.isEmpty else { return }
+
+            let words = stripCommittedOverlap(rawWords)
+            guard !words.isEmpty else { return }
+
+            // LocalAgreement-2: lock prefix words that matched previous long pass AND are >= 1.0 s behind live edge
+            let lcp = Self.longestCommonNormalizedPrefix(prevLongWords, words)
+            let stableHorizon = endSec - 1.0
+            var newConfirmed = 0
+            while newConfirmed < lcp && words[newConfirmed].end <= stableHorizon {
+                newConfirmed += 1
+            }
+
+            // If we have enough confirmed prefix and buffer is past slideTriggerSec (or forced at maxWindowSec),
+            // commit the stable prefix and slide the window cleanly on the exact word-end boundary!
+            let shouldSlide = forceSlide || (Double(longBuffer.count) / Double(Self.sampleRate) >= config.slideTriggerSec && newConfirmed >= 4)
+            if shouldSlide {
+                let commitCount = chooseSlideCommitCount(words: words, confirmedCount: newConfirmed, windowEndSec: endSec)
+                if commitCount > 0 && commitCount < words.count {
+                    let committed = Array(words[0..<commitCount])
+                    let remaining = Array(words[commitCount...])
+                    emitSubtitle(
+                        confirmedWords: committed,
+                        liveWords: [],
+                        tier: "long",
+                        isFinal: true,
+                        latencyMs: wallMs,
+                        audioSec: committed.last!.end - committed.first!.start
+                    )
+                    rememberCommittedTail(committed)
+
+                    // Slide longBuffer cleanly right at the committed word's end timestamp
+                    let cutSec = committed.last!.end
+                    let cutOffsetSamples = max(
+                        Self.sampleRate,
+                        min(longBuffer.count - Self.sampleRate, Int((cutSec - startSec) * Double(Self.sampleRate)))
+                    )
+                    longBuffer.removeFirst(cutOffsetSamples)
+                    windowStartSample += Int64(cutOffsetSamples)
+                    utteranceId += 1
+                    prevLongWords = remaining
+                    lastLongWords = remaining
+                    lastLongBufferCount = longBuffer.count
+                    confirmedWordCount = 0
+                    lastEmittedSignature = ""
+
+                    // Emit the live remainder under the new utteranceId
+                    if !remaining.isEmpty {
+                        emitSubtitle(
+                            confirmedWords: [],
+                            liveWords: remaining,
+                            tier: "long",
+                            isFinal: false,
+                            latencyMs: wallMs,
+                            audioSec: Double(longBuffer.count) / Double(Self.sampleRate)
+                        )
+                    }
+                    return
+                } else if forceSlide {
+                    // Fallback quiet-cut commit if no interior word boundary was found
+                    let splitIdx = findQuietestSplit(in: longBuffer)
+                    let headSlice = Array(longBuffer[0..<splitIdx])
+                    let tailSlice = Array(longBuffer[splitIdx...])
+                    let (_, headWords, headMs) = try transcribeLong(headSlice, startSec: startSec)
+                    let deduped = stripCommittedOverlap(headWords)
+                    if !deduped.isEmpty {
+                        emitSubtitle(
+                            confirmedWords: deduped,
+                            liveWords: [],
+                            tier: "long",
+                            isFinal: true,
+                            latencyMs: headMs,
+                            audioSec: Double(headSlice.count) / Double(Self.sampleRate)
+                        )
+                        rememberCommittedTail(deduped)
+                    }
+                    longBuffer = tailSlice
+                    windowStartSample += Int64(splitIdx)
+                    utteranceId += 1
+                    prevLongWords = []
+                    lastLongWords = []
+                    lastLongBufferCount = 0
+                    confirmedWordCount = 0
+                    lastEmittedSignature = ""
+                    return
+                }
+            }
+
+            confirmedWordCount = min(max(confirmedWordCount, newConfirmed), words.count)
+            prevLongWords = words
+            lastLongWords = words
+            lastLongBufferCount = longBuffer.count
+
+            let confirmedSlice = Array(words[0..<confirmedWordCount])
+            let liveSlice = Array(words[confirmedWordCount...])
+            emitSubtitle(
+                confirmedWords: confirmedSlice,
+                liveWords: liveSlice,
+                tier: "long",
+                isFinal: false,
+                latencyMs: wallMs,
+                audioSec: Double(longBuffer.count) / Double(Self.sampleRate)
+            )
+        } catch {
+            sendError("cohere-metal long pass failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func runFastTailPass() {
+        let startSec = Double(windowStartSample) / Double(Self.sampleRate)
+        let tailSamples = Int(config.tailWindowSec * Double(Self.sampleRate))
+        let shortThreshold = Int((config.tailWindowSec + 1.0) * Double(Self.sampleRate))
+
+        let tailStartOffset: Int
+        let slice: [Float]
+        if longBuffer.count <= shortThreshold || lastLongWords.isEmpty {
+            tailStartOffset = 0
+            slice = longBuffer
+        } else {
+            tailStartOffset = max(0, longBuffer.count - tailSamples)
+            slice = Array(longBuffer[tailStartOffset...])
+        }
+
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        do {
+            let (rawText, _) = try engine.transcribe(slice, mode: config.mode, language: config.language)
+            let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+            lastActivityTime = DispatchTime.now()
+
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return }
+
+            let sliceStartSec = startSec + Double(tailStartOffset) / Double(Self.sampleRate)
+            let sliceEndSec = startSec + Double(longBuffer.count) / Double(Self.sampleRate)
+            let tailTokens = Self.tokenizeWords(trimmed)
+            guard !tailTokens.isEmpty else { return }
+
+            if tailStartOffset == 0 || lastLongWords.isEmpty {
+                // Full active utterance fits in the short chunk: progressive refinement in place!
+                let dedupedTokens = stripCommittedOverlapTokens(tailTokens)
+                guard !dedupedTokens.isEmpty else { return }
+                let timed = Self.synthesizeTimedWords(tokens: dedupedTokens, startSec: startSec, endSec: sliceEndSec)
+                let lockCount = min(confirmedWordCount, Self.longestCommonNormalizedPrefix(lastLongWords, timed))
+                emitSubtitle(
+                    confirmedWords: Array(timed[0..<lockCount]),
+                    liveWords: Array(timed[lockCount...]),
+                    tier: "fast",
+                    isFinal: false,
+                    latencyMs: wallMs,
+                    audioSec: Double(slice.count) / Double(Self.sampleRate)
+                )
+            } else {
+                // Merge the fresh short-chunk tail onto the better long-context transcript!
+                let merged = Self.mergeLongAndFastTail(
+                    longWords: lastLongWords,
+                    tailTokens: tailTokens,
+                    tailStartSec: sliceStartSec,
+                    tailEndSec: sliceEndSec
+                )
+                guard !merged.isEmpty else { return }
+                let lockCount = min(confirmedWordCount, merged.count)
+                emitSubtitle(
+                    confirmedWords: Array(merged[0..<lockCount]),
+                    liveWords: Array(merged[lockCount...]),
+                    tier: "fast",
+                    isFinal: false,
+                    latencyMs: wallMs,
+                    audioSec: Double(slice.count) / Double(Self.sampleRate)
+                )
+            }
+        } catch {
+            sendError("cohere-metal fast pass failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func commitPause(trimTrailingSilence: Bool) {
+        let startSec = Double(windowStartSample) / Double(Self.sampleRate)
+        let minUtteranceSamples = (Self.sampleRate * 3) / 10
+        let slice: [Float]
+        if trimTrailingSilence {
+            let trimmedEnd = max(minUtteranceSamples, longBuffer.count - max(0, trailingSilentSamples - Self.sampleRate / 6))
+            slice = Array(longBuffer[0..<min(trimmedEnd, longBuffer.count)])
+        } else {
+            slice = longBuffer
+        }
+
+        do {
+            let (_, rawWords, wallMs) = try transcribeLong(slice, startSec: startSec)
+            lastActivityTime = DispatchTime.now()
+            let words = stripCommittedOverlap(rawWords)
+            if !words.isEmpty {
+                emitSubtitle(
+                    confirmedWords: words,
+                    liveWords: [],
+                    tier: "long",
+                    isFinal: true,
+                    latencyMs: wallMs,
+                    audioSec: Double(slice.count) / Double(Self.sampleRate)
+                )
+                rememberCommittedTail(words)
+            }
+        } catch {
+            sendError("cohere-metal final pass failed: \(error.localizedDescription)")
+        }
+
+        resetWindow(incrementId: true, resetTimeline: false)
+    }
+
+    // MARK: - Classic streaming merge & agreement helpers
+
+    static func normalizeWord(_ word: String) -> String {
+        let filtered = word.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        return String(String.UnicodeScalarView(filtered))
+    }
+
+    static func tokenizeWords(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    static func longestCommonNormalizedPrefix(_ a: [TimedWord], _ b: [TimedWord]) -> Int {
+        let limit = min(a.count, b.count)
+        var i = 0
+        while i < limit {
+            let na = normalizeWord(a[i].text)
+            let nb = normalizeWord(b[i].text)
+            if na.isEmpty || nb.isEmpty || na != nb { break }
+            i += 1
+        }
+        return i
+    }
+
+    /// Classic suffix/prefix word-overlap merger: anchors the fast short-chunk tail onto
+    /// the high-accuracy long-context transcript while allowing the last 1-2 boundary words
+    /// of the long pass to be refined by the fresher audio context.
+    static func mergeLongAndFastTail(
+        longWords: [TimedWord],
+        tailTokens: [String],
+        tailStartSec: Double,
+        tailEndSec: Double
+    ) -> [TimedWord] {
+        guard !longWords.isEmpty else {
+            return synthesizeTimedWords(tokens: tailTokens, startSec: tailStartSec, endSec: tailEndSec)
+        }
+
+        let normLong = longWords.map { normalizeWord($0.text) }
+        let normTail = tailTokens.map { normalizeWord($0) }
+
+        // Only search the portion of longWords near/after tailStartSec - 1.5s
+        let searchStartIdx = longWords.firstIndex(where: { $0.end >= tailStartSec - 1.5 }) ?? max(0, longWords.count - 16)
+
+        // Try longest contiguous overlap (min 2 words, then fallback to 1 word near very end)
+        var bestLongIdx: Int?
+        var bestTailIdx: Int?
+        var bestMatchLen = 0
+
+        for li in searchStartIdx..<longWords.count {
+            for ti in 0..<min(normTail.count, 10) {
+                var k = 0
+                while li + k < normLong.count && ti + k < normTail.count {
+                    let a = normLong[li + k]
+                    let b = normTail[ti + k]
+                    if a.isEmpty || b.isEmpty || a != b { break }
+                    k += 1
+                }
+                if k >= 2 && (k > bestMatchLen || (k == bestMatchLen && li > (bestLongIdx ?? -1))) {
+                    bestMatchLen = k
+                    bestLongIdx = li
+                    bestTailIdx = ti
+                }
+            }
+        }
+
+        if let li = bestLongIdx, let ti = bestTailIdx {
+            // Keep accurate long-context words up to the matched anchor, then splice fresh tail
+            let prefix = Array(longWords[0..<(li + bestMatchLen)])
+            let freshStart = ti + bestMatchLen
+            if freshStart >= tailTokens.count {
+                return prefix
+            }
+            let freshTokens = Array(tailTokens[freshStart...])
+            let freshStartSec = prefix.last?.end ?? tailStartSec
+            let freshTimed = synthesizeTimedWords(
+                tokens: freshTokens,
+                startSec: min(freshStartSec, tailEndSec),
+                endSec: tailEndSec
+            )
+            return prefix + freshTimed
+        }
+
+        // Single-word fallback at the very end (within last 3 words of longWords)
+        let singleStart = max(searchStartIdx, longWords.count - 3)
+        for li in stride(from: longWords.count - 1, through: singleStart, by: -1) {
+            if normLong[li].isEmpty { continue }
+            for ti in 0..<min(normTail.count, 6) {
+                if normLong[li] == normTail[ti] {
+                    let prefix = Array(longWords[0...li])
+                    let freshTokens = Array(tailTokens[(ti + 1)...])
+                    if freshTokens.isEmpty { return prefix }
+                    let freshTimed = synthesizeTimedWords(
+                        tokens: freshTokens,
+                        startSec: min(prefix.last!.end, tailEndSec),
+                        endSec: tailEndSec
+                    )
+                    return prefix + freshTimed
+                }
+            }
+        }
+
+        // Timestamp-based fallback: keep longWords ending before tailStartSec, append tailTokens
+        let cutoff = longWords.filter { $0.end <= tailStartSec + 0.15 }
+        let appended = synthesizeTimedWords(tokens: tailTokens, startSec: tailStartSec, endSec: tailEndSec)
+        return cutoff + appended
+    }
+
+    private func chooseSlideCommitCount(words: [TimedWord], confirmedCount: Int, windowEndSec: Double) -> Int {
+        let cap = min(words.count - 1, max(confirmedCount, 0))
+        if cap > 0 {
+            // Prefer committing right at a sentence boundary (.?!) among confirmed words
+            for i in stride(from: cap - 1, through: max(0, cap - 10), by: -1) {
+                if let last = words[i].text.last, ".?!".contains(last) {
+                    return i + 1
+                }
+            }
+            return cap
+        }
+        // Fallback when speaker never paused and agreement didn't lock: commit words older than 4 s
+        let cutoffSec = windowEndSec - 4.0
+        var count = 0
+        while count < words.count - 1 && words[count].end <= cutoffSec {
+            count += 1
+        }
+        return count
+    }
+
+    private func rememberCommittedTail(_ words: [TimedWord]) {
+        let norms = words.map { Self.normalizeWord($0.text) }.filter { !$0.isEmpty }
+        lastCommittedTail = Array(norms.suffix(6))
+    }
+
+    private func stripCommittedOverlap(_ words: [TimedWord]) -> [TimedWord] {
+        guard !lastCommittedTail.isEmpty, !words.isEmpty else { return words }
+        let norms = words.map { Self.normalizeWord($0.text) }
+        let maxOverlap = min(lastCommittedTail.count, norms.count)
+        for k in stride(from: maxOverlap, through: 1, by: -1) {
+            let tailSlice = Array(lastCommittedTail.suffix(k))
+            let headSlice = Array(norms.prefix(k))
+            if tailSlice == headSlice {
+                return Array(words[k...])
+            }
+        }
+        return words
+    }
+
+    private func stripCommittedOverlapTokens(_ tokens: [String]) -> [String] {
+        guard !lastCommittedTail.isEmpty, !tokens.isEmpty else { return tokens }
+        let norms = tokens.map { Self.normalizeWord($0) }
+        let maxOverlap = min(lastCommittedTail.count, norms.count)
+        for k in stride(from: maxOverlap, through: 1, by: -1) {
+            if Array(lastCommittedTail.suffix(k)) == Array(norms.prefix(k)) {
+                return Array(tokens[k...])
+            }
+        }
+        return tokens
+    }
+
+    static func synthesizeTimedWords(from text: String, startSec: Double, endSec: Double) -> [TimedWord] {
+        let tokens = tokenizeWords(text)
+        if tokens.isEmpty {
+            return text.isEmpty ? [] : [TimedWord(text: text, start: roundMs(startSec), end: roundMs(max(startSec + 0.1, endSec)))]
+        }
+        return synthesizeTimedWords(tokens: tokens, startSec: startSec, endSec: endSec)
+    }
+
+    static func synthesizeTimedWords(tokens: [String], startSec: Double, endSec: Double) -> [TimedWord] {
+        guard !tokens.isEmpty else { return [] }
+        let dur = max(0.1, endSec - startSec)
+        let step = dur / Double(tokens.count)
+        return tokens.enumerated().map { idx, tok in
+            let s = roundMs(startSec + Double(idx) * step)
+            let e = roundMs(startSec + Double(idx + 1) * step)
+            return TimedWord(text: tok, start: s, end: max(s + 0.01, e))
+        }
+    }
+
+    private func findQuietestSplit(in samples: [Float]) -> Int {
+        let searchSamples = min(samples.count / 2, Int(2.5 * Double(Self.sampleRate)))
+        let win = Self.sampleRate / 10 // 100 ms
+        let start = max(Self.sampleRate, samples.count - searchSamples)
+        let end = max(start, samples.count - win)
+
+        var bestPos = end
+        var bestEnergy = Float.greatestFiniteMagnitude
+        var pos = start
+        while pos <= end {
+            var energy: Float = 0
+            for i in pos..<(pos + win) {
+                let s = samples[i]
+                energy += s * s
+            }
+            if energy < bestEnergy {
+                bestEnergy = energy
+                bestPos = pos + win / 2
+            }
+            pos += win / 2
+        }
+        return bestPos
+    }
+
+    private func emitSubtitle(
+        confirmedWords: [TimedWord],
+        liveWords: [TimedWord],
+        tier: String,
+        isFinal: Bool,
+        latencyMs: Double,
+        audioSec: Double
+    ) {
+        let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+        let confirmedText = confirmedWords.map(\.text).joined(separator: sep)
+        let liveText = liveWords.map(\.text).joined(separator: sep)
+        let allWords = confirmedWords + liveWords
+        let fullText = [confirmedText, liveText].filter { !$0.isEmpty }.joined(separator: sep)
+        guard !fullText.isEmpty else { return }
+
+        let signature = "\(utteranceId)|\(isFinal)|\(confirmedText)|\(liveText)"
+        if !isFinal && signature == lastEmittedSignature { return }
+        lastEmittedSignature = signature
+
+        let startSec = allWords.first?.start ?? (Double(windowStartSample) / Double(Self.sampleRate))
+        let endSec = allWords.last?.end ?? (startSec + audioSec)
+
+        var payload: [String: Any] = [
+            "type": "subtitle",
+            "id": utteranceId,
+            "confirmedText": confirmedText,
+            "liveText": liveText,
+            "text": fullText,
+            "tier": tier,
+            "isFinal": isFinal,
+            "startSec": roundMs(startSec),
+            "endSec": roundMs(max(startSec, endSec)),
+            "latencyMs": (latencyMs * 10).rounded() / 10,
+            "audioSec": (audioSec * 100).rounded() / 100,
+        ]
+
+        if isFinal {
+            payload["words"] = allWords.map { w -> [String: Any] in
+                ["text": w.text, "start": roundMs(w.start), "end": roundMs(w.end)]
+            }
+        }
+
+        sendJSON(payload)
+    }
+
+    private func resetWindow(incrementId: Bool, resetTimeline: Bool) {
+        longBuffer.removeAll(keepingCapacity: true)
+        trailingSilentSamples = 0
+        samplesSinceFastInfer = 0
+        samplesSinceLongInfer = 0
+        lastLongBufferCount = 0
+        prevLongWords.removeAll(keepingCapacity: true)
+        lastLongWords.removeAll(keepingCapacity: true)
+        confirmedWordCount = 0
+        lastEmittedSignature = ""
+        if incrementId {
+            utteranceId += 1
+        }
+        if resetTimeline {
+            totalSamplesReceived = 0
+            windowStartSample = 0
+            lastCommittedTail.removeAll(keepingCapacity: false)
+        }
+    }
+
+    private func sendError(_ message: String) {
+        sendJSON(["type": "error", "message": message])
+    }
+
+    private func sendJSON(_ dict: [String: Any]) {
+        guard !closed,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let text = String(data: data, encoding: .utf8)
+        else { return }
+        conn.sendText(text)
+    }
+}
+
+private func roundMs(_ seconds: Double) -> Double {
+    (seconds * 1000.0).rounded() / 1000.0
+}

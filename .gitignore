@@ -1,0 +1,12 @@
+vendor/
+models/
+server/mac/.build/
+server/mac/.swiftpm/
+server/other/build/
+server/other/rtsubs-server
+server/other/rtsubs-server-cuda
+server/other/rtsubs-server-rocm
+server/other/rtsubs-server-metal
+.DS_Store
+*.pyc
+__pycache__/

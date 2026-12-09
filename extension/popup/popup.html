@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>RTSubs — Real-Time Local Subtitles</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="../icons/icon-48.png" alt="" width="24" height="24">
+      <h1>RTSubs</h1>
+    </div>
+    <span id="server-pill" class="pill pill-checking" role="status" aria-live="polite">Checking...</span>
+  </header>
+
+  <main class="main">
+    <section class="card" aria-labelledby="capture-heading">
+      <h2 id="capture-heading" class="visually-hidden">Capture Controls</h2>
+      <button id="toggle-btn" type="button" class="primary-btn">
+        Start Live Subtitles
+      </button>
+
+      <div id="live-meter-row" class="meter-row" hidden>
+        <span class="meter-label">Tab audio</span>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-fill" class="meter-fill"></div>
+        </div>
+        <span id="latency-chip" class="latency-chip"></span>
+      </div>
+
+      <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
+      <p id="error-banner" class="error-banner" role="alert" hidden></p>
+    </section>
+
+    <section class="card settings-grid" aria-labelledby="settings-heading">
+      <h2 id="settings-heading" class="section-title">Transcription Settings</h2>
+
+      <div class="field">
+        <label for="language-select">Language</label>
+        <select id="language-select">
+          <option value="auto">Auto-detect</option>
+          <option value="en">English (en)</option>
+          <option value="it">Italian (it)</option>
+          <option value="es">Spanish (es)</option>
+          <option value="fr">French (fr)</option>
+          <option value="de">German (de)</option>
+          <option value="pt">Portuguese (pt)</option>
+          <option value="nl">Dutch (nl)</option>
+          <option value="pl">Polish (pl)</option>
+          <option value="el">Greek (el)</option>
+          <option value="ar">Arabic (ar)</option>
+          <option value="zh">Chinese (zh)</option>
+          <option value="ja">Japanese (ja)</option>
+          <option value="ko">Korean (ko)</option>
+          <option value="vi">Vietnamese (vi)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="mode-select">Transcript mode</label>
+        <select id="mode-select">
+          <option value="clean">Clean (drop fillers)</option>
+          <option value="verbatim">Verbatim (raw)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="step-select">Update cadence</label>
+        <select id="step-select">
+          <option value="300">Fast (300 ms — GPU)</option>
+          <option value="400">Balanced (400 ms)</option>
+          <option value="800">Gentle (800 ms — CPU)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="font-range">Subtitle size: <output id="font-value" for="font-range">22 px</output></label>
+        <input id="font-range" type="range" min="14" max="42" step="2" value="22">
+      </div>
+
+      <div class="field field-full">
+        <label for="server-url">Local ASR server URL</label>
+        <div class="url-row">
+          <input id="server-url" type="url" value="http://127.0.0.1:8765" spellcheck="false" autocomplete="off">
+          <button id="recheck-btn" type="button" class="secondary-btn">Check</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card transcript-card" aria-labelledby="transcript-heading">
+      <div class="transcript-header">
+        <h2 id="transcript-heading" class="section-title">Session Transcript</h2>
+        <div class="transcript-actions">
+          <button id="copy-btn" type="button" class="ghost-btn">Copy</button>
+          <button id="download-btn" type="button" class="ghost-btn">Save .txt</button>
+          <button id="clear-btn" type="button" class="ghost-btn">Clear</button>
+        </div>
+      </div>
+      <div id="transcript-box" class="transcript-box" tabindex="0">
+        <p class="transcript-empty">Subtitles from the current session will appear here.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="backend-meta">Mac: cohere-metal · Other: cohere-asr.c</span>
+  </footer>
+
+  <script src="popup.js" type="module"></script>
+</body>
+</html>
