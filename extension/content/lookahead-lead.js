@@ -45,9 +45,11 @@
   let coverStatusEl = null;
   let statusRafId = null;
   let leadDelaySec = 10;
-  let targetPlaybackRate = 2.0;
+  let targetPlaybackRate = 3.0;
+  let didFallbackSpeed = false;
   let rateRetryWindowStart = 0;
   let rateRetryCount = 0;
+  let stallTimer = null;
   let boundVideo = null;
   let videoHandlers = null;
   let domObserver = null;
@@ -98,8 +100,39 @@
 
   function clampPlaybackRate(rate) {
     const parsed = Number(rate);
-    if (!Number.isFinite(parsed) || parsed <= 0) return 2.0;
-    return Math.max(0.5, Math.min(4.0, parsed));
+    if (!Number.isFinite(parsed) || parsed <= 0) return 3.0;
+    return Math.max(0.5, Math.min(3.0, parsed));
+  }
+
+  function clearStallTimer() {
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  }
+
+  function fallbackTo2x(video) {
+    if (targetPlaybackRate <= 2.0 || restored) return;
+    targetPlaybackRate = 2.0;
+    didFallbackSpeed = true;
+    rateRetryCount = 0;
+    clearStallTimer();
+    updateBannerText();
+    if (video && video.isConnected) {
+      applyLeadPlaybackSettings(video);
+      sendLeadSync(video, true);
+    }
+  }
+
+  function scheduleStallCheck(video) {
+    if (restored || targetPlaybackRate <= 2.0 || stallTimer) return;
+    stallTimer = setTimeout(() => {
+      stallTimer = null;
+      if (restored || boundVideo !== video || !video || !video.isConnected) return;
+      if (!video.paused && targetPlaybackRate > 2.0) {
+        fallbackTo2x(video);
+      }
+    }, 2500);
   }
 
   function formatSpeedLabel(rate) {
@@ -126,8 +159,26 @@
       if (Math.abs(video.playbackRate - targetPlaybackRate) > 0.01) {
         video.playbackRate = targetPlaybackRate;
       }
+      // If the browser/player immediately clamped 3x below 2.6x, step down cleanly to 2x
+      if (targetPlaybackRate > 2.0 && video.playbackRate < 2.6) {
+        targetPlaybackRate = 2.0;
+        didFallbackSpeed = true;
+        if (Math.abs(video.playbackRate - 2.0) > 0.01) {
+          video.playbackRate = 2.0;
+        }
+        updateBannerText();
+      }
     } catch {
-      // Ignore player restrictions on playbackRate / preservesPitch
+      if (targetPlaybackRate > 2.0) {
+        targetPlaybackRate = 2.0;
+        didFallbackSpeed = true;
+        try {
+          video.playbackRate = 2.0;
+        } catch {
+          // Ignore further restrictions
+        }
+        updateBannerText();
+      }
     }
   }
 
@@ -145,7 +196,13 @@
       rateRetryWindowStart = now;
       rateRetryCount = 0;
     }
-    if (rateRetryCount >= MAX_RATE_RETRIES_PER_SEC) return;
+    if (rateRetryCount >= MAX_RATE_RETRIES_PER_SEC) {
+      // Player repeatedly fought 3x: cleanly fall back to 2x
+      if (targetPlaybackRate > 2.0) {
+        fallbackTo2x(video);
+      }
+      return;
+    }
     rateRetryCount += 1;
     applyLeadPlaybackSettings(video);
   }
@@ -255,7 +312,8 @@
         Number.isFinite(video.playbackRate) && video.playbackRate > 0
           ? video.playbackRate
           : targetPlaybackRate;
-      coverStatusEl.textContent = `Active · ${rate.toFixed(1)}× · ${clock}`;
+      const prefix = didFallbackSpeed ? 'Fallback' : 'Active';
+      coverStatusEl.textContent = `${prefix} · ${rate.toFixed(1)}× · ${clock}`;
     }
   }
 
@@ -475,7 +533,11 @@
       boundVideo.removeEventListener('timeupdate', videoHandlers.onTimeUpdate);
       boundVideo.removeEventListener('loadedmetadata', videoHandlers.onReady);
       boundVideo.removeEventListener('canplay', videoHandlers.onReady);
+      boundVideo.removeEventListener('waiting', videoHandlers.onWaiting);
+      boundVideo.removeEventListener('stalled', videoHandlers.onWaiting);
+      boundVideo.removeEventListener('playing', videoHandlers.onPlaying);
     }
+    clearStallTimer();
     boundVideo = null;
     videoHandlers = null;
   }
@@ -521,6 +583,14 @@
         applyLeadPlaybackSettings(video);
         applyPendingControls(video);
         sendLeadSync(video, true);
+      },
+      onWaiting: () => {
+        if (boundVideo !== video || restored) return;
+        scheduleStallCheck(video);
+      },
+      onPlaying: () => {
+        if (boundVideo !== video || restored) return;
+        clearStallTimer();
       }
     };
 
@@ -532,6 +602,9 @@
     video.addEventListener('timeupdate', handlers.onTimeUpdate);
     video.addEventListener('loadedmetadata', handlers.onReady);
     video.addEventListener('canplay', handlers.onReady);
+    video.addEventListener('waiting', handlers.onWaiting);
+    video.addEventListener('stalled', handlers.onWaiting);
+    video.addEventListener('playing', handlers.onPlaying);
 
     applyLeadPlaybackSettings(video);
     applyPendingControls(video);
@@ -565,6 +638,7 @@
       cancelAnimationFrame(statusRafId);
       statusRafId = null;
     }
+    clearStallTimer();
 
     if (domObserver) {
       domObserver.disconnect();
@@ -713,6 +787,22 @@
       }
       if (video) {
         sendLeadSync(video, true);
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (action === 'setSpeed') {
+      if (Number.isFinite(Number(message.playbackRate))) {
+        const nextRate = clampPlaybackRate(message.playbackRate);
+        if (nextRate < targetPlaybackRate) didFallbackSpeed = true;
+        targetPlaybackRate = nextRate;
+        clearStallTimer();
+        updateBannerText();
+        if (video) {
+          applyLeadPlaybackSettings(video);
+          sendLeadSync(video, true);
+        }
       }
       sendResponse({ ok: true });
       return;

@@ -24,7 +24,7 @@ const DEFAULT_SETTINGS = {
   studioMode: false,
   lookaheadEnabled: false,
   lookaheadDelaySec: 10,
-  lookaheadSpeed: 2,
+  lookaheadSpeed: 3,
   stepMs: 250,
   longStepMs: 1200,
   tailWindowSec: 3.5,
@@ -52,6 +52,7 @@ const DEFAULT_SESSION = {
   leadPaused: false,
   viewerPaused: false,
   leadCaptureSpeed: 1,
+  leadZeroAudioSince: null,
   lookaheadBuffering: false,
   lookaheadDelaySec: 10,
   lookaheadUrl: '',
@@ -169,8 +170,8 @@ function clampLookaheadDelay(value) {
 
 function clampLookaheadSpeed(value) {
   const num = Number(value);
-  if (!Number.isFinite(num) || num <= 0) return 2;
-  return Math.max(0.5, Math.min(4, num));
+  if (!Number.isFinite(num) || num <= 0) return 3;
+  return Math.max(0.5, Math.min(3, num));
 }
 
 function buildOffscreenConfig(settings, forceStudio = false) {
@@ -314,6 +315,7 @@ async function startCapture({ tabId, tabTitle, streamId }) {
       leadPaused: false,
       viewerPaused: false,
       leadCaptureSpeed: 1,
+  leadZeroAudioSince: null,
       lookaheadBuffering: false,
       lookaheadUrl: '',
       usingCache: false,
@@ -544,6 +546,7 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
       leadPaused: false,
       viewerPaused: false,
       leadCaptureSpeed: 1,
+  leadZeroAudioSince: null,
       lookaheadBuffering: false,
       lookaheadUrl: '',
       usingCache: false,
@@ -829,6 +832,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       leadPaused: false,
       viewerPaused: false,
       leadCaptureSpeed: 1,
+  leadZeroAudioSince: null,
       lookaheadBuffering: false,
       lookaheadUrl: '',
       usingCache: false,
@@ -1678,8 +1682,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'OFFSCREEN_AUDIO_LEVEL': {
-          await chrome.storage.session.set({ audioRms: message.rms || 0 });
-          await broadcastToExtensionViews({ type: 'AUDIO_LEVEL', rms: message.rms || 0 });
+          const rms = Number(message.rms) || 0;
+          const patch = { audioRms: rms };
+          const session = await getSession();
+          if (
+            session.captureMode === 'lookahead' &&
+            session.captureState === 'capturing' &&
+            !session.leadPaused &&
+            (Number(session.leadCaptureSpeed) || 1) > 2.2
+          ) {
+            const now = Date.now();
+            if (rms < 0.0001) {
+              const since = session.leadZeroAudioSince || now;
+              patch.leadZeroAudioSince = since;
+              if (now - since >= 3000 && session.leadTabId != null) {
+                // Sustained digital silence at 3x: automatically step down to 2x
+                patch.leadCaptureSpeed = 2;
+                patch.leadZeroAudioSince = null;
+                await sendToOffscreen({ type: 'OFFSCREEN_SET_SPEED', speed: 2 });
+                await sendToTab(session.leadTabId, {
+                  type: 'LEAD_CONTROL',
+                  action: 'setSpeed',
+                  playbackRate: 2
+                });
+              }
+            } else if (session.leadZeroAudioSince !== null) {
+              patch.leadZeroAudioSince = null;
+            }
+          } else if (session.leadZeroAudioSince !== null) {
+            patch.leadZeroAudioSince = null;
+          }
+          await chrome.storage.session.set(patch);
+          await broadcastToExtensionViews({ type: 'AUDIO_LEVEL', rms });
           sendResponse({ ok: true });
           break;
         }
