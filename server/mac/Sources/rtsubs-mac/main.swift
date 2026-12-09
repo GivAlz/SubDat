@@ -1,11 +1,12 @@
 import CohereMetal
+import CRtsubsDiarizer
 import Foundation
 
 let cliUsage = """
 rtsubs-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE).
 
 Usage:
-  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm]
+  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization]
 
 Environment:
   COHERE_METAL_DIR      Model bundle directory (default: ~/.cache/cohere-metal/nano)
@@ -39,6 +40,9 @@ let modelDirURL: URL = {
 let encoderStr = (parseArg("--encoder", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_ENCODER"] ?? "gpu").lowercased()
 let encoderBackend: Engine.EncoderBackend = (encoderStr == "ane" || encoderStr == "neuralengine") ? .neuralEngine : .gpu
 let keepWarmEnabled = !args.contains("--no-keep-warm")
+let diarizationDisabled = args.contains("--no-diarization")
+let diarizerModelPath: String? = parseArg("--diarizer-model", in: args).map { ($0 as NSString).expandingTildeInPath }
+let ortLibPath: String? = parseArg("--ort-lib", in: args).map { ($0 as NSString).expandingTildeInPath }
 
 stderrPrint("[rtsubs-mac] Loading CohereMetal model from \(modelDirURL.path) (encoder: \(encoderBackend.rawValue))...")
 let loadStart = DispatchTime.now().uptimeNanoseconds
@@ -54,6 +58,24 @@ do {
 }
 
 let loadMs = Double(DispatchTime.now().uptimeNanoseconds - loadStart) / 1e6
+
+let diarizer: OpaquePointer?
+let diarizerBackend: String
+if diarizationDisabled {
+    diarizer = nil
+    diarizerBackend = "disabled"
+    stderrPrint("[rtsubs-mac] Speaker diarization disabled (--no-diarization)")
+} else {
+    let d = rtsubs_diarizer_create(diarizerModelPath, ortLibPath)
+    diarizer = d
+    if let d, let cStr = rtsubs_diarizer_backend(d) {
+        diarizerBackend = String(cString: cStr)
+    } else {
+        diarizerBackend = "disabled"
+    }
+    stderrPrint("[rtsubs-mac] Speaker diarization backend: \(diarizerBackend)")
+}
+
 stderrPrint(String(format: "[rtsubs-mac] Ready on %@ (%.0f ms). Listening on http://%@:%u (ws://%@:%u/ws)",
                    engine.device.name, loadMs, host, port, host, port))
 
@@ -68,6 +90,7 @@ let healthJSON: String = {
         "engine": encoderBackend.rawValue,
         "device": engine.device.name,
         "model": engine.model.config.model,
+        "diarization": diarizerBackend,
         "languages": languages,
     ]
     let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":true}".utf8)
@@ -85,7 +108,9 @@ let server = LocalWebSocketServer(
             engineQueue: engineQueue,
             conn: conn,
             backendEngineLabel: encoderBackend.rawValue,
-            keepWarmEnabled: keepWarmEnabled
+            keepWarmEnabled: keepWarmEnabled,
+            diarizer: diarizer,
+            diarizationBackend: diarizerBackend
         )
         session.start()
         return (
@@ -102,6 +127,9 @@ let server = LocalWebSocketServer(
 do {
     try server.runForever()
 } catch {
+    if let diarizer {
+        rtsubs_diarizer_destroy(diarizer)
+    }
     stderrPrint("[rtsubs-mac] Fatal server error: \(error.localizedDescription)")
     exit(1)
 }

@@ -79,12 +79,6 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && -z "${BACKEND}" ]]; then
   else
     echo "==> Skipping model export (--skip-model)"
   fi
-
-  echo ""
-  echo "Done! Next steps:"
-  echo "  1. Start the local ASR server:  ./start-server.sh"
-  echo "  2. In Chrome, open chrome://extensions, enable Developer mode, click 'Load unpacked', and select:"
-  echo "     ${ROOT_DIR}/extension"
 else
   echo "==> Detected ${OS} (${ARCH}) — setting up antirez/cohere-asr.c"
 
@@ -122,10 +116,21 @@ else
   else
     echo "==> Skipping model download (--skip-model)"
   fi
-
-  echo ""
-  echo "Done! Next steps:"
-  echo "  1. Start the local ASR server:  ./start-server.sh"
-  echo "  2. In Chrome, open chrome://extensions, enable Developer mode, click 'Load unpacked', and select:"
-  echo "     ${ROOT_DIR}/extension"
 fi
+
+if [[ "${SKIP_MODEL}" -eq 0 ]]; then
+  echo "==> Fetching WeSpeaker CAM++ speaker diarization model (~28 MB, Apache-2.0 / CC-BY-4.0)..."
+  python3 "${ROOT_DIR}/scripts/download_diarization.py"
+  if [[ -x "${VENDOR_DIR}/cohere-metal/.venv/bin/pip" ]]; then
+    if ! "${VENDOR_DIR}/cohere-metal/.venv/bin/python" -c "import onnxruntime" >/dev/null 2>&1; then
+      echo "==> Installing onnxruntime into vendor/cohere-metal/.venv for neural speaker diarization..."
+      "${VENDOR_DIR}/cohere-metal/.venv/bin/pip" install -q onnxruntime || true
+    fi
+  fi
+fi
+
+echo ""
+echo "Done! Next steps:"
+echo "  1. Start the local ASR server:  ./start-server.sh"
+echo "  2. In Chrome, open chrome://extensions, enable Developer mode, click 'Load unpacked', and select:"
+echo "     ${ROOT_DIR}/extension"

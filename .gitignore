@@ -1,5 +1,7 @@
 vendor/
 models/
+server/common/.build/
+server/common/.swiftpm/
 server/mac/.build/
 server/mac/.swiftpm/
 server/other/build/

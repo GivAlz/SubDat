@@ -10,6 +10,7 @@
  *     with LocalAgreement-2 and word-boundary sliding window commits)
  *   - Adaptive 50-frame 20th-percentile noise-floor VAD
  *   - Media timeline sync (mediaSync / seek), cache-skip (muteAsr), and flush
+ *   - Local speaker diarization via WeSpeaker CAM++ (with acoustic fallback)
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -34,12 +35,14 @@
 #include <unistd.h>
 
 #include "cohere_asr.h"
+#include "diarizer.h"
 
 #define SAMPLE_RATE 16000
 #define MAX_WS_FRAME (4 * 1024 * 1024)
 #define MAX_AUDIO_SAMPLES (35 * SAMPLE_RATE)
 #define VAD_RING_SIZE 50
 #define COMMITTED_TAIL_MAX 6
+#define DIARIZER_MIN_SAMPLES 7200U
 
 /* ---------- Monotonic clock & math helpers ---------- */
 
@@ -444,6 +447,7 @@ typedef struct {
     char *text;
     double start;
     double end;
+    int speaker_id;
 } timed_word;
 
 typedef struct {
@@ -472,7 +476,7 @@ static void wl_free(word_list *wl) {
     wl->cap = 0;
 }
 
-static bool wl_push(word_list *wl, const char *text, double start, double end) {
+static bool wl_push(word_list *wl, const char *text, double start, double end, int speaker_id) {
     if (!text) return false;
     if (wl->len == wl->cap) {
         size_t new_cap = wl->cap ? wl->cap * 2 : 32;
@@ -486,6 +490,7 @@ static bool wl_push(word_list *wl, const char *text, double start, double end) {
     wl->items[wl->len].text = copy;
     wl->items[wl->len].start = start;
     wl->items[wl->len].end = end;
+    wl->items[wl->len].speaker_id = speaker_id;
     wl->len++;
     return true;
 }
@@ -507,6 +512,7 @@ static bool wl_clone_slice(const word_list *src, size_t from, size_t to, word_li
             tmp.items[tmp.len].text = copy;
             tmp.items[tmp.len].start = src->items[i].start;
             tmp.items[tmp.len].end = src->items[i].end;
+            tmp.items[tmp.len].speaker_id = src->items[i].speaker_id;
             tmp.len++;
         }
     }
@@ -784,7 +790,8 @@ static size_t longest_common_normalized_prefix(const word_list *a, const word_li
 }
 
 static void synthesize_timed_words_append(const str_list *tokens, size_t from, size_t to,
-                                          double start_sec, double end_sec, word_list *out) {
+                                          double start_sec, double end_sec, int speaker_id,
+                                          word_list *out) {
     if (to > tokens->len) to = tokens->len;
     if (from >= to) return;
     size_t count = to - from;
@@ -795,12 +802,12 @@ static void synthesize_timed_words_append(const str_list *tokens, size_t from, s
         double s = round_ms(start_sec + (double)idx * step);
         double e = round_ms(start_sec + (double)(idx + 1) * step);
         if (e < s + 0.01) e = round_ms(s + 0.01);
-        wl_push(out, tokens->items[from + idx], s, e);
+        wl_push(out, tokens->items[from + idx], s, e, speaker_id);
     }
 }
 
 static void synthesize_timed_words_from_text(const char *text, double start_sec, double end_sec,
-                                             word_list *out) {
+                                             int speaker_id, word_list *out) {
     wl_clear(out);
     if (!text || !text[0]) return;
     str_list tokens;
@@ -809,9 +816,9 @@ static void synthesize_timed_words_from_text(const char *text, double start_sec,
     if (tokens.len == 0) {
         double s = round_ms(start_sec);
         double e = round_ms(end_sec > start_sec + 0.1 ? end_sec : start_sec + 0.1);
-        wl_push(out, text, s, e);
+        wl_push(out, text, s, e, speaker_id);
     } else {
-        synthesize_timed_words_append(&tokens, 0, tokens.len, start_sec, end_sec, out);
+        synthesize_timed_words_append(&tokens, 0, tokens.len, start_sec, end_sec, speaker_id, out);
     }
     sl_free(&tokens);
 }
@@ -819,11 +826,12 @@ static void synthesize_timed_words_from_text(const char *text, double start_sec,
 /* Classic suffix/prefix word-overlap merger: anchors the fast short-chunk tail onto
  * the high-accuracy long-context transcript while allowing edge words to be refined. */
 static void merge_long_and_fast_tail(const word_list *long_words, const str_list *tail_tokens,
-                                     double tail_start_sec, double tail_end_sec, word_list *out) {
+                                     double tail_start_sec, double tail_end_sec,
+                                     int default_speaker_id, word_list *out) {
     wl_clear(out);
     if (long_words->len == 0) {
         synthesize_timed_words_append(tail_tokens, 0, tail_tokens->len, tail_start_sec,
-                                      tail_end_sec, out);
+                                      tail_end_sec, default_speaker_id, out);
         return;
     }
 
@@ -877,9 +885,10 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
         size_t fresh_start = best_ti + best_len;
         if (fresh_start < tail_tokens->len) {
             double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
+            int tail_spk = out->len > 0 ? out->items[out->len - 1].speaker_id : default_speaker_id;
             if (fs > tail_end_sec) fs = tail_end_sec;
             synthesize_timed_words_append(tail_tokens, fresh_start, tail_tokens->len, fs,
-                                          tail_end_sec, out);
+                                          tail_end_sec, tail_spk, out);
         }
         sl_free(&norm_long);
         sl_free(&norm_tail);
@@ -898,9 +907,11 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
                 wl_clone_slice(long_words, 0, li + 1, out);
                 if (ti + 1 < tail_tokens->len) {
                     double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
+                    int tail_spk =
+                        out->len > 0 ? out->items[out->len - 1].speaker_id : default_speaker_id;
                     if (fs > tail_end_sec) fs = tail_end_sec;
                     synthesize_timed_words_append(tail_tokens, ti + 1, tail_tokens->len, fs,
-                                                  tail_end_sec, out);
+                                                  tail_end_sec, tail_spk, out);
                 }
                 sl_free(&norm_long);
                 sl_free(&norm_tail);
@@ -913,11 +924,12 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
     for (size_t i = 0; i < long_words->len; i++) {
         if (long_words->items[i].end <= tail_start_sec + 0.15) {
             wl_push(out, long_words->items[i].text, long_words->items[i].start,
-                    long_words->items[i].end);
+                    long_words->items[i].end, long_words->items[i].speaker_id);
         }
     }
+    int tail_spk = out->len > 0 ? out->items[out->len - 1].speaker_id : default_speaker_id;
     synthesize_timed_words_append(tail_tokens, 0, tail_tokens->len, tail_start_sec, tail_end_sec,
-                                  out);
+                                  tail_spk, out);
 
     sl_free(&norm_long);
     sl_free(&norm_tail);
@@ -931,6 +943,8 @@ typedef struct {
     pthread_mutex_t mu;
     const char *backend;
     const char *variant;
+    rtsubs_diarizer *diarizer;
+    const char *diarization_backend;
     char health_json[1024];
 } shared_asr;
 
@@ -982,6 +996,10 @@ typedef struct {
     char *committed_tail[COMMITTED_TAIL_MAX];
     size_t committed_tail_len;
 
+    /* Speaker diarization session */
+    rtsubs_diarizer_session *diarizer_session;
+    int last_speaker_id;
+
     char *last_emitted_sig;
     int utterance_id;
 } ws_session;
@@ -1013,6 +1031,10 @@ static void session_init(ws_session *s, int fd) {
     if (!s->audio) s->audio_cap = 0;
     wl_init(&s->prev_long_words);
     wl_init(&s->last_long_words);
+    if (g_asr.diarizer) {
+        s->diarizer_session = rtsubs_diarizer_session_create(g_asr.diarizer, 8, 0.0f);
+    }
+    s->last_speaker_id = 0;
     s->utterance_id = 1;
 }
 
@@ -1039,6 +1061,8 @@ static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline
         s->rms_count = 0;
         s->rms_idx = 0;
         session_clear_committed_tail(s);
+        rtsubs_diarizer_session_reset(s->diarizer_session);
+        s->last_speaker_id = 0;
     }
 }
 
@@ -1048,6 +1072,8 @@ static void session_free(ws_session *s) {
     wl_free(&s->prev_long_words);
     wl_free(&s->last_long_words);
     session_clear_committed_tail(s);
+    rtsubs_diarizer_session_destroy(s->diarizer_session);
+    s->diarizer_session = NULL;
     free(s->last_emitted_sig);
     s->last_emitted_sig = NULL;
 }
@@ -1261,7 +1287,7 @@ static void on_cohere_word(const char *word, double start, double end, void *use
     double s = round_ms(ctx->base_sec + start * ctx->rate);
     double e = round_ms(ctx->base_sec + end * ctx->rate);
     if (e < s + 0.01) e = round_ms(s + 0.01);
-    wl_push(ctx->words, word, s, e);
+    wl_push(ctx->words, word, s, e, 0);
 }
 
 static void session_send_error(ws_session *s, const char *message) {
@@ -1340,11 +1366,75 @@ static bool session_transcribe_long(ws_session *s, const float *samples, size_t 
     }
 
     if (out_words->len == 0) {
-        synthesize_timed_words_from_text(trimmed, start_sec, start_sec + duration, out_words);
+        synthesize_timed_words_from_text(trimmed, start_sec, start_sec + duration,
+                                         s->last_speaker_id, out_words);
     }
 
     free(raw);
     return true;
+}
+
+/* Partition timed words into acoustic turns (gap >= 0.30 s or sentence-ending .?! after >= 0.55 s),
+ * slice matching audio from the active buffer, identify speakers for turns >= 7200 samples,
+ * and stamp per-word speaker_id while updating s->last_speaker_id for fast tail words. */
+static void session_assign_speakers(ws_session *s, word_list *words, const float *audio,
+                                    size_t audio_len, double window_start_sec) {
+    if (!words || words->len == 0) return;
+    if (!s->diarizer_session || !audio || audio_len == 0) {
+        for (size_t i = 0; i < words->len; i++) {
+            words->items[i].speaker_id = 0;
+        }
+        s->last_speaker_id = 0;
+        return;
+    }
+
+    double rate = s->media_playback_rate > 0.0 ? s->media_playback_rate : 1.0;
+    double max_audio_sec = (double)audio_len / (double)SAMPLE_RATE;
+    int current_spk = s->last_speaker_id;
+
+    size_t turn_start = 0;
+    while (turn_start < words->len) {
+        size_t turn_end = turn_start + 1;
+        while (turn_end < words->len) {
+            double gap_sec =
+                (words->items[turn_end].start - words->items[turn_end - 1].end) / rate;
+            double turn_dur_sec =
+                (words->items[turn_end - 1].end - words->items[turn_start].start) / rate;
+            if (gap_sec >= 0.30 ||
+                (is_sentence_boundary(words->items[turn_end - 1].text) && turn_dur_sec >= 0.55)) {
+                break;
+            }
+            turn_end++;
+        }
+
+        double t0_sec = (words->items[turn_start].start - window_start_sec) / rate;
+        double t1_sec = (words->items[turn_end - 1].end - window_start_sec) / rate;
+        if (t0_sec < 0.0) t0_sec = 0.0;
+        if (t0_sec > max_audio_sec) t0_sec = max_audio_sec;
+        if (t1_sec < t0_sec) t1_sec = t0_sec;
+        if (t1_sec > max_audio_sec) t1_sec = max_audio_sec;
+
+        size_t s0 = (size_t)llround(t0_sec * (double)SAMPLE_RATE);
+        size_t s1 = (size_t)llround(t1_sec * (double)SAMPLE_RATE);
+        if (s0 > audio_len) s0 = audio_len;
+        if (s1 > audio_len) s1 = audio_len;
+        if (s1 < s0) s1 = s0;
+
+        size_t slice_len = s1 - s0;
+        if (slice_len >= DIARIZER_MIN_SAMPLES) {
+            current_spk =
+                rtsubs_diarizer_identify(s->diarizer_session, audio + s0, slice_len, NULL);
+            s->last_speaker_id = current_spk;
+        }
+
+        for (size_t i = turn_start; i < turn_end; i++) {
+            words->items[i].speaker_id = current_spk;
+        }
+
+        turn_start = turn_end;
+    }
+
+    s->last_speaker_id = words->items[words->len - 1].speaker_id;
 }
 
 /* ---------- Subtitle JSON emitter ---------- */
@@ -1391,7 +1481,27 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
         goto cleanup;
     }
 
-    sb_appendf(&sig_sb, "%d|%d|%s|%s", s->utterance_id, is_final ? 1 : 0, confirmed_str, live_str);
+    bool include_words = is_final || strcmp(tier, "long") == 0;
+    int top_speaker_id = s->last_speaker_id;
+    if (live_words && live_words->len > 0) {
+        top_speaker_id = live_words->items[live_words->len - 1].speaker_id;
+    } else if (confirmed_words && confirmed_words->len > 0) {
+        top_speaker_id = confirmed_words->items[confirmed_words->len - 1].speaker_id;
+    }
+
+    uint32_t spk_sig = 0;
+    if (include_words) {
+        const word_list *sig_parts[2] = {confirmed_words, live_words};
+        for (int p = 0; p < 2; p++) {
+            if (!sig_parts[p]) continue;
+            for (size_t i = 0; i < sig_parts[p]->len; i++) {
+                spk_sig = spk_sig * 31U + (uint32_t)(sig_parts[p]->items[i].speaker_id + 1);
+            }
+        }
+    }
+
+    sb_appendf(&sig_sb, "%d|%d|%s|%d|%u|%s|%s", s->utterance_id, is_final ? 1 : 0, tier,
+               top_speaker_id, spk_sig, confirmed_str, live_str);
     if (sig_sb.oom || !sig_sb.data) goto cleanup;
 
     if (!is_final && s->last_emitted_sig && strcmp(s->last_emitted_sig, sig_sb.data) == 0) {
@@ -1427,10 +1537,11 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
     sb_append_json_str(&msg, full_sb.data);
     sb_appendf(&msg,
                ",\"tier\":\"%s\",\"isFinal\":%s,\"startSec\":%.3f,\"endSec\":%.3f,"
-               "\"speakerId\":0,\"latencyMs\":%.1f,\"audioSec\":%.2f",
-               tier, is_final ? "true" : "false", r_start, r_end, r_latency, r_audio);
+               "\"speakerId\":%d,\"latencyMs\":%.1f,\"audioSec\":%.2f",
+               tier, is_final ? "true" : "false", r_start, r_end, top_speaker_id, r_latency,
+               r_audio);
 
-    if (is_final) {
+    if (include_words) {
         sb_append(&msg, ",\"words\":[");
         bool first = true;
         const word_list *parts[2] = {confirmed_words, live_words};
@@ -1442,8 +1553,8 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
                 const timed_word *w = &parts[p]->items[i];
                 sb_append(&msg, "{\"text\":");
                 sb_append_json_str(&msg, w->text);
-                sb_appendf(&msg, ",\"start\":%.3f,\"end\":%.3f,\"speakerId\":0}",
-                           round_ms(w->start), round_ms(w->end));
+                sb_appendf(&msg, ",\"start\":%.3f,\"end\":%.3f,\"speakerId\":%d}",
+                           round_ms(w->start), round_ms(w->end), w->speaker_id);
             }
         }
         sb_append_char(&msg, ']');
@@ -1491,6 +1602,8 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
         wl_free(&words);
         return;
     }
+
+    session_assign_speakers(s, &words, s->audio, s->audio_len, start_sec);
 
     /* LocalAgreement-2: lock prefix words matching previous long pass behind 1.0 s live margin */
     size_t lcp = longest_common_normalized_prefix(&s->prev_long_words, &words);
@@ -1565,6 +1678,7 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
             if (session_transcribe_long(s, s->audio, split_idx, start_sec, &head_raw, &head_ms)) {
                 session_strip_committed_overlap_words(s, &head_raw, &deduped);
                 if (deduped.len > 0) {
+                    session_assign_speakers(s, &deduped, s->audio, split_idx, start_sec);
                     session_emit_subtitle(s, &deduped, &empty, "long", true, head_ms,
                                           (double)split_idx / (double)SAMPLE_RATE);
                     session_remember_committed_tail(s, &deduped);
@@ -1677,10 +1791,13 @@ static void session_run_fast_tail(ws_session *s) {
             wl_init(&confirmed_slice);
             wl_init(&live_slice);
             synthesize_timed_words_append(&deduped, 0, deduped.len, start_sec, slice_end_sec,
-                                          &timed);
+                                          s->last_speaker_id, &timed);
             size_t lcp = longest_common_normalized_prefix(&s->last_long_words, &timed);
             size_t lock_count = s->confirmed_word_count < lcp ? s->confirmed_word_count : lcp;
             if (lock_count > timed.len) lock_count = timed.len;
+            for (size_t i = 0; i < lock_count && i < s->last_long_words.len; i++) {
+                timed.items[i].speaker_id = s->last_long_words.items[i].speaker_id;
+            }
 
             wl_clone_slice(&timed, 0, lock_count, &confirmed_slice);
             wl_clone_slice(&timed, lock_count, timed.len, &live_slice);
@@ -1699,7 +1816,7 @@ static void session_run_fast_tail(ws_session *s) {
         wl_init(&live_slice);
 
         merge_long_and_fast_tail(&s->last_long_words, &tail_tokens, slice_start_sec, slice_end_sec,
-                                 &merged);
+                                 s->last_speaker_id, &merged);
         if (merged.len > 0) {
             size_t lock_count =
                 s->confirmed_word_count < merged.len ? s->confirmed_word_count : merged.len;
@@ -1739,6 +1856,7 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
     if (session_transcribe_long(s, s->audio, slice_len, start_sec, &raw_words, &wall_ms)) {
         session_strip_committed_overlap_words(s, &raw_words, &words);
         if (words.len > 0) {
+            session_assign_speakers(s, &words, s->audio, slice_len, start_sec);
             session_emit_subtitle(s, &words, &empty, "long", true, wall_ms,
                                   (double)slice_len / (double)SAMPLE_RATE);
             session_remember_committed_tail(s, &words);
@@ -2050,8 +2168,10 @@ static void *client_thread(void *arg) {
         snprintf(
             ready_msg, sizeof(ready_msg),
             "{\"type\":\"ready\",\"backend\":\"cohere-asr.c\",\"platform\":\"other\","
-            "\"engine\":\"%s\",\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s}",
-            g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false"
+            "\"engine\":\"%s\",\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,"
+            "\"diarization\":\"%s\"}",
+            g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false",
+            g_asr.diarization_backend
         );
         ws_send_text(fd, ready_msg);
 
@@ -2180,12 +2300,16 @@ static void print_usage(const char *prog) {
     printf(
         "rtsubs-server: Real-time local subtitle WebSocket server powered by antirez/cohere-asr.c.\n\n"
         "Usage:\n"
-        "  %s -d MODEL_DIR [--host 127.0.0.1] [--port 8765] [-t THREADS]\n\n"
+        "  %s -d MODEL_DIR [--host 127.0.0.1] [--port 8765] [-t THREADS]\n"
+        "     [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization]\n\n"
         "Options:\n"
         "  -d, --model-dir PATH   Path to Cohere Transcribe 2.0 model directory (required)\n"
         "  --host IP              Bind IPv4 address (default: 127.0.0.1)\n"
         "  --port PORT            TCP port (default: 8765)\n"
-        "  -t, --threads N        CPU worker threads for OpenBLAS backend (default: 8)\n",
+        "  -t, --threads N        CPU worker threads for OpenBLAS backend (default: 8)\n"
+        "  --diarizer-model PATH  Path to WeSpeaker CAM++ .onnx model (default: auto-discover)\n"
+        "  --ort-lib PATH         Path to libonnxruntime shared library (default: auto-discover)\n"
+        "  --no-diarization       Disable local speaker diarization\n",
         prog
     );
 }
@@ -2193,6 +2317,9 @@ static void print_usage(const char *prog) {
 int main(int argc, char **argv) {
     const char *model_dir = NULL;
     const char *host = "127.0.0.1";
+    const char *diarizer_model = NULL;
+    const char *ort_lib = NULL;
+    bool disable_diarization = false;
     int port = 8765;
     int threads = 8;
 
@@ -2208,6 +2335,12 @@ int main(int argc, char **argv) {
             port = atoi(argv[++i]);
         } else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--threads") == 0) && i + 1 < argc) {
             threads = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--diarizer-model") == 0 && i + 1 < argc) {
+            diarizer_model = argv[++i];
+        } else if (strcmp(argv[i], "--ort-lib") == 0 && i + 1 < argc) {
+            ort_lib = argv[++i];
+        } else if (strcmp(argv[i], "--no-diarization") == 0) {
+            disable_diarization = true;
         }
     }
 
@@ -2241,22 +2374,34 @@ int main(int argc, char **argv) {
     g_asr.backend = cohere_backend();
     g_asr.variant = cohere_variant(g_asr.ctx);
 
+    if (!disable_diarization) {
+        g_asr.diarizer = rtsubs_diarizer_create(diarizer_model, ort_lib);
+        g_asr.diarization_backend =
+            g_asr.diarizer ? rtsubs_diarizer_backend(g_asr.diarizer) : "disabled";
+    } else {
+        g_asr.diarizer = NULL;
+        g_asr.diarization_backend = "disabled";
+    }
+
     snprintf(
         g_asr.health_json, sizeof(g_asr.health_json),
         "{\"ok\":true,\"backend\":\"cohere-asr.c\",\"platform\":\"other\",\"engine\":\"%s\","
-        "\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,"
+        "\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,\"diarization\":\"%s\","
         "\"languages\":[\"auto\",\"ar\",\"de\",\"el\",\"en\",\"es\",\"fr\",\"it\",\"ja\",\"ko\",\"nl\",\"pl\",\"pt\",\"vi\",\"zh\"]}",
-        g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false"
+        g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false",
+        g_asr.diarization_backend
     );
 
     fprintf(stderr,
-            "[rtsubs-server] Ready (%s / %s / %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
+            "[rtsubs-server] Ready (%s / %s / %s / diarization: %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
             g_asr.backend, g_asr.variant, g_asr.has_timed ? "timed" : "untimed",
+            g_asr.diarization_backend,
             now_ms() - t0, host, port, host, port);
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
+        rtsubs_diarizer_destroy(g_asr.diarizer);
         cohere_free(g_asr.ctx);
         return 1;
     }
@@ -2273,6 +2418,7 @@ int main(int argc, char **argv) {
     } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
         fprintf(stderr, "[rtsubs-server] Invalid IPv4 host: %s\n", host);
         close(listen_fd);
+        rtsubs_diarizer_destroy(g_asr.diarizer);
         cohere_free(g_asr.ctx);
         return 1;
     }
@@ -2280,6 +2426,7 @@ int main(int argc, char **argv) {
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
         close(listen_fd);
+        rtsubs_diarizer_destroy(g_asr.diarizer);
         cohere_free(g_asr.ctx);
         return 1;
     }
@@ -2287,6 +2434,7 @@ int main(int argc, char **argv) {
     if (listen(listen_fd, 16) != 0) {
         perror("listen");
         close(listen_fd);
+        rtsubs_diarizer_destroy(g_asr.diarizer);
         cohere_free(g_asr.ctx);
         return 1;
     }

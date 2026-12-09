@@ -1,4 +1,5 @@
 import CohereMetal
+import CRtsubsDiarizer
 import Foundation
 
 struct SessionConfig {
@@ -45,6 +46,9 @@ final class TranscriberSession {
     private let conn: WebSocketConnection
     private let backendEngineLabel: String
     private let keepWarmEnabled: Bool
+    private let diarizationBackend: String
+    private var diarizerSession: OpaquePointer?
+    private var lastSpeakerId: Int = 0
 
     private var config = SessionConfig()
 
@@ -90,14 +94,29 @@ final class TranscriberSession {
         engineQueue: DispatchQueue,
         conn: WebSocketConnection,
         backendEngineLabel: String,
-        keepWarmEnabled: Bool
+        keepWarmEnabled: Bool,
+        diarizer: OpaquePointer?,
+        diarizationBackend: String
     ) {
         self.engine = engine
         self.engineQueue = engineQueue
         self.conn = conn
         self.backendEngineLabel = backendEngineLabel
         self.keepWarmEnabled = keepWarmEnabled
+        self.diarizationBackend = diarizationBackend
+        if let diarizer {
+            self.diarizerSession = rtsubs_diarizer_session_create(diarizer, 8, 0)
+        } else {
+            self.diarizerSession = nil
+        }
         self.longBuffer.reserveCapacity(Self.sampleRate * 24)
+    }
+
+    deinit {
+        if let ds = diarizerSession {
+            rtsubs_diarizer_session_destroy(ds)
+            diarizerSession = nil
+        }
     }
 
     func start() {
@@ -109,6 +128,7 @@ final class TranscriberSession {
                 "platform": "macos",
                 "engine": self.backendEngineLabel,
                 "model": self.engine.model.config.model,
+                "diarization": self.diarizationBackend,
             ])
 
             if self.keepWarmEnabled {
@@ -134,6 +154,10 @@ final class TranscriberSession {
             self.warmTimer?.cancel()
             self.warmTimer = nil
             self.longBuffer.removeAll(keepingCapacity: false)
+            if let ds = self.diarizerSession {
+                rtsubs_diarizer_session_destroy(ds)
+                self.diarizerSession = nil
+            }
         }
     }
 
@@ -464,8 +488,9 @@ final class TranscriberSession {
             lastActivityTime = DispatchTime.now()
             guard !text.isEmpty else { return }
 
-            let words = stripCommittedOverlap(rawWords)
-            guard !words.isEmpty else { return }
+            let rawDeduped = stripCommittedOverlap(rawWords)
+            guard !rawDeduped.isEmpty else { return }
+            let words = diarizeWords(rawDeduped, audio: longBuffer, windowStartSec: startSec)
 
             // LocalAgreement-2: lock prefix words that matched previous long pass AND are >= 1.0 s behind live edge
             let lcp = Self.longestCommonNormalizedPrefix(prevLongWords, words)
@@ -527,7 +552,11 @@ final class TranscriberSession {
                     let headSlice = Array(longBuffer[0..<splitIdx])
                     let tailSlice = Array(longBuffer[splitIdx...])
                     let (_, headWords, headMs) = try transcribeLong(headSlice, startSec: startSec)
-                    let deduped = stripCommittedOverlap(headWords)
+                    let deduped = diarizeWords(
+                        stripCommittedOverlap(headWords),
+                        audio: headSlice,
+                        windowStartSec: startSec
+                    )
                     if !deduped.isEmpty {
                         emitSubtitle(
                             confirmedWords: deduped,
@@ -604,8 +633,25 @@ final class TranscriberSession {
                 // Full active utterance fits in the short chunk: progressive refinement in place!
                 let dedupedTokens = stripCommittedOverlapTokens(tailTokens)
                 guard !dedupedTokens.isEmpty else { return }
-                let timed = Self.synthesizeTimedWords(tokens: dedupedTokens, startSec: startSec, endSec: sliceEndSec)
-                let lockCount = min(confirmedWordCount, Self.longestCommonNormalizedPrefix(lastLongWords, timed))
+                var timed = Self.synthesizeTimedWords(
+                    tokens: dedupedTokens,
+                    startSec: startSec,
+                    endSec: sliceEndSec,
+                    speakerId: lastSpeakerId
+                )
+                let commonPrefix = Self.longestCommonNormalizedPrefix(lastLongWords, timed)
+                if commonPrefix > 0 {
+                    for i in 0..<commonPrefix {
+                        let w = timed[i]
+                        timed[i] = TimedWord(
+                            text: w.text,
+                            start: w.start,
+                            end: w.end,
+                            speakerId: lastLongWords[i].speakerId
+                        )
+                    }
+                }
+                let lockCount = min(confirmedWordCount, commonPrefix)
                 emitSubtitle(
                     confirmedWords: Array(timed[0..<lockCount]),
                     liveWords: Array(timed[lockCount...]),
@@ -620,7 +666,8 @@ final class TranscriberSession {
                     longWords: lastLongWords,
                     tailTokens: tailTokens,
                     tailStartSec: sliceStartSec,
-                    tailEndSec: sliceEndSec
+                    tailEndSec: sliceEndSec,
+                    defaultSpeakerId: lastSpeakerId
                 )
                 guard !merged.isEmpty else { return }
                 let lockCount = min(confirmedWordCount, merged.count)
@@ -652,8 +699,9 @@ final class TranscriberSession {
         do {
             let (_, rawWords, wallMs) = try transcribeLong(slice, startSec: startSec)
             lastActivityTime = DispatchTime.now()
-            let words = stripCommittedOverlap(rawWords)
-            if !words.isEmpty {
+            let deduped = stripCommittedOverlap(rawWords)
+            if !deduped.isEmpty {
+                let words = diarizeWords(deduped, audio: slice, windowStartSec: startSec)
                 emitSubtitle(
                     confirmedWords: words,
                     liveWords: [],
@@ -669,6 +717,69 @@ final class TranscriberSession {
         }
 
         resetWindow(incrementId: true, resetTimeline: false)
+    }
+
+    // MARK: - Speaker diarization (long-context refining pass)
+
+    private static let minDiarizationSamples = 7200 // 0.45 s at 16 kHz
+
+    private static func endsSentence(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'”’)]"))
+        guard let last = trimmed.last else { return false }
+        return ".?!。？！".contains(last)
+    }
+
+    private func diarizeWords(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> [TimedWord] {
+        guard let ds = diarizerSession, !words.isEmpty else { return words }
+
+        // Partition words into candidate speaker turns:
+        // split where pause gap >= 0.30 s OR right after sentence-ending punctuation (. ? !)
+        // when the preceding turn duration is >= 0.55 s.
+        var turns: [Range<Int>] = []
+        var turnStart = 0
+        for i in 1..<words.count {
+            let gap = words[i].start - words[i - 1].end
+            let turnDuration = words[i - 1].end - words[turnStart].start
+            if gap >= 0.30 || (Self.endsSentence(words[i - 1].text) && turnDuration >= 0.55) {
+                turns.append(turnStart..<i)
+                turnStart = i
+            }
+        }
+        turns.append(turnStart..<words.count)
+
+        let rate = max(0.25, effectivePlaybackRate)
+        var currentSpeakerId = lastSpeakerId
+        var stamped: [TimedWord] = []
+        stamped.reserveCapacity(words.count)
+
+        for range in turns {
+            let turnStartSec = words[range.lowerBound].start
+            let turnEndSec = words[range.upperBound - 1].end
+            let relStartSec = (turnStartSec - windowStartSec) / rate
+            let relEndSec = (turnEndSec - windowStartSec) / rate
+            let sampleStart = max(0, min(audio.count, Int(relStartSec * Double(Self.sampleRate))))
+            let sampleEnd = max(sampleStart, min(audio.count, Int(relEndSec * Double(Self.sampleRate))))
+            let sampleCount = sampleEnd - sampleStart
+
+            let speakerId: Int
+            if sampleCount >= Self.minDiarizationSamples {
+                speakerId = audio.withUnsafeBufferPointer { buf -> Int in
+                    guard let base = buf.baseAddress else { return currentSpeakerId }
+                    return Int(rtsubs_diarizer_identify(ds, base.advanced(by: sampleStart), sampleCount, nil))
+                }
+                currentSpeakerId = speakerId
+            } else {
+                speakerId = currentSpeakerId
+            }
+
+            for idx in range {
+                let w = words[idx]
+                stamped.append(TimedWord(text: w.text, start: w.start, end: w.end, speakerId: speakerId))
+            }
+        }
+
+        lastSpeakerId = currentSpeakerId
+        return stamped
     }
 
     // MARK: - Classic streaming merge & agreement helpers
@@ -701,10 +812,16 @@ final class TranscriberSession {
         longWords: [TimedWord],
         tailTokens: [String],
         tailStartSec: Double,
-        tailEndSec: Double
+        tailEndSec: Double,
+        defaultSpeakerId: Int = 0
     ) -> [TimedWord] {
         guard !longWords.isEmpty else {
-            return synthesizeTimedWords(tokens: tailTokens, startSec: tailStartSec, endSec: tailEndSec)
+            return synthesizeTimedWords(
+                tokens: tailTokens,
+                startSec: tailStartSec,
+                endSec: tailEndSec,
+                speakerId: defaultSpeakerId
+            )
         }
 
         let normLong = longWords.map { normalizeWord($0.text) }
@@ -747,7 +864,8 @@ final class TranscriberSession {
             let freshTimed = synthesizeTimedWords(
                 tokens: freshTokens,
                 startSec: min(freshStartSec, tailEndSec),
-                endSec: tailEndSec
+                endSec: tailEndSec,
+                speakerId: defaultSpeakerId
             )
             return prefix + freshTimed
         }
@@ -764,7 +882,8 @@ final class TranscriberSession {
                     let freshTimed = synthesizeTimedWords(
                         tokens: freshTokens,
                         startSec: min(prefix.last!.end, tailEndSec),
-                        endSec: tailEndSec
+                        endSec: tailEndSec,
+                        speakerId: defaultSpeakerId
                     )
                     return prefix + freshTimed
                 }
@@ -773,7 +892,12 @@ final class TranscriberSession {
 
         // Timestamp-based fallback: keep longWords ending before tailStartSec, append tailTokens
         let cutoff = longWords.filter { $0.end <= tailStartSec + 0.15 }
-        let appended = synthesizeTimedWords(tokens: tailTokens, startSec: tailStartSec, endSec: tailEndSec)
+        let appended = synthesizeTimedWords(
+            tokens: tailTokens,
+            startSec: tailStartSec,
+            endSec: tailEndSec,
+            speakerId: defaultSpeakerId
+        )
         return cutoff + appended
     }
 
@@ -828,22 +952,22 @@ final class TranscriberSession {
         return tokens
     }
 
-    static func synthesizeTimedWords(from text: String, startSec: Double, endSec: Double) -> [TimedWord] {
+    static func synthesizeTimedWords(from text: String, startSec: Double, endSec: Double, speakerId: Int = 0) -> [TimedWord] {
         let tokens = tokenizeWords(text)
         if tokens.isEmpty {
-            return text.isEmpty ? [] : [TimedWord(text: text, start: roundMs(startSec), end: roundMs(max(startSec + 0.1, endSec)))]
+            return text.isEmpty ? [] : [TimedWord(text: text, start: roundMs(startSec), end: roundMs(max(startSec + 0.1, endSec)), speakerId: speakerId)]
         }
-        return synthesizeTimedWords(tokens: tokens, startSec: startSec, endSec: endSec)
+        return synthesizeTimedWords(tokens: tokens, startSec: startSec, endSec: endSec, speakerId: speakerId)
     }
 
-    static func synthesizeTimedWords(tokens: [String], startSec: Double, endSec: Double) -> [TimedWord] {
+    static func synthesizeTimedWords(tokens: [String], startSec: Double, endSec: Double, speakerId: Int = 0) -> [TimedWord] {
         guard !tokens.isEmpty else { return [] }
         let dur = max(0.1, endSec - startSec)
         let step = dur / Double(tokens.count)
         return tokens.enumerated().map { idx, tok in
             let s = roundMs(startSec + Double(idx) * step)
             let e = roundMs(startSec + Double(idx + 1) * step)
-            return TimedWord(text: tok, start: s, end: max(s + 0.01, e))
+            return TimedWord(text: tok, start: s, end: max(s + 0.01, e), speakerId: speakerId)
         }
     }
 
@@ -886,13 +1010,14 @@ final class TranscriberSession {
         let fullText = [confirmedText, liveText].filter { !$0.isEmpty }.joined(separator: sep)
         guard !fullText.isEmpty else { return }
 
-        let signature = "\(utteranceId)|\(isFinal)|\(confirmedText)|\(liveText)"
+        let speakerId = allWords.last?.speakerId ?? 0
+        let speakerSig = allWords.map { String($0.speakerId) }.joined(separator: ",")
+        let signature = "\(utteranceId)|\(tier)|\(isFinal)|\(speakerId)|\(speakerSig)|\(confirmedText)|\(liveText)"
         if !isFinal && signature == lastEmittedSignature { return }
         lastEmittedSignature = signature
 
         let startSec = allWords.first?.start ?? sampleToTimeSec(windowStartSample)
         let endSec = allWords.last?.end ?? (startSec + audioSec * effectivePlaybackRate)
-        let speakerId = allWords.first?.speakerId ?? 0
 
         var payload: [String: Any] = [
             "type": "subtitle",
@@ -909,7 +1034,7 @@ final class TranscriberSession {
             "audioSec": (audioSec * 100).rounded() / 100,
         ]
 
-        if isFinal {
+        if isFinal || tier == "long" {
             payload["words"] = allWords.map { w -> [String: Any] in
                 [
                     "text": w.text,
@@ -946,6 +1071,10 @@ final class TranscriberSession {
             playbackRate = 1.0
             isPaused = false
             isMuted = false
+            lastSpeakerId = 0
+            if let ds = diarizerSession {
+                rtsubs_diarizer_session_reset(ds)
+            }
             resetAdaptiveVad()
         }
     }
