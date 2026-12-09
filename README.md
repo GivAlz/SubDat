@@ -17,7 +17,9 @@ No cloud API keys, no audio leaves your machine, and the Chrome extension automa
 - **Optional off-script noise filtering:** Enable or disable **Filter off-script noise** (`scriptFilter`) in the popup to drop cross-script hallucinations and pure punctuation artifacts when a specific language is selected.
 - **Adaptive noise-floor VAD:** A 50-frame rolling 20th-percentile energy tracker adapts automatically to music, dialogue, and ambient background noise without clipping quiet speech.
 - **Broadcast 2-line × 42-char rolling subtitles + `.srt` export:** The fullscreen-safe Shadow DOM overlay formats live and committed speech into broadcast-style 2-line × 42-character cues and exports clean `.srt` (plus plain `.txt`) transcripts from the popup.
-- **Video time sync & instant IndexedDB cached replay:** Automatically tracks playback time, speed, pause, and seeks on **Netflix**, **YouTube**, and any **HTML5 `<video>`** element. Committed cues are cached locally in IndexedDB per `(title, language)`; seeking back or rewatching replays cached subtitles at 0 ms latency while muting redundant ASR inference.
+- **Video time sync & instant IndexedDB cached replay:** Automatically tracks playback time, speed, pause, and seeks on **Netflix**, **Disney+**, **Prime Video**, **YouTube**, and any **HTML5 `<video>`** element. Committed cues are cached locally in IndexedDB per `(title, language)`; seeking back or rewatching replays cached subtitles at 0 ms latency while muting redundant ASR inference.
+- **Offline cached playback & `.srt` import:** Rewatch previously transcribed videos with **Play Cached Subtitles (Offline)** — no local ASR server needed — or import any `.srt` file directly into the per-title IndexedDB cache.
+- **Optional Muted Lookahead (Studio Delay) mode:** Repurposes the active tab as a muted, shrunk (`160×90`) low-bitrate lead tab transcribing ~10 s ahead in **Studio Long-Chunk Mode**, while a foreground viewer tab renders 100% finalized, zero-jitter subtitles from IndexedDB.
 - **Local speaker diarization (WeSpeaker CAM++):** Partitions turns on pauses and sentence boundaries, clusters speakers locally per session (preserving learned speaker centroids across seeks), and renders distinct **speaker colors** and `- ` **dialogue dashes** on rapid speaker turns in both the live overlay and `.srt` export.
 
 ---
@@ -110,6 +112,20 @@ Server options:
 - **Filter off-script noise:** Optional toggle (enabled by default) that filters out cross-script hallucination tokens and pure punctuation noise whenever a specific language (other than `auto`) is selected.
 - **Verbose server diagnostics (`--verbose` / `-v`):** Logs per-pass timing, `model=nano|2b`, speaker similarity, script-filter drops, and text previews to `stderr`.
 
+### Offline Cached Playback & `.srt` Import
+
+- **Offline replay:** Whenever cached subtitles exist for the active video and selected language (Netflix, Disney+, Prime Video, YouTube, or any HTML5 `<video>`), the popup surfaces **Play Cached Subtitles (Offline)**. Clicking it injects the overlay directly in cache-only mode with zero audio capture and no local ASR server required.
+- **`.srt` import & export:** Click **Import .srt** in the Session Transcript card to load an external `.srt` file directly into IndexedDB for the current video and language (supporting multi-speaker `- ` dialogue lines), or **Save .srt** to export your session transcript.
+
+### Optional Muted Lookahead (Studio Delay) Mode
+
+For maximum subtitle accuracy with zero live-edge jitter, check **Lookahead delay (~10 s) — clean long chunks** in the popup before clicking **Start Studio Lookahead**:
+
+1. **Muted low-bitrate lead tab:** Your current tab becomes the muted lead tab (`tabCapture` without speaker passthrough). RTSubs shrinks its `<video>` to `160×90` (`opacity: 0.01`, keeping playback active) so ABR players (Netflix, Disney+, Prime Video, YouTube) drop to the lowest video bitrate while sending full audio into the local ASR server in **Studio Long-Chunk Mode** (`studioMode: true`, `studioChunkSec: 10`).
+2. **Foreground viewer tab:** RTSubs opens the same URL in a foreground viewer tab, holds it paused while displaying live warm-up progress (`Buffering studio lookahead (4 / 10 s)...`), and automatically resumes playback once the 10 s cushion is built — rendering 100% definitive, zero-jitter cached subtitles as studio chunks finalize.
+3. **Sync, seeks & language re-sync:** Pausing or drifting throttles the lead tab automatically (`+4 s` / `+12 s` hysteresis); seeking to an already-cached timestamp plays immediately while seeking ahead re-buffers cleanly. If you change the player's audio language after starting, click **Re-sync lead tab (language)** in the popup to reload and re-align the lead tab.
+4. **Trade-offs & permissions:** Adds a ~10 s warm-up on start and uncached seeks, and uses a second concurrent playback stream on services like Netflix/Disney+. Major streaming sites are pre-authorized; other websites request a one-time site permission on click.
+
 ---
 
 ## Supported Languages
@@ -127,7 +143,7 @@ Both native servers expose the exact same local API on `127.0.0.1:8765`:
 - `WS /ws`:
   - **Client → Server (Binary):** 16 kHz mono signed 16-bit little-endian PCM (`s16le`)
   - **Client → Server (Text JSON):**
-    - `{"type":"config","language":"auto","mode":"clean","qualityMode":"nano"|"hybrid"|"2b","scriptFilter":true,"stepMs":300,"longStepMs":1200,"tailWindowSec":3.5,"silenceCommitMs":650,"maxWindowSec":22,"silenceThreshold":0.008}`
+    - `{"type":"config","language":"auto","mode":"clean","qualityMode":"nano"|"hybrid"|"2b","scriptFilter":true,"studioMode":false,"studioChunkSec":10,"stepMs":300,"longStepMs":1200,"tailWindowSec":3.5,"silenceCommitMs":650,"maxWindowSec":22,"silenceThreshold":0.008}`
     - `{"type":"mediaSync","currentTime":124.5,"playbackRate":1.0,"paused":false}` — anchor subtitle timestamps to video media time
     - `{"type":"seek","currentTime":42.0}` — reset active audio window on seek while preserving learned speaker centroids
     - `{"type":"muteAsr","muted":true}` — pause/resume ASR inference during cached IndexedDB replay

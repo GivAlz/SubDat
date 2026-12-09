@@ -24,6 +24,7 @@
   const MIN_SENTENCE_BREAK_CHARS = 26;
   const MAX_ANNOUNCED_IDS = 120;
   const MEDIA_SYNC_THROTTLE_MS = 1000;
+  const VIEWER_SYNC_THROTTLE_MS = 500;
   const CACHE_EVAL_THROTTLE_MS = 120;
   const VIDEO_WATCHDOG_MS = 1000;
   const MUTATION_DEBOUNCE_MS = 250;
@@ -63,6 +64,12 @@
     mediaKey: null,
     lastUrl: window.location.href,
     cacheOnly: false,
+    lookaheadViewer: false,
+    lookaheadBuffering: false,
+    lookaheadLeadTime: null,
+    lookaheadDelaySec: 10,
+    lookaheadTargetTime: null,
+    lookaheadInitialSeekDone: false,
     usingCache: false,
     cachedCues: [],
     coveredRanges: [],
@@ -85,13 +92,24 @@
   let mutationTimer = null;
   let watchdogTimer = null;
   let lastMediaSyncAt = 0;
+  let lastViewerSyncAt = 0;
   let lastCacheEvalAt = 0;
+  let suppressNextSeekEvent = false;
 
   async function sendRuntimeMessage(message) {
     try {
       await chrome.runtime.sendMessage(message);
     } catch {
       // Ignore when service worker is unavailable or restarting
+    }
+  }
+
+  async function safePlayVideo(video) {
+    if (!video || !video.isConnected) return;
+    try {
+      await video.play();
+    } catch {
+      // Ignore autoplay restrictions or interrupted play calls
     }
   }
 
@@ -289,7 +307,7 @@
   }
 
   function sendMediaSync(video, force = false) {
-    if (!video || !video.isConnected) return;
+    if (!video || !video.isConnected || state.lookaheadViewer) return;
     const now = performance.now();
     if (!force && now - lastMediaSyncAt < MEDIA_SYNC_THROTTLE_MS) return;
     lastMediaSyncAt = now;
@@ -306,6 +324,56 @@
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       duration
     });
+  }
+
+  function sendViewerSync(video, { force = false, seeked = false } = {}) {
+    if (!video || !video.isConnected || !state.lookaheadViewer) return;
+    const now = performance.now();
+    if (!force && !seeked && now - lastViewerSyncAt < VIEWER_SYNC_THROTTLE_MS) return;
+    lastViewerSyncAt = now;
+
+    const mediaKey = deriveMediaKey(window.location.href, true);
+    state.mediaKey = mediaKey;
+    const duration = Number.isFinite(video.duration) ? video.duration : null;
+
+    sendRuntimeMessage({
+      type: 'VIEWER_SYNC',
+      mediaKey,
+      currentTime: Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0,
+      paused: Boolean(video.paused),
+      playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
+      duration,
+      seeked: Boolean(seeked)
+    });
+  }
+
+  function applyLookaheadPlaybackControl(video, readyToPlay = false) {
+    if (!state.lookaheadViewer || !video || !video.isConnected) return;
+
+    if (
+      state.lookaheadTargetTime !== null &&
+      !state.lookaheadInitialSeekDone &&
+      video.readyState >= 1
+    ) {
+      const target = Math.max(0, state.lookaheadTargetTime);
+      state.lookaheadInitialSeekDone = true;
+      if (Math.abs((video.currentTime || 0) - target) > 1.0) {
+        suppressNextSeekEvent = true;
+        try {
+          video.currentTime = target;
+        } catch {
+          suppressNextSeekEvent = false;
+        }
+      }
+    }
+
+    if (state.lookaheadBuffering) {
+      if (!video.paused) {
+        video.pause();
+      }
+    } else if (readyToPlay && video.paused) {
+      safePlayVideo(video);
+    }
   }
 
   function setUsingCache(nextUsingCache, video) {
@@ -332,7 +400,7 @@
   }
 
   function evaluateCachePlayback(video, force = false) {
-    if (state.cacheOnly) {
+    if (state.cacheOnly || state.lookaheadViewer) {
       if (!video || !video.isConnected) {
         if (state.cachedDisplaySegments.length > 0 || state.cachedRenderKey) {
           state.cachedDisplaySegments = [];
@@ -414,7 +482,7 @@
     state.replayableRanges = [];
     state.cachedDisplaySegments = [];
     state.cachedRenderKey = '';
-    if (state.usingCache && !state.cacheOnly) {
+    if (state.usingCache && !state.cacheOnly && !state.lookaheadViewer) {
       state.usingCache = false;
       sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: false });
     }
@@ -428,6 +496,7 @@
       boundVideo.removeEventListener('ratechange', videoEventHandlers.onRateChange);
       boundVideo.removeEventListener('timeupdate', videoEventHandlers.onTimeUpdate);
       boundVideo.removeEventListener('loadedmetadata', videoEventHandlers.onLoadedMetadata);
+      boundVideo.removeEventListener('canplay', videoEventHandlers.onCanPlay);
     }
     boundVideo = null;
     videoEventHandlers = null;
@@ -442,6 +511,14 @@
     const handlers = {
       onPlay: () => {
         if (!state.visible || boundVideo !== video) return;
+        if (state.lookaheadViewer) {
+          if (state.lookaheadBuffering && !video.paused) {
+            video.pause();
+          }
+          sendViewerSync(video, { force: true, seeked: false });
+          evaluateCachePlayback(video, true);
+          return;
+        }
         sendMediaSync(video, true);
         if (state.cacheOnly || state.usingCache) {
           evaluateCachePlayback(video, true);
@@ -451,15 +528,33 @@
       },
       onPause: () => {
         if (!state.visible || boundVideo !== video) return;
+        if (state.lookaheadViewer) {
+          sendViewerSync(video, { force: true, seeked: false });
+          clearAutoClearTimer();
+          return;
+        }
         sendMediaSync(video, true);
         clearAutoClearTimer();
       },
       onRateChange: () => {
         if (!state.visible || boundVideo !== video) return;
+        if (state.lookaheadViewer) {
+          sendViewerSync(video, { force: true, seeked: false });
+          return;
+        }
         sendMediaSync(video, true);
       },
       onSeeked: () => {
         if (!state.visible || boundVideo !== video) return;
+        if (state.lookaheadViewer) {
+          state.cachedRenderKey = '';
+          const wasProgrammatic = suppressNextSeekEvent;
+          suppressNextSeekEvent = false;
+          sendViewerSync(video, { force: true, seeked: !wasProgrammatic });
+          evaluateCachePlayback(video, true);
+          scheduleRender();
+          return;
+        }
         state.finals = [];
         state.live = null;
         state.lastRenderedSpeakerId = null;
@@ -479,6 +574,14 @@
       },
       onTimeUpdate: () => {
         if (!state.visible || boundVideo !== video) return;
+        if (state.lookaheadViewer) {
+          if (state.lookaheadBuffering && !video.paused) {
+            video.pause();
+          }
+          sendViewerSync(video, { force: false, seeked: false });
+          evaluateCachePlayback(video, false);
+          return;
+        }
         if (!video.paused) {
           sendMediaSync(video, false);
         }
@@ -486,7 +589,21 @@
       },
       onLoadedMetadata: () => {
         if (!state.visible || boundVideo !== video) return;
+        if (state.lookaheadViewer) {
+          applyLookaheadPlaybackControl(video, false);
+          sendViewerSync(video, { force: true, seeked: false });
+          evaluateCachePlayback(video, true);
+          return;
+        }
         checkVideoAttachment();
+      },
+      onCanPlay: () => {
+        if (!state.visible || boundVideo !== video) return;
+        if (state.lookaheadViewer) {
+          applyLookaheadPlaybackControl(video, false);
+          sendViewerSync(video, { force: true, seeked: false });
+          evaluateCachePlayback(video, true);
+        }
       }
     };
 
@@ -497,8 +614,14 @@
     video.addEventListener('ratechange', handlers.onRateChange);
     video.addEventListener('timeupdate', handlers.onTimeUpdate);
     video.addEventListener('loadedmetadata', handlers.onLoadedMetadata);
+    video.addEventListener('canplay', handlers.onCanPlay);
 
-    sendMediaSync(video, true);
+    if (state.lookaheadViewer) {
+      applyLookaheadPlaybackControl(video, false);
+      sendViewerSync(video, { force: true, seeked: false });
+    } else {
+      sendMediaSync(video, true);
+    }
     evaluateCachePlayback(video, true);
   }
 
@@ -515,14 +638,16 @@
         detachVideo();
         resetMediaCacheState();
         state.mediaKey = null;
-        sendRuntimeMessage({
-          type: 'MEDIA_SYNC',
-          mediaKey: null,
-          currentTime: null,
-          paused: true,
-          playbackRate: 1,
-          duration: null
-        });
+        if (!state.lookaheadViewer) {
+          sendRuntimeMessage({
+            type: 'MEDIA_SYNC',
+            mediaKey: null,
+            currentTime: null,
+            paused: true,
+            playbackRate: 1,
+            duration: null
+          });
+        }
       }
       return;
     }
@@ -550,8 +675,14 @@
       state.lastRenderedSpeakerId = null;
       clearAutoClearTimer();
       state.mediaKey = nextMediaKey;
-      sendMediaSync(activeVideo, true);
+      if (state.lookaheadViewer) {
+        sendViewerSync(activeVideo, { force: true, seeked: false });
+      } else {
+        sendMediaSync(activeVideo, true);
+      }
       scheduleRender();
+    } else if (state.lookaheadViewer) {
+      applyLookaheadPlaybackControl(activeVideo, false);
     }
   }
 
@@ -940,7 +1071,7 @@
   function computeDisplayLines() {
     let segments;
 
-    if (state.cacheOnly || state.usingCache) {
+    if (state.cacheOnly || state.lookaheadViewer || state.usingCache) {
       segments = state.cachedDisplaySegments;
     } else {
       const now = Date.now();
@@ -1328,12 +1459,12 @@
 
   function resetAutoClearTimer() {
     clearAutoClearTimer();
-    if (state.cacheOnly || state.usingCache || (boundVideo && boundVideo.paused)) {
+    if (state.cacheOnly || state.lookaheadViewer || state.usingCache || (boundVideo && boundVideo.paused)) {
       return;
     }
     state.autoClearTimer = setTimeout(() => {
       state.autoClearTimer = null;
-      if (state.cacheOnly || state.usingCache || (boundVideo && boundVideo.paused)) return;
+      if (state.cacheOnly || state.lookaheadViewer || state.usingCache || (boundVideo && boundVideo.paused)) return;
       if (state.finals.length > 0 || state.live !== null) {
         state.finals = [];
         state.live = null;
@@ -1394,12 +1525,18 @@
     dot.classList.remove('is-warn', 'is-error');
     if (state.status === 'error') {
       dot.classList.add('is-error');
-    } else if (state.status === 'connecting' || state.status === 'reconnecting') {
+    } else if (
+      state.status === 'connecting' ||
+      state.status === 'reconnecting' ||
+      (state.lookaheadViewer && state.lookaheadBuffering)
+    ) {
       dot.classList.add('is-warn');
     }
 
     const labelParts = ['RTSubs'];
-    if (state.cacheOnly) {
+    if (state.lookaheadViewer) {
+      labelParts.push('Studio Lookahead');
+    } else if (state.cacheOnly) {
       labelParts.push('Cached');
     } else {
       if (state.backendLabel) labelParts.push(state.backendLabel);
@@ -1407,17 +1544,19 @@
     }
     statusBadgeEl.textContent = labelParts.join(' · ');
     latencyEl.textContent =
-      !state.cacheOnly && !state.usingCache && state.latencyMs != null
+      !state.cacheOnly && !state.lookaheadViewer && !state.usingCache && state.latencyMs != null
         ? `${Math.round(state.latencyMs)} ms`
         : '';
 
     flushAnnouncements();
 
+    const isLookaheadBuffering = state.lookaheadViewer && state.lookaheadBuffering;
     const { visibleLines } = computeDisplayLines();
     const hasSubtitles = visibleLines.length > 0;
 
     const showInitialWaitingState =
       !state.cacheOnly &&
+      !state.lookaheadViewer &&
       !state.usingCache &&
       !hasSubtitles &&
       (!state.hasReceivedSubtitle ||
@@ -1426,19 +1565,37 @@
 
     containerEl.classList.toggle(
       'show-toolbar',
-      state.status === 'error' || showInitialWaitingState
+      state.status === 'error' || isLookaheadBuffering || showInitialWaitingState
     );
 
     linesEl.textContent = '';
     linesEl.classList.toggle(
       'has-captions',
-      hasSubtitles && !(state.status === 'error' && state.statusMessage)
+      hasSubtitles && !isLookaheadBuffering && !(state.status === 'error' && state.statusMessage)
     );
 
     if (state.status === 'error' && state.statusMessage) {
       const span = document.createElement('span');
       span.className = 'line-status is-error';
       span.textContent = state.statusMessage;
+      linesEl.appendChild(span);
+      return;
+    }
+
+    if (isLookaheadBuffering) {
+      const delaySec = Math.max(1, Math.round(state.lookaheadDelaySec || 10));
+      const viewerTime =
+        boundVideo && Number.isFinite(boundVideo.currentTime)
+          ? boundVideo.currentTime
+          : (Number.isFinite(state.lookaheadTargetTime) ? state.lookaheadTargetTime : 0);
+      const rawAhead =
+        state.lookaheadLeadTime != null && Number.isFinite(state.lookaheadLeadTime)
+          ? Math.max(0, Math.min(delaySec, state.lookaheadLeadTime - viewerTime))
+          : 0;
+      const shownAhead = Math.min(delaySec, Math.floor(rawAhead));
+      const span = document.createElement('span');
+      span.className = 'line-status';
+      span.textContent = `Buffering studio lookahead (${shownAhead} / ${delaySec} s)...`;
       linesEl.appendChild(span);
       return;
     }
@@ -1522,12 +1679,33 @@
       if (message.settings) {
         normalizeSettings(message.settings);
       }
+      if (typeof message.lookaheadViewer === 'boolean') {
+        state.lookaheadViewer = message.lookaheadViewer;
+      } else if (message.status === 'listening') {
+        state.lookaheadViewer = false;
+      }
       if (typeof message.cacheOnly === 'boolean') {
         state.cacheOnly = message.cacheOnly;
-      } else if (message.status === 'listening') {
+      } else if (message.status === 'listening' || state.lookaheadViewer) {
         state.cacheOnly = false;
       }
-      if (state.cacheOnly) {
+      if (state.lookaheadViewer) {
+        state.usingCache = true;
+        state.backendLabel = '';
+        state.hasReceivedSubtitle = true;
+        state.finals = [];
+        state.live = null;
+        clearAutoClearTimer();
+        if (Number.isFinite(Number(message.lookaheadDelaySec))) {
+          state.lookaheadDelaySec = Math.max(5, Math.min(20, Number(message.lookaheadDelaySec)));
+        }
+        if (typeof message.buffering === 'boolean') {
+          state.lookaheadBuffering = message.buffering;
+        }
+        if (Number.isFinite(Number(message.initialTime)) && !state.lookaheadInitialSeekDone) {
+          state.lookaheadTargetTime = Math.max(0, Number(message.initialTime));
+        }
+      } else if (state.cacheOnly) {
         state.usingCache = true;
         state.backendLabel = '';
         state.hasReceivedSubtitle = true;
@@ -1537,11 +1715,43 @@
       }
       if (message.status) {
         state.status = message.status;
-        if (message.status === 'listening' && !state.cacheOnly) {
+        if (message.status === 'listening' && !state.cacheOnly && !state.lookaheadViewer) {
           state.hasReceivedSubtitle = false;
         }
       }
       startVideoMonitoring();
+      if (state.lookaheadViewer && boundVideo && boundVideo.isConnected) {
+        applyLookaheadPlaybackControl(boundVideo, !state.lookaheadBuffering);
+      }
+      scheduleRender();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === 'LOOKAHEAD_PROGRESS') {
+      state.visible = true;
+      state.lookaheadViewer = true;
+      state.cacheOnly = false;
+      state.usingCache = true;
+      state.hasReceivedSubtitle = true;
+      if (typeof message.buffering === 'boolean') {
+        state.lookaheadBuffering = message.buffering;
+      }
+      if (Number.isFinite(Number(message.leadTime))) {
+        state.lookaheadLeadTime = Math.max(0, Number(message.leadTime));
+      }
+      if (Number.isFinite(Number(message.delaySec))) {
+        state.lookaheadDelaySec = Math.max(5, Math.min(20, Number(message.delaySec)));
+      }
+      if (Number.isFinite(Number(message.seekTo))) {
+        state.lookaheadTargetTime = Math.max(0, Number(message.seekTo));
+        state.lookaheadInitialSeekDone = false;
+      }
+      startVideoMonitoring();
+      if (boundVideo && boundVideo.isConnected) {
+        applyLookaheadPlaybackControl(boundVideo, Boolean(message.readyToPlay));
+        evaluateCachePlayback(boundVideo, true);
+      }
       scheduleRender();
       sendResponse({ ok: true });
       return;
@@ -1551,7 +1761,7 @@
       state.visible = true;
       state.status = message.status || state.status;
       state.statusMessage = message.message || '';
-      if (message.backendInfo?.backend) {
+      if (!state.lookaheadViewer && message.backendInfo?.backend) {
         state.backendLabel = `${message.backendInfo.backend} (${message.backendInfo.engine || 'local'})`;
       }
       startVideoMonitoring();
@@ -1564,14 +1774,18 @@
       if (typeof message.cacheOnly === 'boolean') {
         state.cacheOnly = message.cacheOnly;
       }
-      if (!state.cacheOnly && message.mediaKey && state.mediaKey && message.mediaKey !== state.mediaKey) {
+      if (typeof message.lookaheadViewer === 'boolean') {
+        state.lookaheadViewer = message.lookaheadViewer;
+      }
+      const isStaticCacheMode = state.cacheOnly || state.lookaheadViewer;
+      if (!isStaticCacheMode && message.mediaKey && state.mediaKey && message.mediaKey !== state.mediaKey) {
         sendResponse({ ok: true });
         return;
       }
-      if (message.mediaKey && (!state.mediaKey || state.cacheOnly)) {
+      if (message.mediaKey && (!state.mediaKey || isStaticCacheMode)) {
         state.mediaKey = message.mediaKey;
       }
-      if (state.cacheOnly) {
+      if (isStaticCacheMode) {
         state.visible = true;
         state.usingCache = true;
         state.backendLabel = '';
@@ -1587,7 +1801,7 @@
       state.cachedRenderKey = '';
       if (boundVideo && boundVideo.isConnected) {
         evaluateCachePlayback(boundVideo, true);
-      } else if (!state.cacheOnly && state.usingCache) {
+      } else if (!isStaticCacheMode && state.usingCache) {
         setUsingCache(false, null);
       }
       scheduleRender();
@@ -1598,7 +1812,7 @@
     if (message.type === 'CACHE_UPDATED') {
       state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
       state.coveredRanges = cloneRanges(message.coveredRanges);
-      if ((state.cacheOnly || state.usingCache) && boundVideo && boundVideo.isConnected) {
+      if ((state.cacheOnly || state.lookaheadViewer || state.usingCache) && boundVideo && boundVideo.isConnected) {
         evaluateCachePlayback(boundVideo, true);
       }
       sendResponse({ ok: true });
@@ -1606,7 +1820,7 @@
     }
 
     if (message.type === 'SUBTITLE_UPDATE' && message.subtitle) {
-      if (state.cacheOnly || state.usingCache) {
+      if (state.cacheOnly || state.lookaheadViewer || state.usingCache) {
         sendResponse({ ok: true });
         return;
       }
@@ -1671,6 +1885,12 @@
     if (message.type === 'OVERLAY_HIDE') {
       state.visible = false;
       state.cacheOnly = false;
+      state.lookaheadViewer = false;
+      state.lookaheadBuffering = false;
+      state.lookaheadLeadTime = null;
+      state.lookaheadTargetTime = null;
+      state.lookaheadInitialSeekDone = false;
+      suppressNextSeekEvent = false;
       state.usingCache = false;
       state.backendLabel = '';
       state.hasReceivedSubtitle = false;

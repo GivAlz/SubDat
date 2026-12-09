@@ -10,6 +10,7 @@
 let activeStream = null;
 let audioContext = null;
 let sourceNode = null;
+let silentSinkNode = null;
 let workletNode = null;
 let ws = null;
 let reconnectTimer = null;
@@ -66,7 +67,9 @@ function sendConfigToServer() {
     silenceCommitMs: Number(currentConfig.silenceCommitMs) || 650,
     maxWindowSec: Number(currentConfig.maxWindowSec) || 22,
     silenceThreshold: Number(currentConfig.silenceThreshold) || 0.008,
-    scriptFilter: currentConfig.scriptFilter !== false
+    scriptFilter: currentConfig.scriptFilter !== false,
+    studioMode: Boolean(currentConfig.studioMode),
+    studioChunkSec: Number(currentConfig.studioChunkSec) || 10
   }));
 }
 
@@ -238,6 +241,15 @@ async function stopCaptureInternal(notifyEnded = false) {
     workletNode = null;
   }
 
+  if (silentSinkNode) {
+    try {
+      silentSinkNode.disconnect();
+    } catch {
+      // Ignore
+    }
+    silentSinkNode = null;
+  }
+
   if (sourceNode) {
     try {
       sourceNode.disconnect();
@@ -276,12 +288,16 @@ async function stopCaptureInternal(notifyEnded = false) {
   }
 }
 
-async function startCapture({ streamId, tabId, config }) {
+async function startCapture({ streamId, tabId, config, passthroughAudio = true }) {
   await stopCaptureInternal(false);
 
   intentionalStop = false;
   currentTabId = tabId;
   currentConfig = { ...config };
+  const shouldPassthrough =
+    passthroughAudio !== undefined
+      ? Boolean(passthroughAudio)
+      : config?.passthroughAudio !== false;
 
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -308,8 +324,16 @@ async function startCapture({ streamId, tabId, config }) {
   }
 
   sourceNode = audioContext.createMediaStreamSource(stream);
-  // Keep tab audio audible to the user — tabCapture mutes the tab unless routed back!
-  sourceNode.connect(audioContext.destination);
+  if (shouldPassthrough) {
+    // Keep tab audio audible to the user — tabCapture mutes the tab unless routed back!
+    sourceNode.connect(audioContext.destination);
+  } else {
+    // Lookahead lead tab: mute to speakers while keeping the Web Audio graph actively pulled.
+    silentSinkNode = audioContext.createGain();
+    silentSinkNode.gain.value = 0;
+    sourceNode.connect(silentSinkNode);
+    silentSinkNode.connect(audioContext.destination);
+  }
 
   await audioContext.audioWorklet.addModule(chrome.runtime.getURL('offscreen/pcm-worklet.js'));
   workletNode = new AudioWorkletNode(audioContext, 'pcm-downsampler-processor', {

@@ -21,6 +21,9 @@ const DEFAULT_SETTINGS = {
   language: 'auto',
   mode: 'clean',
   qualityMode: 'nano',
+  studioMode: false,
+  lookaheadEnabled: false,
+  lookaheadDelaySec: 10,
   stepMs: 250,
   longStepMs: 1200,
   tailWindowSec: 3.5,
@@ -36,11 +39,20 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_SESSION = {
   captureState: 'idle', // 'idle' | 'starting' | 'capturing' | 'stopping'
-  captureMode: 'live', // 'live' | 'cache-only'
+  captureMode: 'live', // 'live' | 'cache-only' | 'lookahead'
   activeTabId: null,
   activeTabTitle: '',
   activeMediaKey: null,
   activeMediaTime: null,
+  leadTabId: null,
+  viewerTabId: null,
+  leadTime: null,
+  viewerTime: null,
+  leadPaused: false,
+  viewerPaused: false,
+  lookaheadBuffering: false,
+  lookaheadDelaySec: 10,
+  lookaheadUrl: '',
   usingCache: false,
   cachedCueCount: 0,
   wsState: 'disconnected',
@@ -70,6 +82,9 @@ async function updateBadge(captureState, wsState, captureMode = 'live') {
       } else if (wsState === 'error' || wsState === 'reconnecting') {
         await chrome.action.setBadgeText({ text: '!' });
         await chrome.action.setBadgeBackgroundColor({ color: '#D97706' });
+      } else if (captureMode === 'lookahead') {
+        await chrome.action.setBadgeText({ text: '10S' });
+        await chrome.action.setBadgeBackgroundColor({ color: '#0F766E' });
       } else {
         await chrome.action.setBadgeText({ text: 'LIVE' });
         await chrome.action.setBadgeBackgroundColor({ color: '#0F766E' });
@@ -144,6 +159,75 @@ async function broadcastToExtensionViews(message) {
   }
 }
 
+function clampLookaheadDelay(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 10;
+  return Math.max(5, Math.min(20, Math.round(num)));
+}
+
+function buildOffscreenConfig(settings, forceStudio = false) {
+  const studioChunkSec = clampLookaheadDelay(settings?.lookaheadDelaySec);
+  return {
+    ...settings,
+    studioMode: forceStudio ? true : Boolean(settings?.studioMode),
+    studioChunkSec
+  };
+}
+
+function isTimeCoveredInRanges(t, ranges, tolerance = 0.25) {
+  if (!Number.isFinite(t) || !Array.isArray(ranges) || ranges.length === 0) return false;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const r = ranges[i];
+    if (!Array.isArray(r) || r.length < 2) continue;
+    if (t >= r[0] - tolerance && t <= r[1] + tolerance) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 12000) {
+  try {
+    const existing = await chrome.tabs.get(tabId);
+    if (existing?.status === 'complete') {
+      return { ok: true, removed: false };
+    }
+  } catch {
+    return { ok: false, removed: true };
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve(result);
+    };
+
+    const onUpdated = (updatedTabId, changeInfo) => {
+      if (updatedTabId === tabId && changeInfo.status === 'complete') {
+        finish({ ok: true, removed: false });
+      }
+    };
+
+    const onRemoved = (removedTabId) => {
+      if (removedTabId === tabId) {
+        finish({ ok: false, removed: true });
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish({ ok: true, removed: false, timedOut: true });
+    }, timeoutMs);
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+  });
+}
+
 async function startCapture({ tabId, tabTitle, streamId }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
@@ -179,7 +263,8 @@ async function startCapture({ tabId, tabTitle, streamId }) {
       type: 'OFFSCREEN_START',
       streamId,
       tabId,
-      config: settings
+      passthroughAudio: true,
+      config: buildOffscreenConfig(settings, false)
     });
 
     if (!offscreenResp?.ok) {
@@ -199,7 +284,8 @@ async function startCapture({ tabId, tabTitle, streamId }) {
       type: 'OVERLAY_CONFIG',
       settings,
       status: 'listening',
-      cacheOnly: false
+      cacheOnly: false,
+      lookaheadViewer: false
     });
 
     return { ok: true };
@@ -213,6 +299,14 @@ async function startCapture({ tabId, tabTitle, streamId }) {
       activeTabTitle: '',
       activeMediaKey: null,
       activeMediaTime: null,
+      leadTabId: null,
+      viewerTabId: null,
+      leadTime: null,
+      viewerTime: null,
+      leadPaused: false,
+      viewerPaused: false,
+      lookaheadBuffering: false,
+      lookaheadUrl: '',
       usingCache: false,
       cachedCueCount: 0,
       wsState: 'disconnected',
@@ -221,6 +315,378 @@ async function startCapture({ tabId, tabTitle, streamId }) {
     await updateBadge('idle', 'disconnected', 'live');
     return { ok: false, error: message };
   }
+}
+
+async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, streamId }) {
+  const session = await getSession();
+  if (session.captureState === 'starting' || session.captureState === 'stopping') {
+    return { ok: false, error: 'Capture transition already in progress.' };
+  }
+
+  if (session.captureState === 'capturing') {
+    await stopCapture();
+  }
+
+  const settings = await getSettings();
+  const delaySec = clampLookaheadDelay(settings.lookaheadDelaySec);
+  const startTime = Number.isFinite(Number(initialTime)) ? Math.max(0, Number(initialTime)) : 0;
+  const normalizedMediaKey =
+    typeof mediaKey === 'string' && mediaKey.trim() ? mediaKey.trim() : null;
+
+  await chrome.storage.session.set({
+    captureState: 'starting',
+    captureMode: 'lookahead',
+    activeTabId: tabId,
+    activeTabTitle: tabTitle || '',
+    activeMediaKey: normalizedMediaKey,
+    activeMediaTime: startTime,
+    leadTabId: tabId,
+    viewerTabId: null,
+    leadTime: startTime,
+    viewerTime: startTime,
+    leadPaused: false,
+    viewerPaused: true,
+    lookaheadBuffering: true,
+    lookaheadDelaySec: delaySec,
+    lookaheadUrl: tabUrl || '',
+    usingCache: true,
+    cachedCueCount: 0,
+    lastError: '',
+    wsState: 'connecting',
+    lastSubtitle: null
+  });
+  await updateBadge('starting', 'connecting', 'lookahead');
+
+  let createdViewerTabId = null;
+
+  try {
+    // Hide any previously attached overlay on the lead tab so it doesn't compete with lead sync
+    await sendToTab(tabId, { type: 'OVERLAY_HIDE' });
+
+    await ensureOffscreenDocument();
+
+    const offscreenResp = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'OFFSCREEN_START',
+      streamId,
+      tabId,
+      passthroughAudio: false,
+      config: buildOffscreenConfig(settings, true)
+    });
+
+    if (!offscreenResp?.ok) {
+      throw new Error(offscreenResp?.error || 'Offscreen audio capture failed to start.');
+    }
+
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content/lookahead-lead.js']
+    });
+
+    await sendToTab(tabId, {
+      type: 'LEAD_CONTROL',
+      action: 'init',
+      leadDelaySec: delaySec,
+      initialTime: startTime,
+      autoPlay: true
+    });
+
+    await sendToOffscreen({
+      type: 'OFFSCREEN_MEDIA_SYNC',
+      currentTime: startTime,
+      paused: false,
+      playbackRate: 1,
+      duration: null
+    });
+
+    const leadTab = await chrome.tabs.get(tabId);
+    const targetUrl = tabUrl || leadTab.url;
+    if (!targetUrl) {
+      throw new Error('Could not determine the tab URL for the Lookahead viewer tab.');
+    }
+
+    const viewerTab = await chrome.tabs.create({
+      url: targetUrl,
+      windowId: leadTab.windowId,
+      index: leadTab.index + 1,
+      active: true
+    });
+    createdViewerTabId = viewerTab.id;
+
+    await chrome.storage.session.set({
+      activeTabId: createdViewerTabId,
+      viewerTabId: createdViewerTabId,
+      lookaheadUrl: targetUrl
+    });
+
+    const loadResult = await waitForTabComplete(createdViewerTabId, 12000);
+    if (loadResult.removed) {
+      throw new Error('Lookahead viewer tab was closed before it finished loading.');
+    }
+
+    const latestSession = await getSession();
+    if (
+      latestSession.captureState !== 'starting' ||
+      latestSession.leadTabId !== tabId ||
+      latestSession.viewerTabId !== createdViewerTabId
+    ) {
+      return { ok: false, error: 'Lookahead startup was cancelled.' };
+    }
+
+    await chrome.scripting.executeScript({
+      target: { tabId: createdViewerTabId },
+      files: ['content/overlay.js']
+    });
+
+    const latestAfterInject = await getSession();
+    const resolvedMediaKey = latestAfterInject.activeMediaKey || normalizedMediaKey;
+    const initialCache = resolvedMediaKey
+      ? await getTitleCache(resolvedMediaKey, settings.language)
+      : null;
+    const alreadyCovered = Boolean(
+      initialCache &&
+      initialCache.cues.length > 0 &&
+      isTimeCoveredInRanges(startTime, initialCache.coveredRanges, 0.25)
+    );
+    const currentLeadTime = Number.isFinite(latestAfterInject.leadTime)
+      ? latestAfterInject.leadTime
+      : startTime;
+    const cushionReady = alreadyCovered || currentLeadTime - startTime >= delaySec;
+
+    await chrome.storage.session.set({
+      captureState: 'capturing',
+      captureMode: 'lookahead',
+      activeTabId: createdViewerTabId,
+      activeTabTitle: tabTitle || viewerTab.title || '',
+      activeMediaKey: resolvedMediaKey,
+      activeMediaTime: currentLeadTime,
+      leadTabId: tabId,
+      viewerTabId: createdViewerTabId,
+      leadTime: currentLeadTime,
+      viewerTime: startTime,
+      viewerPaused: !cushionReady,
+      lookaheadBuffering: !cushionReady,
+      lookaheadDelaySec: delaySec,
+      lookaheadUrl: targetUrl,
+      usingCache: true,
+      cachedCueCount: initialCache ? initialCache.cues.length : 0,
+      transcript: initialCache ? initialCache.cues.slice(-MAX_TRANSCRIPT_ITEMS) : [],
+      lastError: ''
+    });
+
+    await updateBadge('capturing', latestAfterInject.wsState || 'connecting', 'lookahead');
+
+    await sendToTab(createdViewerTabId, {
+      type: 'OVERLAY_CONFIG',
+      settings,
+      status: latestAfterInject.wsState === 'error' ? 'error' : 'ready',
+      cacheOnly: false,
+      lookaheadViewer: true,
+      lookaheadDelaySec: delaySec,
+      buffering: !cushionReady,
+      initialTime: startTime
+    });
+
+    if (initialCache) {
+      await sendToTab(createdViewerTabId, {
+        type: 'CACHE_LOADED',
+        mediaKey: resolvedMediaKey,
+        language: settings.language,
+        cues: initialCache.cues,
+        coveredRanges: initialCache.coveredRanges,
+        cacheOnly: false,
+        lookaheadViewer: true
+      });
+    }
+
+    await sendToTab(createdViewerTabId, {
+      type: 'LOOKAHEAD_PROGRESS',
+      buffering: !cushionReady,
+      leadTime: currentLeadTime,
+      viewerTime: startTime,
+      delaySec,
+      readyToPlay: cushionReady,
+      seekTo: startTime
+    });
+
+    return { ok: true, leadTabId: tabId, viewerTabId: createdViewerTabId };
+  } catch (err) {
+    const message = err?.message || String(err);
+    await sendToTab(tabId, { type: 'LEAD_CONTROL', action: 'restore' });
+    if (createdViewerTabId != null) {
+      await sendToTab(createdViewerTabId, { type: 'OVERLAY_HIDE' });
+    }
+    await closeOffscreenDocument();
+    await chrome.storage.session.set({
+      captureState: 'idle',
+      captureMode: 'live',
+      activeTabId: null,
+      activeTabTitle: '',
+      activeMediaKey: null,
+      activeMediaTime: null,
+      leadTabId: null,
+      viewerTabId: null,
+      leadTime: null,
+      viewerTime: null,
+      leadPaused: false,
+      viewerPaused: false,
+      lookaheadBuffering: false,
+      lookaheadUrl: '',
+      usingCache: false,
+      cachedCueCount: 0,
+      wsState: 'disconnected',
+      lastError: message
+    });
+    await updateBadge('idle', 'disconnected', 'live');
+    return { ok: false, error: message };
+  }
+}
+
+async function coordinateLookahead(session) {
+  if (
+    !session ||
+    session.captureMode !== 'lookahead' ||
+    session.captureState !== 'capturing' ||
+    session.leadTabId == null ||
+    session.viewerTabId == null
+  ) {
+    return;
+  }
+
+  const delaySec = clampLookaheadDelay(session.lookaheadDelaySec);
+  const leadTime = Number.isFinite(session.leadTime) ? session.leadTime : null;
+  const viewerTime = Number.isFinite(session.viewerTime) ? session.viewerTime : null;
+  if (leadTime === null || viewerTime === null) return;
+
+  const cushion = leadTime - viewerTime;
+
+  if (session.lookaheadBuffering) {
+    if (cushion >= delaySec) {
+      await chrome.storage.session.set({
+        lookaheadBuffering: false,
+        viewerPaused: false
+      });
+      await sendToTab(session.viewerTabId, {
+        type: 'LOOKAHEAD_PROGRESS',
+        buffering: false,
+        leadTime,
+        viewerTime,
+        delaySec,
+        readyToPlay: true
+      });
+      await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+    } else {
+      if (session.leadPaused) {
+        await sendToTab(session.leadTabId, { type: 'LEAD_CONTROL', action: 'play' });
+        await chrome.storage.session.set({ leadPaused: false });
+      }
+      await sendToTab(session.viewerTabId, {
+        type: 'LOOKAHEAD_PROGRESS',
+        buffering: true,
+        leadTime,
+        viewerTime,
+        delaySec,
+        readyToPlay: false
+      });
+    }
+    return;
+  }
+
+  if (session.viewerPaused) {
+    if (cushion >= delaySec + 4 && !session.leadPaused) {
+      await sendToTab(session.leadTabId, { type: 'LEAD_CONTROL', action: 'pause' });
+      await chrome.storage.session.set({ leadPaused: true });
+    }
+    return;
+  }
+
+  // Viewer is actively playing: throttle lead tab so it stays inside a healthy cushion band
+  if (cushion > delaySec + 12 && !session.leadPaused) {
+    await sendToTab(session.leadTabId, { type: 'LEAD_CONTROL', action: 'pause' });
+    await chrome.storage.session.set({ leadPaused: true });
+  } else if (cushion < delaySec + 4 && session.leadPaused) {
+    await sendToTab(session.leadTabId, { type: 'LEAD_CONTROL', action: 'play' });
+    await chrome.storage.session.set({ leadPaused: false });
+  }
+}
+
+async function resyncLeadTab() {
+  const session = await getSession();
+  if (
+    session.captureState !== 'capturing' ||
+    session.captureMode !== 'lookahead' ||
+    session.leadTabId == null
+  ) {
+    return { ok: false, error: 'Lookahead mode is not currently active.' };
+  }
+
+  const leadTabId = session.leadTabId;
+  const viewerTabId = session.viewerTabId;
+  const delaySec = clampLookaheadDelay(session.lookaheadDelaySec);
+  const targetTime = Number.isFinite(session.viewerTime) ? Math.max(0, session.viewerTime) : 0;
+
+  await chrome.storage.session.set({
+    lookaheadBuffering: true,
+    leadTime: targetTime,
+    leadPaused: false,
+    viewerPaused: true,
+    lastSubtitle: null,
+    lastError: ''
+  });
+
+  if (viewerTabId != null) {
+    await sendToTab(viewerTabId, {
+      type: 'LOOKAHEAD_PROGRESS',
+      buffering: true,
+      leadTime: targetTime,
+      viewerTime: targetTime,
+      delaySec,
+      readyToPlay: false
+    });
+  }
+  await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+
+  await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+  await sendToOffscreen({ type: 'OFFSCREEN_SEEK', currentTime: targetTime });
+
+  await chrome.tabs.reload(leadTabId);
+  const loadResult = await waitForTabComplete(leadTabId, 12000);
+  if (loadResult.removed) {
+    return { ok: false, error: 'Lead tab was closed during re-sync.' };
+  }
+
+  const latestSession = await getSession();
+  if (
+    latestSession.captureState !== 'capturing' ||
+    latestSession.captureMode !== 'lookahead' ||
+    latestSession.leadTabId !== leadTabId
+  ) {
+    return { ok: false, error: 'Lookahead session ended during re-sync.' };
+  }
+
+  await chrome.scripting.executeScript({
+    target: { tabId: leadTabId },
+    files: ['content/lookahead-lead.js']
+  });
+
+  await sendToTab(leadTabId, {
+    type: 'LEAD_CONTROL',
+    action: 'init',
+    leadDelaySec: delaySec,
+    initialTime: targetTime,
+    autoPlay: true
+  });
+
+  await sendToOffscreen({
+    type: 'OFFSCREEN_MEDIA_SYNC',
+    currentTime: targetTime,
+    paused: false,
+    playbackRate: 1,
+    duration: null
+  });
+
+  await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+  return { ok: true };
 }
 
 async function startCacheOnly({ tabId, tabTitle, mediaKey }) {
@@ -280,14 +746,17 @@ async function startCacheOnly({ tabId, tabTitle, mediaKey }) {
   return { ok: true, cueCount: cache.cues.length };
 }
 
-async function stopCapture() {
+async function stopCapture({ closedTabId = null } = {}) {
   const session = await getSession();
   if (session.captureState === 'idle' || session.captureState === 'stopping') {
     return { ok: true };
   }
 
   const prevTabId = session.activeTabId;
+  const leadTabId = session.leadTabId;
+  const viewerTabId = session.viewerTabId;
   const wasCacheOnly = session.captureMode === 'cache-only';
+  const wasLookahead = session.captureMode === 'lookahead';
   await chrome.storage.session.set({ captureState: 'stopping' });
 
   try {
@@ -299,7 +768,33 @@ async function stopCapture() {
       }
       await closeOffscreenDocument();
     }
-    if (prevTabId != null) {
+
+    if (wasLookahead) {
+      if (viewerTabId != null && viewerTabId !== closedTabId) {
+        await sendToTab(viewerTabId, { type: 'OVERLAY_HIDE' });
+      }
+      if (leadTabId != null && leadTabId !== closedTabId) {
+        await sendToTab(leadTabId, { type: 'LEAD_CONTROL', action: 'restore' });
+      }
+
+      // If user clicked Stop while watching on viewerTabId, close the background lead tab
+      // so they are not left with duplicate tabs; otherwise keep leadTabId restored.
+      if (
+        closedTabId == null &&
+        leadTabId != null &&
+        viewerTabId != null &&
+        leadTabId !== viewerTabId
+      ) {
+        try {
+          const viewerTab = await chrome.tabs.get(viewerTabId);
+          if (viewerTab?.active) {
+            await chrome.tabs.remove(leadTabId);
+          }
+        } catch {
+          // Viewer tab may already be gone; leave lead tab restored
+        }
+      }
+    } else if (prevTabId != null && prevTabId !== closedTabId) {
       await sendToTab(prevTabId, { type: 'OVERLAY_HIDE' });
     }
   } finally {
@@ -308,6 +803,14 @@ async function stopCapture() {
       captureMode: 'live',
       activeTabId: null,
       activeTabTitle: '',
+      leadTabId: null,
+      viewerTabId: null,
+      leadTime: null,
+      viewerTime: null,
+      leadPaused: false,
+      viewerPaused: false,
+      lookaheadBuffering: false,
+      lookaheadUrl: '',
       usingCache: false,
       wsState: 'disconnected',
       audioRms: 0
@@ -321,8 +824,17 @@ async function stopCapture() {
 
 async function handleAsrEvent(tabId, payload) {
   const session = await getSession();
-  const isActive = session.captureState === 'capturing' || session.captureState === 'stopping';
-  if (!isActive || session.activeTabId !== tabId) return;
+  const isLookahead = session.captureMode === 'lookahead';
+  const isActive =
+    session.captureState === 'capturing' ||
+    session.captureState === 'stopping' ||
+    (isLookahead && session.captureState === 'starting');
+  const matchesTab = isLookahead
+    ? session.leadTabId === tabId
+    : session.activeTabId === tabId;
+  if (!isActive || !matchesTab) return;
+
+  const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
 
   if (payload.type === 'ready') {
     const backendInfo = {
@@ -334,8 +846,8 @@ async function handleAsrEvent(tabId, payload) {
       qualityMode: payload.qualityMode || null
     };
     await chrome.storage.session.set({ backendInfo, lastError: '' });
-    if (session.captureState === 'capturing') {
-      await sendToTab(tabId, { type: 'OVERLAY_STATUS', status: 'ready', backendInfo });
+    if (session.captureState === 'capturing' && overlayTabId != null) {
+      await sendToTab(overlayTabId, { type: 'OVERLAY_STATUS', status: 'ready', backendInfo });
     }
     await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
     return;
@@ -344,18 +856,18 @@ async function handleAsrEvent(tabId, payload) {
   if (payload.type === 'error') {
     const errText = payload.message || 'ASR backend error';
     await chrome.storage.session.set({ lastError: errText });
-    if (session.captureState === 'capturing') {
-      await sendToTab(tabId, { type: 'OVERLAY_STATUS', status: 'error', message: errText });
+    if (session.captureState === 'capturing' && overlayTabId != null) {
+      await sendToTab(overlayTabId, { type: 'OVERLAY_STATUS', status: 'error', message: errText });
     }
     await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
     return;
   }
 
   if (payload.type === 'subtitle') {
-    if (session.usingCache) return;
+    if (!isLookahead && session.usingCache) return;
 
     const isFinal = Boolean(payload.isFinal);
-    if (session.captureState === 'stopping' && !isFinal) return;
+    if ((session.captureState === 'stopping' || isLookahead) && !isFinal) return;
 
     const rawConfirmed = typeof payload.confirmedText === 'string' ? payload.confirmedText : null;
     const rawLive = typeof payload.liveText === 'string' ? payload.liveText : null;
@@ -394,7 +906,7 @@ async function handleAsrEvent(tabId, payload) {
     let updatedCache = null;
 
     if (subtitle.isFinal) {
-      if (session.activeMediaKey && !session.usingCache) {
+      if (session.activeMediaKey && (isLookahead || !session.usingCache)) {
         const settings = await getSettings();
         updatedCache = await upsertCue(
           session.activeMediaKey,
@@ -420,10 +932,12 @@ async function handleAsrEvent(tabId, payload) {
     }
 
     await chrome.storage.session.set(nextState);
-    if (session.captureState === 'capturing') {
-      await sendToTab(tabId, { type: 'SUBTITLE_UPDATE', subtitle });
+    if (session.captureState === 'capturing' && overlayTabId != null) {
+      if (!isLookahead) {
+        await sendToTab(overlayTabId, { type: 'SUBTITLE_UPDATE', subtitle });
+      }
       if (updatedCache) {
-        await sendToTab(tabId, {
+        await sendToTab(overlayTabId, {
           type: 'CACHE_UPDATED',
           cues: updatedCache.cues,
           coveredRanges: updatedCache.coveredRanges
@@ -450,8 +964,13 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 
 chrome.tabs.onRemoved.addListener(async (closedTabId) => {
   const session = await getSession();
-  if (session.activeTabId === closedTabId && session.captureState !== 'idle') {
-    await stopCapture();
+  if (session.captureState === 'idle') return;
+  const isTrackedTab =
+    session.activeTabId === closedTabId ||
+    session.leadTabId === closedTabId ||
+    session.viewerTabId === closedTabId;
+  if (isTrackedTab) {
+    await stopCapture({ closedTabId });
   }
 });
 
@@ -470,6 +989,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'START_CAPTURE': {
           const result = await startCapture(message);
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+          sendResponse(result);
+          break;
+        }
+
+        case 'START_LOOKAHEAD': {
+          const result = await startLookahead(message);
+          await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+          sendResponse(result);
+          break;
+        }
+
+        case 'RESYNC_LEAD_TAB': {
+          const result = await resyncLeadTab();
           sendResponse(result);
           break;
         }
@@ -551,13 +1083,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               session.captureState === 'capturing' &&
               session.captureMode === 'cache-only' &&
               session.activeTabId === targetTabId;
+            const isLookaheadViewer =
+              session.captureState === 'capturing' &&
+              session.captureMode === 'lookahead' &&
+              session.viewerTabId === targetTabId;
             await sendToTab(targetTabId, {
               type: 'CACHE_LOADED',
               mediaKey,
               language: record.language,
               cues: record.cues,
               coveredRanges: record.coveredRanges,
-              ...(isCacheOnly ? { cacheOnly: true } : {})
+              ...(isCacheOnly ? { cacheOnly: true } : {}),
+              ...(isLookaheadViewer ? { lookaheadViewer: true } : {})
             });
           }
 
@@ -589,17 +1126,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const session = await getSession();
           if (session.captureState === 'capturing') {
             const isCacheOnly = session.captureMode === 'cache-only';
+            const isLookahead = session.captureMode === 'lookahead';
+            const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
+
             if (!isCacheOnly) {
               await sendToOffscreen({
                 type: 'OFFSCREEN_UPDATE_CONFIG',
-                config: updated
+                config: buildOffscreenConfig(updated, isLookahead)
               });
             }
-            if (session.activeTabId != null) {
-              await sendToTab(session.activeTabId, {
+            if (overlayTabId != null) {
+              await sendToTab(overlayTabId, {
                 type: 'OVERLAY_CONFIG',
                 settings: updated,
-                ...(isCacheOnly ? { cacheOnly: true } : {})
+                ...(isCacheOnly ? { cacheOnly: true } : {}),
+                ...(isLookahead ? { lookaheadViewer: true } : {})
               });
             }
 
@@ -608,18 +1149,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await chrome.storage.session.set({
                 transcript: cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
                 cachedCueCount: cache.cues.length,
-                usingCache: isCacheOnly,
+                usingCache: isCacheOnly || isLookahead,
                 lastSubtitle: null
               });
-              if (session.activeTabId != null) {
-                await sendToTab(session.activeTabId, { type: 'OVERLAY_CLEAR' });
-                await sendToTab(session.activeTabId, {
+              if (overlayTabId != null) {
+                await sendToTab(overlayTabId, { type: 'OVERLAY_CLEAR' });
+                await sendToTab(overlayTabId, {
                   type: 'CACHE_LOADED',
                   mediaKey: session.activeMediaKey,
                   language: updated.language,
                   cues: cache.cues,
                   coveredRanges: cache.coveredRanges,
-                  ...(isCacheOnly ? { cacheOnly: true } : {})
+                  ...(isCacheOnly ? { cacheOnly: true } : {}),
+                  ...(isLookahead ? { lookaheadViewer: true } : {})
                 });
               }
               if (!isCacheOnly) {
@@ -630,6 +1172,225 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
           }
           sendResponse({ ok: true, settings: updated });
+          break;
+        }
+
+        case 'LEAD_MEDIA_SYNC': {
+          const session = await getSession();
+          const isLookaheadActive =
+            session.captureMode === 'lookahead' &&
+            (session.captureState === 'capturing' || session.captureState === 'starting');
+          if (!isLookaheadActive || !sender.tab || sender.tab.id !== session.leadTabId) {
+            sendResponse({ ok: true });
+            break;
+          }
+
+          const rawTime = Number(message.currentTime);
+          const leadTime = Number.isFinite(rawTime) ? Math.max(0, rawTime) : null;
+          const leadPaused = Boolean(message.paused);
+          const rawRate = Number(message.playbackRate);
+          const playbackRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
+          const incomingMediaKey =
+            typeof message.mediaKey === 'string' && message.mediaKey.trim()
+              ? message.mediaKey.trim()
+              : null;
+
+          const prevLeadTime = session.leadTime;
+          const resolvedMediaKey = session.activeMediaKey || incomingMediaKey;
+          const sessionPatch = {
+            leadTime,
+            leadPaused,
+            activeMediaTime: leadTime
+          };
+
+          if (incomingMediaKey && !session.activeMediaKey) {
+            sessionPatch.activeMediaKey = incomingMediaKey;
+            const settings = await getSettings();
+            const cache = await getTitleCache(incomingMediaKey, settings.language);
+            sessionPatch.cachedCueCount = cache.cues.length;
+            sessionPatch.transcript = cache.cues.slice(-MAX_TRANSCRIPT_ITEMS);
+            if (session.viewerTabId != null) {
+              await sendToTab(session.viewerTabId, {
+                type: 'CACHE_LOADED',
+                mediaKey: incomingMediaKey,
+                language: settings.language,
+                cues: cache.cues,
+                coveredRanges: cache.coveredRanges,
+                lookaheadViewer: true
+              });
+            }
+          }
+
+          await chrome.storage.session.set(sessionPatch);
+
+          if (
+            resolvedMediaKey &&
+            !leadPaused &&
+            session.wsState === 'connected' &&
+            typeof prevLeadTime === 'number' &&
+            leadTime !== null
+          ) {
+            const dt = leadTime - prevLeadTime;
+            if (dt >= 0.25 && dt <= 3.5) {
+              const settings = await getSettings();
+              const updatedCache = await markCoveredSpan(
+                resolvedMediaKey,
+                settings.language,
+                session.activeTabTitle,
+                prevLeadTime,
+                leadTime
+              );
+              if (session.viewerTabId != null && session.captureState === 'capturing') {
+                await sendToTab(session.viewerTabId, {
+                  type: 'CACHE_UPDATED',
+                  cues: updatedCache.cues,
+                  coveredRanges: updatedCache.coveredRanges
+                });
+              }
+            }
+          }
+
+          if (leadTime !== null) {
+            await sendToOffscreen({
+              type: 'OFFSCREEN_MEDIA_SYNC',
+              currentTime: leadTime,
+              paused: leadPaused,
+              playbackRate,
+              duration: message.duration ?? null
+            });
+          }
+
+          if (session.captureState === 'capturing') {
+            await coordinateLookahead({ ...session, ...sessionPatch });
+          }
+
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'VIEWER_SYNC': {
+          const session = await getSession();
+          if (
+            session.captureMode !== 'lookahead' ||
+            session.captureState !== 'capturing' ||
+            !sender.tab ||
+            sender.tab.id !== session.viewerTabId
+          ) {
+            sendResponse({ ok: true });
+            break;
+          }
+
+          const rawTime = Number(message.currentTime);
+          const viewerTime = Number.isFinite(rawTime) ? Math.max(0, rawTime) : null;
+          const viewerPaused = Boolean(message.paused);
+          const seeked = Boolean(message.seeked);
+          const incomingMediaKey =
+            typeof message.mediaKey === 'string' && message.mediaKey.trim()
+              ? message.mediaKey.trim()
+              : null;
+          const resolvedMediaKey = session.activeMediaKey || incomingMediaKey;
+          const delaySec = clampLookaheadDelay(session.lookaheadDelaySec);
+
+          if (incomingMediaKey && !session.activeMediaKey) {
+            const settings = await getSettings();
+            const cache = await getTitleCache(incomingMediaKey, settings.language);
+            await chrome.storage.session.set({
+              activeMediaKey: incomingMediaKey,
+              cachedCueCount: cache.cues.length,
+              transcript: cache.cues.slice(-MAX_TRANSCRIPT_ITEMS)
+            });
+            await sendToTab(session.viewerTabId, {
+              type: 'CACHE_LOADED',
+              mediaKey: incomingMediaKey,
+              language: settings.language,
+              cues: cache.cues,
+              coveredRanges: cache.coveredRanges,
+              lookaheadViewer: true
+            });
+          }
+
+          if (seeked && viewerTime !== null) {
+            const settings = await getSettings();
+            const cache = resolvedMediaKey
+              ? await getTitleCache(resolvedMediaKey, settings.language)
+              : null;
+            const isCovered = Boolean(
+              cache &&
+              cache.cues.length > 0 &&
+              isTimeCoveredInRanges(viewerTime, cache.coveredRanges, 0.25)
+            );
+            const currentLeadTime = Number.isFinite(session.leadTime) ? session.leadTime : 0;
+            const hasCushionAhead = currentLeadTime >= viewerTime + delaySec;
+
+            if (isCovered || hasCushionAhead) {
+              const patch = {
+                viewerTime,
+                viewerPaused,
+                lookaheadBuffering: false
+              };
+              await chrome.storage.session.set(patch);
+              await sendToTab(session.viewerTabId, {
+                type: 'LOOKAHEAD_PROGRESS',
+                buffering: false,
+                leadTime: currentLeadTime,
+                viewerTime,
+                delaySec,
+                readyToPlay: true
+              });
+              // If lead tab is behind the seeked position, advance it quietly in the background
+              if (currentLeadTime < viewerTime && session.leadTabId != null) {
+                await sendToOffscreen({ type: 'OFFSCREEN_SEEK', currentTime: viewerTime });
+                await sendToTab(session.leadTabId, {
+                  type: 'LEAD_CONTROL',
+                  action: 'seek',
+                  time: viewerTime,
+                  autoPlay: true
+                });
+                await chrome.storage.session.set({ leadTime: viewerTime, leadPaused: false });
+              } else {
+                await coordinateLookahead({ ...session, ...patch });
+              }
+            } else {
+              // Uncached target: pause viewer, seek lead tab + ASR, wait for cushion
+              await chrome.storage.session.set({
+                viewerTime,
+                viewerPaused: true,
+                leadTime: viewerTime,
+                leadPaused: false,
+                lookaheadBuffering: true,
+                lastSubtitle: null
+              });
+              await sendToTab(session.viewerTabId, {
+                type: 'LOOKAHEAD_PROGRESS',
+                buffering: true,
+                leadTime: viewerTime,
+                viewerTime,
+                delaySec,
+                readyToPlay: false
+              });
+              await sendToOffscreen({ type: 'OFFSCREEN_SEEK', currentTime: viewerTime });
+              if (session.leadTabId != null) {
+                await sendToTab(session.leadTabId, {
+                  type: 'LEAD_CONTROL',
+                  action: 'seek',
+                  time: viewerTime,
+                  autoPlay: true
+                });
+              }
+              await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+            }
+
+            sendResponse({ ok: true });
+            break;
+          }
+
+          const patch = {
+            viewerTime,
+            viewerPaused
+          };
+          await chrome.storage.session.set(patch);
+          await coordinateLookahead({ ...session, ...patch });
+          sendResponse({ ok: true });
           break;
         }
 
@@ -800,22 +1561,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             await clearTitleCache(targetMediaKey, settings.language);
           }
           const isCacheOnly = session.captureState === 'capturing' && session.captureMode === 'cache-only';
+          const isLookahead = session.captureState === 'capturing' && session.captureMode === 'lookahead';
+          const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
           await chrome.storage.session.set({
             transcript: [],
             lastSubtitle: null,
             cachedCueCount: 0,
-            usingCache: isCacheOnly
+            usingCache: isCacheOnly || isLookahead
           });
-          if (session.activeTabId != null) {
-            await sendToTab(session.activeTabId, {
+          if (overlayTabId != null) {
+            await sendToTab(overlayTabId, {
               type: 'CACHE_LOADED',
               mediaKey: targetMediaKey,
               language: settings.language,
               cues: [],
               coveredRanges: [],
-              ...(isCacheOnly ? { cacheOnly: true } : {})
+              ...(isCacheOnly ? { cacheOnly: true } : {}),
+              ...(isLookahead ? { lookaheadViewer: true } : {})
             });
-            await sendToTab(session.activeTabId, { type: 'OVERLAY_CLEAR' });
+            await sendToTab(overlayTabId, { type: 'OVERLAY_CLEAR' });
           }
           if (session.captureState === 'capturing' && !isCacheOnly) {
             await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
@@ -828,8 +1592,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'CLEAR_TRANSCRIPT': {
           await chrome.storage.session.set({ transcript: [], lastSubtitle: null });
           const session = await getSession();
-          if (session.activeTabId != null) {
-            await sendToTab(session.activeTabId, { type: 'OVERLAY_CLEAR' });
+          const overlayTabId =
+            session.captureMode === 'lookahead' ? session.viewerTabId : session.activeTabId;
+          if (overlayTabId != null) {
+            await sendToTab(overlayTabId, { type: 'OVERLAY_CLEAR' });
           }
           if (session.captureState === 'capturing' && (await hasOffscreenDocument())) {
             try {
@@ -845,7 +1611,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'OFFSCREEN_WS_STATE': {
           const session = await getSession();
-          if (session.activeTabId !== message.tabId) {
+          const isLookahead = session.captureMode === 'lookahead';
+          const matchesTab = isLookahead
+            ? session.leadTabId === message.tabId
+            : session.activeTabId === message.tabId;
+          if (!matchesTab) {
             sendResponse({ ok: true });
             break;
           }
@@ -854,11 +1624,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           else if (message.state === 'connected') patch.lastError = '';
           await chrome.storage.session.set(patch);
           await updateBadge(session.captureState, message.state, session.captureMode);
-          await sendToTab(message.tabId, {
-            type: 'OVERLAY_STATUS',
-            status: message.state,
-            message: message.error || ''
-          });
+          const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
+          if (overlayTabId != null) {
+            await sendToTab(overlayTabId, {
+              type: 'OVERLAY_STATUS',
+              status: message.state,
+              message: message.error || ''
+            });
+          }
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse({ ok: true });
           break;
@@ -885,7 +1658,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'OVERLAY_CLOSE_REQUESTED': {
           const session = await getSession();
-          if (sender.tab && sender.tab.id === session.activeTabId) {
+          if (
+            sender.tab &&
+            (sender.tab.id === session.activeTabId || sender.tab.id === session.viewerTabId)
+          ) {
             await stopCapture();
           }
           sendResponse({ ok: true });

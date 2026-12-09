@@ -26,7 +26,11 @@ const SRT_SPEAKER_SWITCH_DASH_SEC = 2.0;
 const els = {
   serverPill: document.getElementById('server-pill'),
   toggleBtn: document.getElementById('toggle-btn'),
+  resyncLeadBtn: document.getElementById('resync-lead-btn'),
   cachePlayBtn: document.getElementById('cache-play-btn'),
+  lookaheadBox: document.getElementById('lookahead-box'),
+  lookaheadToggle: document.getElementById('lookahead-toggle'),
+  lookaheadNote: document.getElementById('lookahead-note'),
   liveMeterRow: document.getElementById('live-meter-row'),
   meterFill: document.getElementById('meter-fill'),
   latencyChip: document.getElementById('latency-chip'),
@@ -65,6 +69,8 @@ let currentState = {
     tabId: null,
     tabTitle: '',
     url: '',
+    originPattern: null,
+    hasHostPermission: false,
     mediaKey: null,
     cachedCueCount: 0,
     language: null
@@ -73,6 +79,67 @@ let currentState = {
 
 function isInternalPageUrl(urlString) {
   return typeof urlString === 'string' && /^(chrome|chrome-extension|edge|about):/i.test(urlString);
+}
+
+function getOriginPattern(urlString) {
+  if (!urlString || isInternalPageUrl(urlString)) return null;
+  try {
+    const parsed = new URL(urlString);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return `${parsed.origin}/*`;
+  } catch {
+    return null;
+  }
+}
+
+function readActiveVideoSnapshotInPage() {
+  const collect = (root, results = [], depth = 0) => {
+    if (!root || depth > 8 || typeof root.querySelectorAll !== 'function') return results;
+    const direct = root.querySelectorAll('video');
+    for (let i = 0; i < direct.length; i += 1) {
+      if (direct[i] && direct[i].isConnected) results.push(direct[i]);
+    }
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i += 1) {
+      const el = all[i];
+      if (el?.shadowRoot) collect(el.shadowRoot, results, depth + 1);
+      if (el?.tagName === 'IFRAME') {
+        try {
+          if (el.contentDocument) collect(el.contentDocument, results, depth + 1);
+        } catch {
+          // Ignore cross-origin iframes
+        }
+      }
+    }
+    return results;
+  };
+
+  const videos = collect(document);
+  if (videos.length === 0) return { hasVideo: false, currentTime: 0 };
+
+  let bestPlaying = null;
+  let bestPlayingArea = -1;
+  let bestVisible = null;
+  let bestVisibleArea = 0;
+
+  for (const v of videos) {
+    const rect = v.getBoundingClientRect();
+    const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+    if (!v.paused && v.readyState >= 2) {
+      if (!bestPlaying || area > bestPlayingArea) {
+        bestPlaying = v;
+        bestPlayingArea = area;
+      }
+    }
+    if (rect.width > 0 && rect.height > 0 && area > bestVisibleArea) {
+      bestVisible = v;
+      bestVisibleArea = area;
+    }
+  }
+
+  const chosen = bestPlaying || bestVisible || videos[0];
+  const currentTime = Number.isFinite(chosen?.currentTime) ? Math.max(0, chosen.currentTime) : 0;
+  return { hasVideo: Boolean(chosen), currentTime };
 }
 
 function slugifyPart(raw) {
@@ -159,12 +226,24 @@ async function probeActiveTabCache() {
         tabId: null,
         tabTitle: '',
         url: '',
+        originPattern: null,
+        hasHostPermission: false,
         mediaKey: null,
         cachedCueCount: 0,
         language: null
       };
       renderSession();
       return currentState.probedTab;
+    }
+
+    const originPattern = getOriginPattern(tab.url);
+    let hasHostPermission = false;
+    if (originPattern) {
+      try {
+        hasHostPermission = await chrome.permissions.contains({ origins: [originPattern] });
+      } catch {
+        hasHostPermission = false;
+      }
     }
 
     const mediaInfo = await probeTabMediaInfo(tab.id);
@@ -189,6 +268,8 @@ async function probeActiveTabCache() {
       tabId: tab.id,
       tabTitle: tab.title || '',
       url: tab.url || '',
+      originPattern,
+      hasHostPermission,
       mediaKey,
       cachedCueCount,
       language: resolvedLang
@@ -319,22 +400,36 @@ function renderSession() {
 
   const isCapturing = session.captureState === 'capturing';
   const isCacheOnly = isCapturing && session.captureMode === 'cache-only';
+  const isLookahead = isCapturing && session.captureMode === 'lookahead';
   const isBusy = session.captureState === 'starting' || session.captureState === 'stopping';
+  const lookaheadSelected = Boolean(els.lookaheadToggle.checked);
   const probed = currentState.probedTab;
 
   els.toggleBtn.disabled = isBusy;
   els.toggleBtn.classList.toggle('is-stop', isCapturing);
   if (session.captureState === 'starting') {
-    els.toggleBtn.textContent = 'Starting...';
+    els.toggleBtn.textContent = session.captureMode === 'lookahead'
+      ? 'Starting Lookahead...'
+      : 'Starting...';
   } else if (session.captureState === 'stopping') {
     els.toggleBtn.textContent = 'Stopping...';
   } else if (isCacheOnly) {
     els.toggleBtn.textContent = 'Stop Cached Subtitles';
+  } else if (isLookahead) {
+    els.toggleBtn.textContent = 'Stop Studio Lookahead';
   } else if (isCapturing) {
     els.toggleBtn.textContent = 'Stop Live Subtitles';
   } else {
-    els.toggleBtn.textContent = 'Start Live Subtitles';
+    els.toggleBtn.textContent = lookaheadSelected
+      ? 'Start Studio Lookahead'
+      : 'Start Live Subtitles';
   }
+
+  els.resyncLeadBtn.hidden = !isLookahead;
+  els.resyncLeadBtn.disabled = isBusy;
+
+  els.lookaheadToggle.disabled = isCapturing || isBusy;
+  els.lookaheadNote.hidden = !(isLookahead || lookaheadSelected);
 
   const canPlayCachedOffline =
     !isCapturing && !isBusy && Boolean(probed.mediaKey) && probed.cachedCueCount > 0;
@@ -349,7 +444,13 @@ function renderSession() {
   if (isCapturing && !isCacheOnly) {
     const pct = Math.min(100, Math.round((session.audioRms || 0) * 650));
     els.meterFill.style.inlineSize = `${pct}%`;
-    if (session.usingCache) {
+    if (isLookahead) {
+      const cushion =
+        Number.isFinite(session.leadTime) && Number.isFinite(session.viewerTime)
+          ? Math.max(0, Math.round(session.leadTime - session.viewerTime))
+          : 0;
+      els.latencyChip.textContent = `+${cushion} s`;
+    } else if (session.usingCache) {
       els.latencyChip.textContent = '0 ms';
     } else if (session.lastSubtitle?.latencyMs != null) {
       els.latencyChip.textContent = `${Math.round(session.lastSubtitle.latencyMs)} ms`;
@@ -371,7 +472,11 @@ function renderSession() {
     els.mediaCacheInfo.textContent = label;
     els.mediaCacheInfo.title = label;
     els.cachedReplayPill.hidden = !(isCapturing && session.usingCache);
-    els.cachedReplayPill.textContent = isCacheOnly ? 'Offline SRT' : 'Cached replay';
+    els.cachedReplayPill.textContent = isCacheOnly
+      ? 'Offline SRT'
+      : isLookahead
+        ? 'Studio Lookahead'
+        : 'Cached replay';
   } else {
     els.mediaCacheInfo.textContent = '';
     els.mediaCacheInfo.title = '';
@@ -386,6 +491,20 @@ function renderSession() {
     const tabLabel = session.activeTabTitle ? ` "${session.activeTabTitle}"` : ' active tab';
     if (isCacheOnly) {
       els.statusBanner.textContent = `Playing cached subtitles (offline) for${tabLabel}`;
+    } else if (isLookahead) {
+      const delaySec = Math.max(1, Math.round(session.lookaheadDelaySec || 10));
+      const cushion =
+        Number.isFinite(session.leadTime) && Number.isFinite(session.viewerTime)
+          ? Math.max(0, Math.floor(session.leadTime - session.viewerTime))
+          : 0;
+      if (session.wsState === 'reconnecting') {
+        els.statusBanner.textContent = 'Reconnecting to local ASR server...';
+      } else if (session.lookaheadBuffering) {
+        els.statusBanner.textContent =
+          `Buffering studio lookahead (${Math.min(delaySec, cushion)} / ${delaySec} s)...`;
+      } else {
+        els.statusBanner.textContent = `Studio Lookahead (+${cushion} s ahead) for${tabLabel}`;
+      }
     } else if (session.wsState === 'connected') {
       els.statusBanner.textContent = `Subtitling${tabLabel}`;
     } else if (session.wsState === 'reconnecting') {
@@ -553,6 +672,8 @@ function applySettingsToForm(settings) {
   els.fontRange.value = String(settings.fontSize || 22);
   els.fontValue.textContent = `${settings.fontSize || 22} px`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
+  els.lookaheadToggle.checked = Boolean(settings.lookaheadEnabled);
+  els.lookaheadNote.hidden = !els.lookaheadToggle.checked;
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
 }
 
@@ -581,7 +702,32 @@ async function saveSetting(patch) {
 
 async function handleToggleCapture() {
   const session = currentState.session;
-  if (session?.captureState === 'capturing') {
+  const isCapturing = session?.captureState === 'capturing';
+  const useLookahead = Boolean(els.lookaheadToggle.checked);
+
+  // Per Chrome MV3 user-gesture rules, optional host permission MUST be the very first
+  // async call in the click handler (before any other await) when Lookahead needs it.
+  if (!isCapturing && useLookahead) {
+    const probedOrigin = currentState.probedTab?.originPattern;
+    if (probedOrigin && !currentState.probedTab?.hasHostPermission) {
+      try {
+        const granted = await chrome.permissions.request({ origins: [probedOrigin] });
+        if (!granted) {
+          els.errorBanner.hidden = false;
+          els.errorBanner.textContent =
+            `Site permission for ${probedOrigin} is required to run Lookahead mode on this website.`;
+          return;
+        }
+        currentState.probedTab.hasHostPermission = true;
+      } catch (err) {
+        els.errorBanner.hidden = false;
+        els.errorBanner.textContent = err?.message || String(err);
+        return;
+      }
+    }
+  }
+
+  if (isCapturing) {
     els.toggleBtn.disabled = true;
     await chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' });
     await refreshState();
@@ -591,7 +737,7 @@ async function handleToggleCapture() {
 
   els.errorBanner.hidden = true;
   els.toggleBtn.disabled = true;
-  els.toggleBtn.textContent = 'Starting...';
+  els.toggleBtn.textContent = useLookahead ? 'Starting Lookahead...' : 'Starting...';
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -600,6 +746,62 @@ async function handleToggleCapture() {
     }
     if (isInternalPageUrl(tab.url)) {
       throw new Error('Cannot capture browser internal pages. Open a normal web page with audio.');
+    }
+
+    if (useLookahead) {
+      const originPattern = getOriginPattern(tab.url);
+      if (!originPattern) {
+        throw new Error('Lookahead mode requires a standard http(s) web page.');
+      }
+      const hasPerm = await chrome.permissions.contains({ origins: [originPattern] });
+      if (!hasPerm) {
+        currentState.probedTab.originPattern = originPattern;
+        currentState.probedTab.hasHostPermission = false;
+        throw new Error(
+          `Click Start Studio Lookahead again to grant site access for ${originPattern}.`
+        );
+      }
+
+      // Acquire tabCapture streamId on the clicked tab (repurposed as the muted lead tab)
+      const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
+
+      let initialTime = 0;
+      const mediaInfo = await probeTabMediaInfo(tab.id);
+      if (mediaInfo && Number.isFinite(mediaInfo.currentTime)) {
+        initialTime = Math.max(0, mediaInfo.currentTime);
+      } else {
+        try {
+          const [execResult] = await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: readActiveVideoSnapshotInPage
+          });
+          if (Number.isFinite(execResult?.result?.currentTime)) {
+            initialTime = Math.max(0, execResult.result.currentTime);
+          }
+        } catch {
+          initialTime = 0;
+        }
+      }
+
+      const mediaKey =
+        mediaInfo?.mediaKey ||
+        currentState.probedTab.mediaKey ||
+        deriveMediaKeyFromUrl(tab.url);
+
+      const resp = await chrome.runtime.sendMessage({
+        type: 'START_LOOKAHEAD',
+        tabId: tab.id,
+        tabTitle: tab.title || '',
+        tabUrl: tab.url || '',
+        initialTime,
+        mediaKey,
+        streamId
+      });
+
+      if (!resp?.ok) {
+        throw new Error(resp?.error || 'Failed to start Lookahead mode.');
+      }
+      return;
     }
 
     // Acquire tabCapture streamId directly inside the user gesture
@@ -627,6 +829,26 @@ async function handleToggleCapture() {
   } finally {
     await refreshState();
     await probeActiveTabCache();
+  }
+}
+
+async function handleResyncLeadTab() {
+  els.errorBanner.hidden = true;
+  els.resyncLeadBtn.disabled = true;
+  const prevLabel = els.resyncLeadBtn.textContent;
+  els.resyncLeadBtn.textContent = 'Re-syncing lead tab...';
+
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: 'RESYNC_LEAD_TAB' });
+    if (!resp?.ok) {
+      throw new Error(resp?.error || 'Failed to re-sync lead tab.');
+    }
+  } catch (err) {
+    els.errorBanner.hidden = false;
+    els.errorBanner.textContent = err?.message || String(err);
+  } finally {
+    els.resyncLeadBtn.textContent = prevLabel;
+    await refreshState();
   }
 }
 
@@ -1055,6 +1277,16 @@ function buildSrtFilename(mediaKey, language) {
 function wireEvents() {
   els.toggleBtn.addEventListener('click', () => {
     handleToggleCapture();
+  });
+
+  els.resyncLeadBtn.addEventListener('click', () => {
+    handleResyncLeadTab();
+  });
+
+  els.lookaheadToggle.addEventListener('change', () => {
+    const enabled = els.lookaheadToggle.checked;
+    els.lookaheadNote.hidden = !enabled;
+    saveSetting({ lookaheadEnabled: enabled });
   });
 
   els.cachePlayBtn.addEventListener('click', () => {

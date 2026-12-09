@@ -21,6 +21,10 @@
   --danger-dark: #f87171;
   --danger-bg-light: #fef2f2;
   --danger-bg-dark: #3b1219;
+  --warn-light: #92400e;
+  --warn-dark: #fbbf24;
+  --warn-bg-light: #fffbeb;
+  --warn-bg-dark: #2c2008;
 
   --surface: var(--surface-light);
   --card: var(--card-light);
@@ -31,6 +35,8 @@
   --accent-text: var(--accent-text-light);
   --danger: var(--danger-light);
   --danger-bg: var(--danger-bg-light);
+  --warn: var(--warn-light);
+  --warn-bg: var(--warn-bg-light);
 
   @media (prefers-color-scheme: dark) {
     --surface: var(--surface-dark);
@@ -42,6 +48,8 @@
     --accent-text: var(--accent-text-dark);
     --danger: var(--danger-dark);
     --danger-bg: var(--danger-bg-dark);
+    --warn: var(--warn-dark);
+    --warn-bg: var(--warn-bg-dark);
   }
 
   @supports (color: light-dark(white, black)) {
@@ -54,6 +62,8 @@
     --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
     --danger: light-dark(var(--danger-light), var(--danger-dark));
     --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+    --warn: light-dark(var(--warn-light), var(--warn-dark));
+    --warn-bg: light-dark(var(--warn-bg-light), var(--warn-bg-dark));
   }
 
   accent-color: var(--accent);
@@ -212,6 +222,51 @@
   .primary-btn.is-stop {
     background: var(--danger);
     color: #ffffff;
+  }
+
+  .lookahead-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 9px;
+    border-radius: 9px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+
+  .lookahead-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-block-size: 28px;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .lookahead-toggle input[type="checkbox"] {
+    flex: none;
+    inline-size: 1.2em;
+    aspect-ratio: 1;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .lookahead-toggle input[type="checkbox"]:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .lookahead-note {
+    font-size: 11px;
+    line-height: 1.4;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--warn-bg);
+    color: var(--warn);
+    border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
   }
 
   .meter-row {

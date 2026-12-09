@@ -22,7 +22,20 @@
       <button id="toggle-btn" type="button" class="primary-btn">
         Start Live Subtitles
       </button>
+      <button id="resync-lead-btn" type="button" class="secondary-btn" hidden>
+        Re-sync lead tab (language)
+      </button>
       <button id="cache-play-btn" type="button" class="secondary-btn" hidden>Play Cached Subtitles (Offline)</button>
+
+      <div id="lookahead-box" class="lookahead-box">
+        <label class="checkbox-field lookahead-toggle" for="lookahead-toggle">
+          <input id="lookahead-toggle" type="checkbox" aria-describedby="lookahead-note">
+          <span>Lookahead delay (~10 s) — clean long chunks</span>
+        </label>
+        <p id="lookahead-note" class="lookahead-note" hidden>
+          Opens a muted low-res background tab 10 s ahead for definitive long-chunk subtitles. Adds ~10 s warm-up on start/seek and uses an extra stream on Netflix/Disney+.
+        </p>
+      </div>
 
       <div id="live-meter-row" class="meter-row" hidden>
         <span class="meter-label">Tab audio</span>

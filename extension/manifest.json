@@ -13,7 +13,21 @@
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
-    "http://localhost/*"
+    "http://localhost/*",
+    "https://*.netflix.com/*",
+    "https://*.disneyplus.com/*",
+    "https://*.primevideo.com/*",
+    "https://*.youtube.com/*",
+    "https://*.amazon.com/*",
+    "https://*.amazon.it/*",
+    "https://*.amazon.de/*",
+    "https://*.amazon.co.uk/*",
+    "https://*.amazon.fr/*",
+    "https://*.amazon.es/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "icons": {
     "16": "icons/icon-16.png",
