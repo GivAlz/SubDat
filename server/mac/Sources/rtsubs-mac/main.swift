@@ -6,11 +6,12 @@ let cliUsage = """
 rtsubs-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE).
 
 Usage:
-  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization]
+  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization] [--verbose|-v]
 
 Environment:
   COHERE_METAL_DIR      Model bundle directory (default: ~/.cache/cohere-metal/nano)
   COHERE_METAL_ENCODER  gpu (default) or ane (Neural Engine encoder)
+  RTSUBS_VERBOSE        Set to 1 to log per-pass diagnostics to stderr
 """
 
 func parseArg(_ name: String, in args: [String]) -> String? {
@@ -43,6 +44,11 @@ let keepWarmEnabled = !args.contains("--no-keep-warm")
 let diarizationDisabled = args.contains("--no-diarization")
 let diarizerModelPath: String? = parseArg("--diarizer-model", in: args).map { ($0 as NSString).expandingTildeInPath }
 let ortLibPath: String? = parseArg("--ort-lib", in: args).map { ($0 as NSString).expandingTildeInPath }
+let verboseEnabled: Bool = {
+    if args.contains("--verbose") || args.contains("-v") { return true }
+    let envVal = ProcessInfo.processInfo.environment["RTSUBS_VERBOSE"]?.lowercased() ?? ""
+    return envVal == "1" || envVal == "true" || envVal == "yes"
+}()
 
 stderrPrint("[rtsubs-mac] Loading CohereMetal model from \(modelDirURL.path) (encoder: \(encoderBackend.rawValue))...")
 let loadStart = DispatchTime.now().uptimeNanoseconds
@@ -110,7 +116,8 @@ let server = LocalWebSocketServer(
             backendEngineLabel: encoderBackend.rawValue,
             keepWarmEnabled: keepWarmEnabled,
             diarizer: diarizer,
-            diarizationBackend: diarizerBackend
+            diarizationBackend: diarizerBackend,
+            verbose: verboseEnabled
         )
         session.start()
         return (

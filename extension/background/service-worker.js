@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
   silenceCommitMs: 650,
   maxWindowSec: 22,
   silenceThreshold: 0.008,
+  scriptFilter: true,
   fontSize: 22,
   maxLines: 2,
   maxCharsPerLine: 42,

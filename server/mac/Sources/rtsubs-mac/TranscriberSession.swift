@@ -12,6 +12,7 @@ struct SessionConfig {
     var slideTriggerSec: Double = 16.0
     var maxWindowSec: Double = 22.0
     var silenceThreshold: Float = 0.008
+    var scriptFilter: Bool = true
 }
 
 struct TimedWord {
@@ -25,6 +26,180 @@ struct TimedWord {
         self.start = start
         self.end = end
         self.speakerId = speakerId
+    }
+}
+
+enum ScriptFilter {
+    private enum Script {
+        case latin
+        case greek
+        case arabic
+        case hiragana
+        case katakana
+        case cjk
+        case hangul
+        case cyrillic
+        case hebrew
+        case thai
+        case devanagari
+        case otherLetter
+    }
+
+    private static func letterScript(of scalar: Unicode.Scalar) -> Script? {
+        guard scalar.properties.isAlphabetic else { return nil }
+        let v = scalar.value
+        switch v {
+        case 0x0041...0x005A, 0x0061...0x007A, // Basic Latin
+             0x00C0...0x00FF,                  // Latin-1 Supplement (isAlphabetic excludes × ÷)
+             0x0100...0x017F,                  // Latin Extended-A
+             0x0180...0x024F,                  // Latin Extended-B
+             0x1E00...0x1EFF,                  // Latin Extended Additional
+             0x2C60...0x2C7F, 0xA720...0xA7FF, 0xAB30...0xAB6F: // Latin Extended-C/D/E
+            return .latin
+        case 0x0370...0x03FF, 0x1F00...0x1FFF:
+            return .greek
+        case 0x0400...0x04FF, 0x0500...0x052F, 0x2DE0...0x2DFF, 0xA640...0xA69F:
+            return .cyrillic
+        case 0x0590...0x05FF:
+            return .hebrew
+        case 0x0600...0x06FF, 0x0750...0x077F, 0x08A0...0x08FF, 0xFB50...0xFDFF, 0xFE70...0xFEFF:
+            return .arabic
+        case 0x0900...0x097F:
+            return .devanagari
+        case 0x0E00...0x0E7F:
+            return .thai
+        case 0x3040...0x309F:
+            return .hiragana
+        case 0x30A0...0x30FF, 0x31F0...0x31FF, 0xFF65...0xFF9F:
+            return .katakana
+        case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x2EBEF:
+            return .cjk
+        case 0x1100...0x11FF, 0x3130...0x318F, 0xA960...0xA97F, 0xAC00...0xD7AF, 0xD7B0...0xD7FF:
+            return .hangul
+        default:
+            return .otherLetter
+        }
+    }
+
+    private static func isAllowedScript(_ script: Script, for language: String) -> Bool {
+        switch language {
+        case "en", "de", "es", "fr", "it", "nl", "pl", "pt", "vi":
+            return script == .latin
+        case "el":
+            return script == .greek || script == .latin
+        case "ar":
+            return script == .arabic || script == .latin
+        case "ja":
+            return script == .hiragana || script == .katakana || script == .cjk || script == .latin
+        case "zh":
+            return script == .cjk || script == .latin
+        case "ko":
+            return script == .hangul || script == .cjk || script == .latin
+        default:
+            return true
+        }
+    }
+
+    private static func hasAlphanumeric(_ text: String) -> Bool {
+        text.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    }
+
+    private static func countScripts(in text: String, language: String) -> (allowed: Int, disallowed: Int) {
+        var allowed = 0
+        var disallowed = 0
+        for scalar in text.unicodeScalars {
+            if let script = letterScript(of: scalar) {
+                if isAllowedScript(script, for: language) {
+                    allowed += 1
+                } else {
+                    disallowed += 1
+                }
+            }
+        }
+        return (allowed, disallowed)
+    }
+
+    private static func stripDisallowedScalars(from text: String, language: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if let script = letterScript(of: scalar), !isAllowedScript(script, for: language) {
+                continue
+            }
+            out.append(scalar)
+        }
+        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func filterSingleToken(_ token: String, language: String, strict: Bool) -> String? {
+        if !strict {
+            return hasAlphanumeric(token) ? token : nil
+        }
+        let (allowed, disallowed) = countScripts(in: token, language: language)
+        if disallowed > 0 {
+            if disallowed >= allowed {
+                return nil
+            }
+            let cleaned = stripDisallowedScalars(from: token, language: language)
+            return hasAlphanumeric(cleaned) ? cleaned : nil
+        }
+        return hasAlphanumeric(token) ? token : nil
+    }
+
+    static func filterTokens(_ tokens: [String], language: String, enabled: Bool) -> [String] {
+        guard !tokens.isEmpty else { return [] }
+        let strict = enabled && language != "auto"
+        if strict {
+            var totalAllowed = 0
+            var totalDisallowed = 0
+            for tok in tokens {
+                let c = countScripts(in: tok, language: language)
+                totalAllowed += c.allowed
+                totalDisallowed += c.disallowed
+            }
+            if totalDisallowed > totalAllowed {
+                return []
+            }
+        }
+
+        var result: [String] = []
+        result.reserveCapacity(tokens.count)
+        for tok in tokens {
+            if let kept = filterSingleToken(tok, language: language, strict: strict) {
+                result.append(kept)
+            }
+        }
+        return result
+    }
+
+    static func filterWords(_ words: [TimedWord], language: String, enabled: Bool) -> [TimedWord] {
+        guard !words.isEmpty else { return [] }
+        let strict = enabled && language != "auto"
+        if strict {
+            var totalAllowed = 0
+            var totalDisallowed = 0
+            for w in words {
+                let c = countScripts(in: w.text, language: language)
+                totalAllowed += c.allowed
+                totalDisallowed += c.disallowed
+            }
+            if totalDisallowed > totalAllowed {
+                return []
+            }
+        }
+
+        var result: [TimedWord] = []
+        result.reserveCapacity(words.count)
+        for w in words {
+            if let kept = filterSingleToken(w.text, language: language, strict: strict) {
+                if kept == w.text {
+                    result.append(w)
+                } else {
+                    result.append(TimedWord(text: kept, start: w.start, end: w.end, speakerId: w.speakerId))
+                }
+            }
+        }
+        return result
     }
 }
 
@@ -47,6 +222,7 @@ final class TranscriberSession {
     private let backendEngineLabel: String
     private let keepWarmEnabled: Bool
     private let diarizationBackend: String
+    private let verbose: Bool
     private var diarizerSession: OpaquePointer?
     private var lastSpeakerId: Int = 0
 
@@ -96,7 +272,8 @@ final class TranscriberSession {
         backendEngineLabel: String,
         keepWarmEnabled: Bool,
         diarizer: OpaquePointer?,
-        diarizationBackend: String
+        diarizationBackend: String,
+        verbose: Bool = false
     ) {
         self.engine = engine
         self.engineQueue = engineQueue
@@ -104,6 +281,7 @@ final class TranscriberSession {
         self.backendEngineLabel = backendEngineLabel
         self.keepWarmEnabled = keepWarmEnabled
         self.diarizationBackend = diarizationBackend
+        self.verbose = verbose
         if let diarizer {
             self.diarizerSession = rtsubs_diarizer_session_create(diarizer, 0, 0)
         } else {
@@ -195,6 +373,11 @@ final class TranscriberSession {
                 }
                 if let thresh = obj["silenceThreshold"] as? NSNumber {
                     self.config.silenceThreshold = max(0.001, min(0.1, thresh.floatValue))
+                }
+                if let sf = obj["scriptFilter"] as? Bool {
+                    self.config.scriptFilter = sf
+                } else if let sfNum = obj["scriptFilter"] as? NSNumber {
+                    self.config.scriptFilter = sfNum.boolValue
                 }
 
             case "reset":
@@ -488,7 +671,18 @@ final class TranscriberSession {
             lastActivityTime = DispatchTime.now()
             guard !text.isEmpty else { return }
 
-            let rawDeduped = stripCommittedOverlap(rawWords)
+            let longAudioSec = Double(longBuffer.count) / Double(Self.sampleRate)
+            let filteredWords = ScriptFilter.filterWords(rawWords, language: config.language, enabled: config.scriptFilter)
+            let wasFiltered = filteredWords.map(\.text) != rawWords.map(\.text)
+            if filteredWords.isEmpty {
+                if verbose {
+                    stderrPrint(String(format: "[rtsubs-mac] [long] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       wallMs, longAudioSec, smoothedNoiseFloor, text))
+                }
+                return
+            }
+
+            let rawDeduped = stripCommittedOverlap(filteredWords)
             guard !rawDeduped.isEmpty else { return }
             // Slower-review-only speaker schema: all live/unfinalized words inherit lastSpeakerId
             // (zero mid-sentence color jumping and zero centroid mutation on partial clips).
@@ -508,12 +702,13 @@ final class TranscriberSession {
             if shouldSlide {
                 let commitCount = chooseSlideCommitCount(words: words, confirmedCount: newConfirmed, windowEndSec: endSec)
                 if commitCount > 0 && commitCount < words.count {
-                    let committed = diarizeWords(
+                    let (committed, sim) = diarizeWords(
                         Array(words[0..<commitCount]),
                         audio: longBuffer,
                         windowStartSec: startSec
                     )
                     let remaining = stampSpeaker(Array(words[commitCount...]), speakerId: lastSpeakerId)
+                    logFinalVerbose(words: committed, sim: sim, wallMs: wallMs, fallbackStartSec: startSec, filtered: wasFiltered)
                     emitSubtitle(
                         confirmedWords: committed,
                         liveWords: [],
@@ -557,23 +752,34 @@ final class TranscriberSession {
                     let splitIdx = findQuietestSplit(in: longBuffer)
                     let headSlice = Array(longBuffer[0..<splitIdx])
                     let tailSlice = Array(longBuffer[splitIdx...])
-                    let (_, headWords, headMs) = try transcribeLong(headSlice, startSec: startSec)
-                    let headDeduped = stripCommittedOverlap(headWords)
-                    if !headDeduped.isEmpty {
-                        let deduped = diarizeWords(
-                            headDeduped,
-                            audio: headSlice,
-                            windowStartSec: startSec
-                        )
-                        emitSubtitle(
-                            confirmedWords: deduped,
-                            liveWords: [],
-                            tier: "long",
-                            isFinal: true,
-                            latencyMs: headMs,
-                            audioSec: Double(headSlice.count) / Double(Self.sampleRate)
-                        )
-                        rememberCommittedTail(deduped)
+                    let (headText, headWords, headMs) = try transcribeLong(headSlice, startSec: startSec)
+                    let headFiltered = ScriptFilter.filterWords(headWords, language: config.language, enabled: config.scriptFilter)
+                    let headWasFiltered = headFiltered.map(\.text) != headWords.map(\.text)
+                    if headFiltered.isEmpty {
+                        if verbose && !headText.isEmpty {
+                            let headAudioSec = Double(headSlice.count) / Double(Self.sampleRate)
+                            stderrPrint(String(format: "[rtsubs-mac] [final] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                               headMs, headAudioSec, smoothedNoiseFloor, headText))
+                        }
+                    } else {
+                        let headDeduped = stripCommittedOverlap(headFiltered)
+                        if !headDeduped.isEmpty {
+                            let (deduped, sim) = diarizeWords(
+                                headDeduped,
+                                audio: headSlice,
+                                windowStartSec: startSec
+                            )
+                            logFinalVerbose(words: deduped, sim: sim, wallMs: headMs, fallbackStartSec: startSec, filtered: headWasFiltered)
+                            emitSubtitle(
+                                confirmedWords: deduped,
+                                liveWords: [],
+                                tier: "long",
+                                isFinal: true,
+                                latencyMs: headMs,
+                                audioSec: Double(headSlice.count) / Double(Self.sampleRate)
+                            )
+                            rememberCommittedTail(deduped)
+                        }
                     }
                     longBuffer = tailSlice
                     windowStartSample += Int64(splitIdx)
@@ -592,6 +798,13 @@ final class TranscriberSession {
             lastLongWords = words
             lastLongBufferCount = longBuffer.count
 
+            if verbose {
+                let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+                let filteredTag = wasFiltered ? " [filtered]" : ""
+                stderrPrint(String(format: "[rtsubs-mac] [long] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
+                                   wallMs, longAudioSec, smoothedNoiseFloor, filteredTag, words.map(\.text).joined(separator: sep)))
+            }
+
             let confirmedSlice = Array(words[0..<confirmedWordCount])
             let liveSlice = Array(words[confirmedWordCount...])
             emitSubtitle(
@@ -600,7 +813,7 @@ final class TranscriberSession {
                 tier: "long",
                 isFinal: false,
                 latencyMs: wallMs,
-                audioSec: Double(longBuffer.count) / Double(Self.sampleRate)
+                audioSec: longAudioSec
             )
         } catch {
             sendError("cohere-metal long pass failed: \(error.localizedDescription)")
@@ -631,10 +844,28 @@ final class TranscriberSession {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return }
 
+            let sliceAudioSec = Double(slice.count) / Double(Self.sampleRate)
             let sliceStartSec = sampleToTimeSec(windowStartSample + Int64(tailStartOffset))
             let sliceEndSec = sampleToTimeSec(windowStartSample + Int64(longBuffer.count))
-            let tailTokens = Self.tokenizeWords(trimmed)
-            guard !tailTokens.isEmpty else { return }
+            let rawTailTokens = Self.tokenizeWords(trimmed)
+            guard !rawTailTokens.isEmpty else { return }
+
+            let tailTokens = ScriptFilter.filterTokens(rawTailTokens, language: config.language, enabled: config.scriptFilter)
+            let wasFiltered = tailTokens != rawTailTokens
+            if tailTokens.isEmpty {
+                if verbose {
+                    stderrPrint(String(format: "[rtsubs-mac] [fast] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       wallMs, sliceAudioSec, smoothedNoiseFloor, trimmed))
+                }
+                return
+            }
+
+            if verbose {
+                let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+                let filteredTag = wasFiltered ? " [filtered]" : ""
+                stderrPrint(String(format: "[rtsubs-mac] [fast] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
+                                   wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, tailTokens.joined(separator: sep)))
+            }
 
             if tailStartOffset == 0 || lastLongWords.isEmpty {
                 // Full active utterance fits in the short chunk: progressive refinement in place!
@@ -696,26 +927,50 @@ final class TranscriberSession {
         }
 
         do {
-            let (_, rawWords, wallMs) = try transcribeLong(slice, startSec: startSec)
+            let (rawText, rawWords, wallMs) = try transcribeLong(slice, startSec: startSec)
             lastActivityTime = DispatchTime.now()
-            let deduped = stripCommittedOverlap(rawWords)
-            if !deduped.isEmpty {
-                let words = diarizeWords(deduped, audio: slice, windowStartSec: startSec)
-                emitSubtitle(
-                    confirmedWords: words,
-                    liveWords: [],
-                    tier: "long",
-                    isFinal: true,
-                    latencyMs: wallMs,
-                    audioSec: Double(slice.count) / Double(Self.sampleRate)
-                )
-                rememberCommittedTail(words)
+            let filteredWords = ScriptFilter.filterWords(rawWords, language: config.language, enabled: config.scriptFilter)
+            let wasFiltered = filteredWords.map(\.text) != rawWords.map(\.text)
+            if filteredWords.isEmpty {
+                if verbose && !rawText.isEmpty {
+                    let sliceAudioSec = Double(slice.count) / Double(Self.sampleRate)
+                    stderrPrint(String(format: "[rtsubs-mac] [final] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                       wallMs, sliceAudioSec, smoothedNoiseFloor, rawText))
+                }
+            } else {
+                let deduped = stripCommittedOverlap(filteredWords)
+                if !deduped.isEmpty {
+                    let (words, sim) = diarizeWords(deduped, audio: slice, windowStartSec: startSec)
+                    logFinalVerbose(words: words, sim: sim, wallMs: wallMs, fallbackStartSec: startSec, filtered: wasFiltered)
+                    emitSubtitle(
+                        confirmedWords: words,
+                        liveWords: [],
+                        tier: "long",
+                        isFinal: true,
+                        latencyMs: wallMs,
+                        audioSec: Double(slice.count) / Double(Self.sampleRate)
+                    )
+                    rememberCommittedTail(words)
+                }
             }
         } catch {
             sendError("cohere-metal final pass failed: \(error.localizedDescription)")
         }
 
         resetWindow(incrementId: true, resetTimeline: false)
+    }
+
+    private func logFinalVerbose(words: [TimedWord], sim: Float?, wallMs: Double, fallbackStartSec: Double, filtered: Bool) {
+        guard verbose, !words.isEmpty else { return }
+        let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+        let fullText = words.map(\.text).joined(separator: sep)
+        let spk = words.last?.speakerId ?? 0
+        let simStr = sim.map { String(format: "%.2f", $0) } ?? "n/a"
+        let s0 = words.first?.start ?? fallbackStartSec
+        let s1 = words.last?.end ?? s0
+        let filteredTag = filtered ? " [filtered]" : ""
+        stderrPrint(String(format: "[rtsubs-mac] [final] spk=%d sim=%@ %.1fms %.1fs->%.1fs%@ text=\"%@\"",
+                           spk, simStr, wallMs, s0, s1, filteredTag, fullText))
     }
 
     // MARK: - Speaker diarization (finalized-review-only pass)
@@ -732,8 +987,8 @@ final class TranscriberSession {
         return ".?!。？！".contains(last)
     }
 
-    private func diarizeWords(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> [TimedWord] {
-        guard let ds = diarizerSession, !words.isEmpty else { return stampSpeaker(words, speakerId: lastSpeakerId) }
+    private func diarizeWords(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> (words: [TimedWord], sim: Float?) {
+        guard let ds = diarizerSession, !words.isEmpty else { return (stampSpeaker(words, speakerId: lastSpeakerId), nil) }
 
         let rate = max(0.25, effectivePlaybackRate)
 
@@ -753,6 +1008,7 @@ final class TranscriberSession {
         turns.append(turnStart..<words.count)
 
         var currentSpeakerId = lastSpeakerId
+        var lastSim: Float?
         var stamped: [TimedWord] = []
         stamped.reserveCapacity(words.count)
 
@@ -767,11 +1023,13 @@ final class TranscriberSession {
 
             let speakerId: Int
             if sampleCount >= Self.minDiarizationSamples {
+                var outSim: Float = 0
                 speakerId = audio.withUnsafeBufferPointer { buf -> Int in
                     guard let base = buf.baseAddress else { return currentSpeakerId }
-                    return Int(rtsubs_diarizer_identify(ds, base.advanced(by: sampleStart), sampleCount, nil))
+                    return Int(rtsubs_diarizer_identify(ds, base.advanced(by: sampleStart), sampleCount, &outSim))
                 }
                 currentSpeakerId = speakerId
+                lastSim = outSim
             } else {
                 speakerId = currentSpeakerId
             }
@@ -783,7 +1041,7 @@ final class TranscriberSession {
         }
 
         lastSpeakerId = currentSpeakerId
-        return stamped
+        return (stamped, lastSim)
     }
 
     // MARK: - Classic streaming merge & agreement helpers

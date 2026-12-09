@@ -40,6 +40,7 @@ const els = {
   linesSelect: document.getElementById('lines-select'),
   fontRange: document.getElementById('font-range'),
   fontValue: document.getElementById('font-value'),
+  scriptFilterToggle: document.getElementById('script-filter-toggle'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
   transcriptBox: document.getElementById('transcript-box'),
@@ -317,6 +318,7 @@ function applySettingsToForm(settings) {
   els.linesSelect.value = String(Number(settings.maxLines) === 3 ? 3 : 2);
   els.fontRange.value = String(settings.fontSize || 22);
   els.fontValue.textContent = `${settings.fontSize || 22} px`;
+  els.scriptFilterToggle.checked = settings.scriptFilter !== false;
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
 }
 
@@ -723,6 +725,10 @@ function wireEvents() {
     const size = Number(els.fontRange.value);
     els.fontValue.textContent = `${size} px`;
     saveSetting({ fontSize: size });
+  });
+
+  els.scriptFilterToggle.addEventListener('change', () => {
+    saveSetting({ scriptFilter: els.scriptFilterToggle.checked });
   });
 
   els.serverUrl.addEventListener('change', async () => {

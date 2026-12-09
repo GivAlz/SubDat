@@ -64,7 +64,8 @@ function sendConfigToServer() {
     tailWindowSec: Number(currentConfig.tailWindowSec) || 3.5,
     silenceCommitMs: Number(currentConfig.silenceCommitMs) || 650,
     maxWindowSec: Number(currentConfig.maxWindowSec) || 22,
-    silenceThreshold: Number(currentConfig.silenceThreshold) || 0.008
+    silenceThreshold: Number(currentConfig.silenceThreshold) || 0.008,
+    scriptFilter: currentConfig.scriptFilter !== false
   }));
 }
 

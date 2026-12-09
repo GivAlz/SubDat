@@ -324,6 +324,31 @@
     margin-block: 4px;
   }
 
+  .field .checkbox-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-block-size: 44px;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .field .checkbox-field input[type="checkbox"] {
+    flex: none;
+    inline-size: 1.25em;
+    aspect-ratio: 1;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .field .checkbox-field input[type="checkbox"]:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
   .url-row {
     display: flex;
     gap: 6px;
