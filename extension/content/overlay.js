@@ -117,8 +117,66 @@
     return false;
   }
 
+  function collectVideos(root, results = [], depth = 0) {
+    if (!root || depth > 8) return results;
+
+    if (typeof root.querySelectorAll === 'function') {
+      const directVideos = root.querySelectorAll('video');
+      for (let i = 0; i < directVideos.length; i += 1) {
+        const v = directVideos[i];
+        if (v && v.isConnected) results.push(v);
+      }
+
+      // Pierce open Shadow DOM trees (e.g. Disney+ Web Component players)
+      const elements = root.querySelectorAll('*');
+      for (let i = 0; i < elements.length; i += 1) {
+        const el = elements[i];
+        if (!el || el.id === HOST_ID) continue;
+        if (el.shadowRoot) {
+          collectVideos(el.shadowRoot, results, depth + 1);
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument) {
+              collectVideos(el.contentDocument, results, depth + 1);
+            }
+          } catch {
+            // Ignore cross-origin iframes
+          }
+        }
+      }
+    }
+
+    return results;
+  }
+
+  function querySelectorDeep(root, selector, depth = 0) {
+    if (!root || depth > 6) return null;
+    if (typeof root.querySelector === 'function') {
+      const found = root.querySelector(selector);
+      if (found) return found;
+      const elements = root.querySelectorAll('*');
+      for (let i = 0; i < elements.length; i += 1) {
+        const el = elements[i];
+        if (!el || el.id === HOST_ID || !el.shadowRoot) continue;
+        const nested = querySelectorDeep(el.shadowRoot, selector, depth + 1);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  }
+
+  function slugifyPart(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64);
+  }
+
   function findActiveVideo() {
-    const videos = Array.from(document.querySelectorAll('video')).filter((v) => v.isConnected);
+    const videos = collectVideos(document);
     if (videos.length === 0) return null;
 
     let bestPlaying = null;
@@ -162,6 +220,29 @@
     if (host === 'netflix.com' || host.endsWith('.netflix.com')) {
       const match = pathname.match(/\/watch\/(\d+)/);
       if (match) return `netflix:${match[1]}`;
+    }
+
+    if (host === 'disneyplus.com' || host.endsWith('.disneyplus.com')) {
+      const match = pathname.match(/\/(?:play|video)\/([^/?#]+)/i);
+      if (match) return `disneyplus:${match[1]}`;
+    }
+
+    const isPrimeHost =
+      host === 'primevideo.com' ||
+      host.endsWith('.primevideo.com') ||
+      ((host === 'amazon.com' || /^amazon\.[a-z.]+$/.test(host)) &&
+        (/\/(?:gp\/video|detail|watch)\b/i.test(pathname) || url.searchParams.has('gti')));
+
+    if (isPrimeHost) {
+      const gti = url.searchParams.get('gti');
+      if (gti) return `primevideo:${gti}`;
+
+      const idMatch = pathname.match(/\/(?:gp\/video\/detail|detail|watch|dp)\/([^/?#]+)/i);
+      const baseId = idMatch ? idMatch[1] : slugifyPart(pathname) || 'video';
+      const epEl = querySelectorDeep(document, '.atvwebplayersdk-subtitle-text');
+      const epSlug = slugifyPart(epEl?.textContent || '');
+      if (epSlug) return `primevideo:${baseId}:${epSlug}`;
+      return `primevideo:${baseId}`;
     }
 
     if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
@@ -313,6 +394,7 @@
       boundVideo.removeEventListener('seeked', videoEventHandlers.onSeeked);
       boundVideo.removeEventListener('ratechange', videoEventHandlers.onRateChange);
       boundVideo.removeEventListener('timeupdate', videoEventHandlers.onTimeUpdate);
+      boundVideo.removeEventListener('loadedmetadata', videoEventHandlers.onLoadedMetadata);
     }
     boundVideo = null;
     videoEventHandlers = null;
@@ -368,6 +450,10 @@
           sendMediaSync(video, false);
         }
         evaluateCachePlayback(video, false);
+      },
+      onLoadedMetadata: () => {
+        if (!state.visible || boundVideo !== video) return;
+        checkVideoAttachment();
       }
     };
 
@@ -377,6 +463,7 @@
     video.addEventListener('seeked', handlers.onSeeked);
     video.addEventListener('ratechange', handlers.onRateChange);
     video.addEventListener('timeupdate', handlers.onTimeUpdate);
+    video.addEventListener('loadedmetadata', handlers.onLoadedMetadata);
 
     sendMediaSync(video, true);
     evaluateCachePlayback(video, true);
