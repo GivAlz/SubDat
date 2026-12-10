@@ -22,6 +22,7 @@ struct SessionConfig {
     var scriptFilter: Bool = true
     var studioMode: Bool = false
     var studioChunkSec: Double = 10.0
+    var drm: Bool = false
 }
 
 struct TimedWord {
@@ -417,6 +418,17 @@ final class TranscriberSession {
                 if let studioChunk = obj["studioChunkSec"] as? NSNumber {
                     self.config.studioChunkSec = max(5.0, min(20.0, studioChunk.doubleValue))
                 }
+                if let drm = obj["drm"] as? Bool {
+                    self.config.drm = drm
+                    if self.verbose {
+                        stderrPrint("[rtsubs-mac] DRM log redaction \(drm ? "enabled" : "disabled")")
+                    }
+                } else if let drmNum = obj["drm"] as? NSNumber {
+                    self.config.drm = drmNum.boolValue
+                    if self.verbose {
+                        stderrPrint("[rtsubs-mac] DRM log redaction \(self.config.drm ? "enabled" : "disabled")")
+                    }
+                }
                 if let qmStr = obj["qualityMode"] as? String,
                    let requested = QualityMode(rawValue: qmStr)
                 {
@@ -795,7 +807,7 @@ final class TranscriberSession {
             if filteredWords.isEmpty {
                 if verbose {
                     stderrPrint(String(format: "[rtsubs-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, text))
+                                       passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, redactedLogText(text)))
                 }
                 return
             }
@@ -839,7 +851,7 @@ final class TranscriberSession {
                             if verbose && !rawText2B.isEmpty {
                                 let sliceAudioSec = Double(committedSlice.count) / Double(Self.sampleRate)
                                 stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                                   commitTier, wallMs2B, sliceAudioSec, smoothedNoiseFloor, rawText2B))
+                                                   commitTier, wallMs2B, sliceAudioSec, smoothedNoiseFloor, redactedLogText(rawText2B)))
                             }
                         } else {
                             let deduped2B = stripCommittedOverlap(filtered2B)
@@ -938,7 +950,7 @@ final class TranscriberSession {
                         if verbose && !headText.isEmpty {
                             let headAudioSec = Double(headSlice.count) / Double(Self.sampleRate)
                             stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                               headModelTier, headMs, headAudioSec, smoothedNoiseFloor, headText))
+                                               headModelTier, headMs, headAudioSec, smoothedNoiseFloor, redactedLogText(headText)))
                         }
                     } else {
                         let headDeduped = stripCommittedOverlap(headFiltered)
@@ -990,8 +1002,9 @@ final class TranscriberSession {
             if verbose {
                 let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
                 let filteredTag = wasFiltered ? " [filtered]" : ""
+                let preview = config.drm ? "[redacted:drm]" : words.map(\.text).joined(separator: sep)
                 stderrPrint(String(format: "[rtsubs-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
-                                   passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, filteredTag, words.map(\.text).joined(separator: sep)))
+                                   passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, filteredTag, preview))
             }
 
             let confirmedSlice = Array(words[0..<confirmedWordCount])
@@ -1059,7 +1072,7 @@ final class TranscriberSession {
             if tailTokens.isEmpty {
                 if verbose {
                     stderrPrint(String(format: "[rtsubs-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, trimmed))
+                                       modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, redactedLogText(trimmed)))
                 }
                 return
             }
@@ -1067,8 +1080,9 @@ final class TranscriberSession {
             if verbose {
                 let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
                 let filteredTag = wasFiltered ? " [filtered]" : ""
+                let preview = config.drm ? "[redacted:drm]" : tailTokens.joined(separator: sep)
                 stderrPrint(String(format: "[rtsubs-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
-                                   modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, tailTokens.joined(separator: sep)))
+                                   modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, preview))
             }
 
             let spk = updateLiveSpeaker(audio: longBuffer)
@@ -1148,7 +1162,7 @@ final class TranscriberSession {
             if filteredWords.isEmpty {
                 if verbose && !rawText.isEmpty {
                     stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       modelTier, wallMs, longAudioSec, smoothedNoiseFloor, rawText))
+                                       modelTier, wallMs, longAudioSec, smoothedNoiseFloor, redactedLogText(rawText)))
                 }
                 let splitIdx = findQuietestSplit(in: longBuffer)
                 longBuffer = Array(longBuffer[splitIdx...])
@@ -1238,7 +1252,7 @@ final class TranscriberSession {
                 if verbose && !headText.isEmpty {
                     let headAudioSec = Double(headSlice.count) / Double(Self.sampleRate)
                     stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       headModelTier, headMs, headAudioSec, smoothedNoiseFloor, headText))
+                                       headModelTier, headMs, headAudioSec, smoothedNoiseFloor, redactedLogText(headText)))
                 }
             } else {
                 let headDeduped = stripCommittedOverlap(headFiltered)
@@ -1306,7 +1320,7 @@ final class TranscriberSession {
                 if verbose && !rawText.isEmpty {
                     let sliceAudioSec = Double(slice.count) / Double(Self.sampleRate)
                     stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
-                                       modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, rawText))
+                                       modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, redactedLogText(rawText)))
                 }
             } else {
                 let deduped = stripCommittedOverlap(filteredWords)
@@ -1339,6 +1353,10 @@ final class TranscriberSession {
         resetWindow(incrementId: true, resetTimeline: false)
     }
 
+    private func redactedLogText(_ text: String) -> String {
+        config.drm ? "[redacted:drm]" : text
+    }
+
     private func logFinalVerbose(
         words: [TimedWord],
         sim: Float?,
@@ -1349,7 +1367,7 @@ final class TranscriberSession {
     ) {
         guard verbose, !words.isEmpty else { return }
         let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
-        let fullText = words.map(\.text).joined(separator: sep)
+        let fullText = config.drm ? "[redacted:drm]" : words.map(\.text).joined(separator: sep)
         let spk = words.last?.speakerId ?? 0
         let simStr = sim.map { String(format: "%.2f", $0) } ?? "n/a"
         let s0 = words.first?.start ?? fallbackStartSec
