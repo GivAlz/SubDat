@@ -41,12 +41,16 @@
 
   const injectedStyles = new Set();
   let bannerHostEl = null;
+  let coverTitleEl = null;
   let coverSubtitleEl = null;
   let coverStatusEl = null;
   let statusRafId = null;
   let leadDelaySec = 10;
   let targetPlaybackRate = 3.0;
   let didFallbackSpeed = false;
+  let bufferOnlyMode = false;
+  let pausedByThrottle = false;
+  let endedNotified = false;
   let rateRetryWindowStart = 0;
   let rateRetryCount = 0;
   let stallTimer = null;
@@ -283,6 +287,7 @@
       </div>
     `;
 
+    coverTitleEl = shadow.querySelector('.title');
     coverSubtitleEl = shadow.querySelector('.subtitle');
     coverStatusEl = shadow.querySelector('.status-line');
     updateBannerText();
@@ -291,10 +296,16 @@
   }
 
   function updateBannerText() {
+    if (coverTitleEl) {
+      coverTitleEl.textContent = bufferOnlyMode
+        ? 'RTSubs — Buffering subtitles'
+        : 'This is a service tab for RTSubs';
+    }
     if (coverSubtitleEl) {
       const speedText = formatSpeedLabel(targetPlaybackRate);
-      coverSubtitleEl.textContent =
-        `Transcribing audio ahead at ${speedText}× speed for your main viewing tab. Keep this tab open — audio is muted here.`;
+      coverSubtitleEl.textContent = bufferOnlyMode
+        ? `Pre-transcribing audio at ${speedText}× speed for session replay. Leave this tab open — audio is muted here and restores automatically when done.`
+        : `Transcribing audio ahead at ${speedText}× speed for your main viewing tab. Keep this tab open — audio is muted here.`;
     }
     if (!coverStatusEl) return;
 
@@ -305,15 +316,28 @@
     }
 
     const clock = formatClockTime(video.currentTime);
-    if (video.paused) {
-      coverStatusEl.textContent = `Paused (buffer full) · ${clock}`;
+    const hasDuration = Number.isFinite(video.duration) && video.duration > 0;
+    const progressSuffix = hasDuration
+      ? ` / ${formatClockTime(video.duration)} (${Math.min(100, Math.round((video.currentTime / video.duration) * 100))}%)`
+      : '';
+
+    if (endedNotified) {
+      coverStatusEl.textContent = `Completed · ${clock}${progressSuffix}`;
+    } else if (video.paused) {
+      coverStatusEl.textContent = pausedByThrottle && !bufferOnlyMode
+        ? `Paused (buffer full) · ${clock}`
+        : `Paused · ${clock}${progressSuffix}`;
     } else {
       const rate =
         Number.isFinite(video.playbackRate) && video.playbackRate > 0
           ? video.playbackRate
           : targetPlaybackRate;
-      const prefix = didFallbackSpeed ? 'Fallback' : 'Active';
-      coverStatusEl.textContent = `${prefix} · ${rate.toFixed(1)}× · ${clock}`;
+      const prefix = didFallbackSpeed
+        ? 'Fallback'
+        : bufferOnlyMode
+          ? 'Buffering'
+          : 'Active';
+      coverStatusEl.textContent = `${prefix} · ${rate.toFixed(1)}× · ${clock}${progressSuffix}`;
     }
   }
 
@@ -508,6 +532,7 @@
         ? actualPlaybackRate
         : 1.0;
     const duration = Number.isFinite(video.duration) ? video.duration : null;
+    const hasDrm = Boolean(video.mediaKeys != null);
 
     updateBannerText();
 
@@ -520,7 +545,41 @@
       actualPlaybackRate,
       preservesPitch,
       captureSpeed,
-      duration
+      duration,
+      hasDrm
+    });
+
+    if (
+      bufferOnlyMode &&
+      !endedNotified &&
+      duration !== null &&
+      duration > 10 &&
+      currentTime >= duration - 2.0
+    ) {
+      notifyLeadEnded(video);
+    }
+  }
+
+  function notifyLeadEnded(video) {
+    if (endedNotified || restored) return;
+    endedNotified = true;
+    updateBannerText();
+    if (video && !video.paused) {
+      try {
+        video.pause();
+      } catch {
+        // Ignore
+      }
+    }
+    const mediaKey = deriveMediaKey(window.location.href, true);
+    const currentTime = video && Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+    const duration = video && Number.isFinite(video.duration) ? video.duration : null;
+    sendRuntimeMessage({
+      type: 'LEAD_MEDIA_ENDED',
+      mediaKey,
+      currentTime,
+      duration,
+      hasDrm: Boolean(video && video.mediaKeys != null)
     });
   }
 
@@ -536,6 +595,7 @@
       boundVideo.removeEventListener('waiting', videoHandlers.onWaiting);
       boundVideo.removeEventListener('stalled', videoHandlers.onWaiting);
       boundVideo.removeEventListener('playing', videoHandlers.onPlaying);
+      boundVideo.removeEventListener('ended', videoHandlers.onEnded);
     }
     clearStallTimer();
     boundVideo = null;
@@ -591,6 +651,14 @@
       onPlaying: () => {
         if (boundVideo !== video || restored) return;
         clearStallTimer();
+      },
+      onEnded: () => {
+        if (boundVideo !== video || restored) return;
+        if (bufferOnlyMode) {
+          notifyLeadEnded(video);
+        } else {
+          sendLeadSync(video, true);
+        }
       }
     };
 
@@ -605,6 +673,7 @@
     video.addEventListener('waiting', handlers.onWaiting);
     video.addEventListener('stalled', handlers.onWaiting);
     video.addEventListener('playing', handlers.onPlaying);
+    video.addEventListener('ended', handlers.onEnded);
 
     applyLeadPlaybackSettings(video);
     applyPendingControls(video);
@@ -681,6 +750,7 @@
     if (bannerHostEl) {
       bannerHostEl.remove();
       bannerHostEl = null;
+      coverTitleEl = null;
       coverSubtitleEl = null;
       coverStatusEl = null;
     }
@@ -704,6 +774,10 @@
       return;
     }
 
+    if (typeof message.bufferOnly === 'boolean') {
+      bufferOnlyMode = message.bufferOnly;
+      updateBannerText();
+    }
     if (Number.isFinite(Number(message.leadDelaySec))) {
       leadDelaySec = Math.max(5, Math.min(20, Number(message.leadDelaySec)));
       updateBannerText();
@@ -719,6 +793,8 @@
     }
 
     if (action === 'init') {
+      endedNotified = false;
+      pausedByThrottle = false;
       const targetTime = Number(message.initialTime);
       const wantsPlay = message.autoPlay !== false;
       if (video) {
@@ -782,6 +858,7 @@
 
     if (action === 'pause') {
       pendingPlay = false;
+      pausedByThrottle = !bufferOnlyMode;
       if (video && !video.paused) {
         video.pause();
       }
@@ -810,6 +887,7 @@
 
     if (action === 'play') {
       pendingPlay = true;
+      pausedByThrottle = false;
       if (video) {
         applyLeadPlaybackSettings(video);
         if (video.readyState >= 1) {

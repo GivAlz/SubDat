@@ -601,7 +601,8 @@
       currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
       paused: Boolean(video.paused),
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
-      duration
+      duration,
+      hasDrm: hasDrmOnPage()
     });
   }
 
@@ -622,7 +623,8 @@
       paused: Boolean(video.paused),
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       duration,
-      seeked: Boolean(seeked)
+      seeked: Boolean(seeked),
+      hasDrm: hasDrmOnPage()
     });
   }
 

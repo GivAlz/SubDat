@@ -7,6 +7,8 @@
 export const DB_NAME = 'rtsubs-cache-v1';
 export const DB_VERSION = 1;
 export const STORE_NAME = 'titles';
+export const SESSION_CACHE_STORAGE_KEY = 'rtsubsSessionCaches';
+export const MAX_SESSION_CACHE_TITLES = 6;
 export const MAX_CUES_PER_TITLE = 5000;
 export const COVERED_GAP_SEC = 1.2;
 export const IMPORT_COVERED_GAP_SEC = 15;
@@ -14,6 +16,202 @@ export const CUE_PAD_START_SEC = 0.15;
 export const CUE_PAD_END_SEC = 0.35;
 export const OVERLAP_RATIO_THRESHOLD = 0.5;
 export const START_DIFF_THRESHOLD_SEC = 0.45;
+
+const DRM_MEDIA_KEY_PREFIXES = ['netflix:', 'disneyplus:', 'primevideo:'];
+const DRM_HOST_SUFFIXES = [
+  'netflix.com',
+  'disneyplus.com',
+  'primevideo.com',
+  'hbomax.com',
+  'max.com',
+  'hulu.com',
+  'peacocktv.com',
+  'paramountplus.com',
+  'tv.apple.com',
+  'crunchyroll.com',
+  'skyshowtime.com',
+  'nowtv.com',
+  'dazn.com',
+  'mubi.com',
+  'starz.com',
+  'mgmplus.com',
+  'discoveryplus.com',
+  'hotstar.com',
+  'fubo.tv',
+  'sling.com'
+];
+
+function hostMatchesDrmSuffix(host) {
+  const normalized = String(host || '').toLowerCase().replace(/^www\./, '');
+  if (!normalized) return false;
+  for (let i = 0; i < DRM_HOST_SUFFIXES.length; i += 1) {
+    const suffix = DRM_HOST_SUFFIXES[i];
+    if (normalized === suffix || normalized.endsWith(`.${suffix}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isDrmUrl(urlString) {
+  if (typeof urlString !== 'string' || !urlString.trim()) return false;
+  let url;
+  try {
+    url = new URL(urlString);
+  } catch {
+    return false;
+  }
+  const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  const pathname = url.pathname || '/';
+  if (hostMatchesDrmSuffix(host)) return true;
+  if (
+    (host === 'amazon.com' || /^amazon\.[a-z.]+$/.test(host)) &&
+    (/\/(?:gp\/video|detail|watch)\b/i.test(pathname) || url.searchParams.has('gti'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isDrmMediaKey(mediaKey) {
+  if (typeof mediaKey !== 'string' || !mediaKey.trim()) return false;
+  const lower = mediaKey.trim().toLowerCase();
+  for (let i = 0; i < DRM_MEDIA_KEY_PREFIXES.length; i += 1) {
+    if (lower.startsWith(DRM_MEDIA_KEY_PREFIXES[i])) return true;
+  }
+  if (lower.startsWith('web:')) {
+    const rest = lower.slice(4);
+    const slashIdx = rest.indexOf('/');
+    const host = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+    const pathname = slashIdx >= 0 ? rest.slice(slashIdx) : '/';
+    if (hostMatchesDrmSuffix(host)) return true;
+    if (
+      (host === 'amazon.com' || /^amazon\.[a-z.]+$/.test(host)) &&
+      /\/(?:gp\/video|detail|watch)\b/i.test(pathname)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSessionOnlyCache(mediaKey, options = {}) {
+  return Boolean(options?.ephemeral) || isDrmMediaKey(mediaKey);
+}
+
+let sessionCacheTail = Promise.resolve();
+
+function runSessionCacheOp(fn) {
+  const prev = sessionCacheTail;
+  const run = (async () => {
+    try {
+      await prev;
+    } catch {
+      // Ignore prior operation failure
+    }
+    return await fn();
+  })();
+  sessionCacheTail = (async () => {
+    try {
+      await run;
+    } catch {
+      // Keep queue alive
+    }
+  })();
+  return run;
+}
+
+async function readSessionCacheMap() {
+  if (typeof chrome === 'undefined' || !chrome.storage?.session) {
+    return {};
+  }
+  const stored = await chrome.storage.session.get(SESSION_CACHE_STORAGE_KEY);
+  const map = stored?.[SESSION_CACHE_STORAGE_KEY];
+  return map && typeof map === 'object' ? { ...map } : {};
+}
+
+async function writeSessionCacheMap(map) {
+  if (typeof chrome === 'undefined' || !chrome.storage?.session) return;
+  const entries = Object.entries(map);
+  if (entries.length > MAX_SESSION_CACHE_TITLES) {
+    entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+    entries.length = MAX_SESSION_CACHE_TITLES;
+  }
+  const trimmed = Object.fromEntries(entries);
+  await chrome.storage.session.set({ [SESSION_CACHE_STORAGE_KEY]: trimmed });
+}
+
+async function readSessionRecord(cacheKey, mediaKey, normLang) {
+  const map = await readSessionCacheMap();
+  const record = map[cacheKey];
+  if (!record) return createEmptyRecord(mediaKey, normLang);
+  return {
+    cacheKey,
+    mediaKey: record.mediaKey || mediaKey,
+    language: normalizeLanguage(record.language || normLang),
+    title: typeof record.title === 'string' ? record.title : '',
+    updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
+    cues: Array.isArray(record.cues) ? record.cues : [],
+    coveredRanges: Array.isArray(record.coveredRanges) ? record.coveredRanges : []
+  };
+}
+
+function mutateSessionRecord(cacheKey, mutator) {
+  return runSessionCacheOp(async () => {
+    const map = await readSessionCacheMap();
+    const result = mutator(map[cacheKey] || null);
+    if (result.dirty) {
+      map[cacheKey] = result.record;
+      await writeSessionCacheMap(map);
+    }
+    return result.record;
+  });
+}
+
+function deleteSessionRecord(cacheKey) {
+  return runSessionCacheOp(async () => {
+    const map = await readSessionCacheMap();
+    if (Object.prototype.hasOwnProperty.call(map, cacheKey)) {
+      delete map[cacheKey];
+      await writeSessionCacheMap(map);
+    }
+  });
+}
+
+export async function purgeDrmRecordsFromIndexedDb() {
+  if (typeof indexedDB === 'undefined') return 0;
+  const db = await openCacheDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.openCursor();
+      let removed = 0;
+
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const val = cursor.value;
+        const mk = val?.mediaKey || String(cursor.key || '').split('::')[0];
+        if (isDrmMediaKey(mk)) {
+          cursor.delete();
+          removed += 1;
+        }
+        cursor.continue();
+      };
+
+      req.onerror = () => {
+        reject(req.error || new Error('Failed to purge DRM records from IndexedDB.'));
+      };
+
+      tx.oncomplete = () => resolve(removed);
+      tx.onerror = () => reject(tx.error || new Error('Purge transaction failed.'));
+      tx.onabort = () => reject(tx.error || new Error('Purge transaction aborted.'));
+    });
+  } finally {
+    db.close();
+  }
+}
 
 export function normalizeLanguage(language) {
   const cleaned = typeof language === 'string' ? language.trim().toLowerCase() : '';
@@ -261,21 +459,25 @@ function deleteRecordByKey(db, cacheKey) {
   });
 }
 
-export async function getTitleCache(mediaKey, language) {
+export async function getTitleCache(mediaKey, language, options = {}) {
   if (!mediaKey) {
     return createEmptyRecord('', language);
   }
-  const cacheKey = makeCacheKey(mediaKey, language);
+  const normLang = normalizeLanguage(language);
+  const cacheKey = makeCacheKey(mediaKey, normLang);
+  if (isSessionOnlyCache(mediaKey, options)) {
+    return await readSessionRecord(cacheKey, mediaKey, normLang);
+  }
   const db = await openCacheDb();
   try {
     const record = await readRecordByKey(db, cacheKey);
     if (!record) {
-      return createEmptyRecord(mediaKey, language);
+      return createEmptyRecord(mediaKey, normLang);
     }
     return {
       cacheKey,
       mediaKey: record.mediaKey || mediaKey,
-      language: normalizeLanguage(record.language || language),
+      language: normalizeLanguage(record.language || normLang),
       title: typeof record.title === 'string' ? record.title : '',
       updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
       cues: Array.isArray(record.cues) ? record.cues : [],
@@ -286,7 +488,7 @@ export async function getTitleCache(mediaKey, language) {
   }
 }
 
-export async function upsertCue(mediaKey, language, title, cue) {
+export async function upsertCue(mediaKey, language, title, cue, options = {}) {
   if (!mediaKey) {
     return createEmptyRecord('', language);
   }
@@ -294,39 +496,45 @@ export async function upsertCue(mediaKey, language, title, cue) {
   const cacheKey = makeCacheKey(mediaKey, normLang);
   const normalizedCue = normalizeCue(cue);
 
+  const mutator = (existing) => {
+    const base = existing || createEmptyRecord(mediaKey, normLang);
+    if (!normalizedCue) {
+      return { dirty: false, record: base };
+    }
+
+    const { cues } = upsertCueIntoList(base.cues, normalizedCue, MAX_CUES_PER_TITLE);
+    const cueRange = [
+      Math.max(0, normalizedCue.startSec - CUE_PAD_START_SEC),
+      normalizedCue.endSec + CUE_PAD_END_SEC
+    ];
+    const coveredRanges = mergeIntervals(base.coveredRanges, cueRange, COVERED_GAP_SEC);
+
+    const record = {
+      cacheKey,
+      mediaKey,
+      language: normLang,
+      title: (typeof title === 'string' && title.trim()) ? title.trim() : (base.title || ''),
+      updatedAt: Date.now(),
+      cues,
+      coveredRanges
+    };
+
+    return { dirty: true, record };
+  };
+
+  if (isSessionOnlyCache(mediaKey, options)) {
+    return await mutateSessionRecord(cacheKey, mutator);
+  }
+
   const db = await openCacheDb();
   try {
-    return await mutateRecordByKey(db, cacheKey, (existing) => {
-      const base = existing || createEmptyRecord(mediaKey, normLang);
-      if (!normalizedCue) {
-        return { dirty: false, record: base };
-      }
-
-      const { cues } = upsertCueIntoList(base.cues, normalizedCue, MAX_CUES_PER_TITLE);
-      const cueRange = [
-        Math.max(0, normalizedCue.startSec - CUE_PAD_START_SEC),
-        normalizedCue.endSec + CUE_PAD_END_SEC
-      ];
-      const coveredRanges = mergeIntervals(base.coveredRanges, cueRange, COVERED_GAP_SEC);
-
-      const record = {
-        cacheKey,
-        mediaKey,
-        language: normLang,
-        title: (typeof title === 'string' && title.trim()) ? title.trim() : (base.title || ''),
-        updatedAt: Date.now(),
-        cues,
-        coveredRanges
-      };
-
-      return { dirty: true, record };
-    });
+    return await mutateRecordByKey(db, cacheKey, mutator);
   } finally {
     db.close();
   }
 }
 
-export async function markCoveredSpan(mediaKey, language, title, startSec, endSec) {
+export async function markCoveredSpan(mediaKey, language, title, startSec, endSec, options = {}) {
   if (!mediaKey) {
     return createEmptyRecord('', language);
   }
@@ -336,30 +544,36 @@ export async function markCoveredSpan(mediaKey, language, title, startSec, endSe
   const rawEnd = Number(endSec);
   const isValidSpan = Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawEnd > rawStart;
 
+  const mutator = (existing) => {
+    const base = existing || createEmptyRecord(mediaKey, normLang);
+    if (!isValidSpan) {
+      return { dirty: false, record: base };
+    }
+
+    const clampedStart = Math.max(0, rawStart);
+    const clampedEnd = Math.max(clampedStart, rawEnd);
+    const coveredRanges = mergeIntervals(base.coveredRanges, [clampedStart, clampedEnd], COVERED_GAP_SEC);
+
+    const record = {
+      cacheKey,
+      mediaKey,
+      language: normLang,
+      title: (typeof title === 'string' && title.trim()) ? title.trim() : (base.title || ''),
+      updatedAt: Date.now(),
+      cues: Array.isArray(base.cues) ? base.cues : [],
+      coveredRanges
+    };
+
+    return { dirty: true, record };
+  };
+
+  if (isSessionOnlyCache(mediaKey, options)) {
+    return await mutateSessionRecord(cacheKey, mutator);
+  }
+
   const db = await openCacheDb();
   try {
-    return await mutateRecordByKey(db, cacheKey, (existing) => {
-      const base = existing || createEmptyRecord(mediaKey, normLang);
-      if (!isValidSpan) {
-        return { dirty: false, record: base };
-      }
-
-      const clampedStart = Math.max(0, rawStart);
-      const clampedEnd = Math.max(clampedStart, rawEnd);
-      const coveredRanges = mergeIntervals(base.coveredRanges, [clampedStart, clampedEnd], COVERED_GAP_SEC);
-
-      const record = {
-        cacheKey,
-        mediaKey,
-        language: normLang,
-        title: (typeof title === 'string' && title.trim()) ? title.trim() : (base.title || ''),
-        updatedAt: Date.now(),
-        cues: Array.isArray(base.cues) ? base.cues : [],
-        coveredRanges
-      };
-
-      return { dirty: true, record };
-    });
+    return await mutateRecordByKey(db, cacheKey, mutator);
   } finally {
     db.close();
   }
@@ -500,7 +714,7 @@ export function computeCoveredRangesFromCues(cues, maxGapSec = IMPORT_COVERED_GA
   return mergeIntervals(spans, null, maxGapSec);
 }
 
-export async function replaceTitleCache(mediaKey, language, title, cues) {
+export async function replaceTitleCache(mediaKey, language, title, cues, options = {}) {
   if (!mediaKey) {
     return createEmptyRecord('', language);
   }
@@ -522,29 +736,51 @@ export async function replaceTitleCache(mediaKey, language, title, cues) {
   }
 
   const coveredRanges = computeCoveredRangesFromCues(normalizedCues, IMPORT_COVERED_GAP_SEC);
+  const mutator = (existing) => {
+    const record = {
+      cacheKey,
+      mediaKey,
+      language: normLang,
+      title: (typeof title === 'string' && title.trim()) ? title.trim() : (existing?.title || ''),
+      updatedAt: Date.now(),
+      cues: normalizedCues,
+      coveredRanges
+    };
+    return { dirty: true, record };
+  };
+
+  if (isSessionOnlyCache(mediaKey, options)) {
+    return await mutateSessionRecord(cacheKey, mutator);
+  }
 
   const db = await openCacheDb();
   try {
-    return await mutateRecordByKey(db, cacheKey, (existing) => {
-      const record = {
-        cacheKey,
-        mediaKey,
-        language: normLang,
-        title: (typeof title === 'string' && title.trim()) ? title.trim() : (existing?.title || ''),
-        updatedAt: Date.now(),
-        cues: normalizedCues,
-        coveredRanges
-      };
-      return { dirty: true, record };
-    });
+    return await mutateRecordByKey(db, cacheKey, mutator);
   } finally {
     db.close();
   }
 }
 
-export async function clearTitleCache(mediaKey, language) {
+export async function clearTitleCache(mediaKey, language, options = {}) {
   if (!mediaKey) return;
   const cacheKey = makeCacheKey(mediaKey, language);
+  await deleteSessionRecord(cacheKey);
+  if (isSessionOnlyCache(mediaKey, options)) {
+    // Also clean any stale IndexedDB record if one existed prior to session-only enforcement
+    if (typeof indexedDB !== 'undefined') {
+      try {
+        const db = await openCacheDb();
+        try {
+          await deleteRecordByKey(db, cacheKey);
+        } finally {
+          db.close();
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return;
+  }
   const db = await openCacheDb();
   try {
     await deleteRecordByKey(db, cacheKey);
