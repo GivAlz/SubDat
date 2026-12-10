@@ -73,9 +73,22 @@ let currentState = {
     hasHostPermission: false,
     mediaKey: null,
     cachedCueCount: 0,
-    language: null
+    language: null,
+    hasDrm: false,
+    mseAvailable: false,
+    mseBufferedCount: 0
   }
 };
+
+function isYoutubeUrl(urlString) {
+  if (!urlString) return false;
+  try {
+    const host = new URL(urlString).hostname.toLowerCase().replace(/^www\./, '');
+    return host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
+  } catch {
+    return false;
+  }
+}
 
 function isInternalPageUrl(urlString) {
   return typeof urlString === 'string' && /^(chrome|chrome-extension|edge|about):/i.test(urlString);
@@ -230,7 +243,10 @@ async function probeActiveTabCache() {
         hasHostPermission: false,
         mediaKey: null,
         cachedCueCount: 0,
-        language: null
+        language: null,
+        hasDrm: false,
+        mseAvailable: false,
+        mseBufferedCount: 0
       };
       renderSession();
       return currentState.probedTab;
@@ -246,7 +262,18 @@ async function probeActiveTabCache() {
       }
     }
 
-    const mediaInfo = await probeTabMediaInfo(tab.id);
+    let mediaInfo = await probeTabMediaInfo(tab.id);
+    if (!mediaInfo && (hasHostPermission || isYoutubeUrl(tab.url))) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['content/overlay.js']
+        });
+        mediaInfo = await probeTabMediaInfo(tab.id);
+      } catch {
+        // Tab cannot be scripted yet; fall back to URL-derived key
+      }
+    }
     const mediaKey = mediaInfo?.mediaKey || deriveMediaKeyFromUrl(tab.url);
     const language = currentState.settings?.language || 'auto';
 
@@ -272,7 +299,10 @@ async function probeActiveTabCache() {
       hasHostPermission,
       mediaKey,
       cachedCueCount,
-      language: resolvedLang
+      language: resolvedLang,
+      hasDrm: Boolean(mediaInfo?.hasDrm),
+      mseAvailable: Boolean(mediaInfo?.mseAvailable),
+      mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0
     };
     renderSession();
     return currentState.probedTab;
@@ -401,6 +431,7 @@ function renderSession() {
   const isCapturing = session.captureState === 'capturing';
   const isCacheOnly = isCapturing && session.captureMode === 'cache-only';
   const isLookahead = isCapturing && session.captureMode === 'lookahead';
+  const isMsePreload = isCapturing && session.captureMode === 'mse-preload';
   const isBusy = session.captureState === 'starting' || session.captureState === 'stopping';
   const lookaheadSelected = Boolean(els.lookaheadToggle.checked);
   const probed = currentState.probedTab;
@@ -408,20 +439,25 @@ function renderSession() {
   els.toggleBtn.disabled = isBusy;
   els.toggleBtn.classList.toggle('is-stop', isCapturing);
   if (session.captureState === 'starting') {
-    els.toggleBtn.textContent = session.captureMode === 'lookahead'
-      ? 'Starting Lookahead...'
-      : 'Starting...';
+    els.toggleBtn.textContent =
+      session.captureMode === 'mse-preload'
+        ? 'Starting Pre-load...'
+        : session.captureMode === 'lookahead'
+          ? 'Starting Lookahead...'
+          : 'Starting...';
   } else if (session.captureState === 'stopping') {
     els.toggleBtn.textContent = 'Stopping...';
   } else if (isCacheOnly) {
     els.toggleBtn.textContent = 'Stop Cached Subtitles';
+  } else if (isMsePreload) {
+    els.toggleBtn.textContent = 'Stop Pre-loaded Subtitles';
   } else if (isLookahead) {
     els.toggleBtn.textContent = 'Stop Studio Lookahead';
   } else if (isCapturing) {
     els.toggleBtn.textContent = 'Stop Live Subtitles';
   } else {
     els.toggleBtn.textContent = lookaheadSelected
-      ? 'Start Studio Lookahead'
+      ? (probed.mseAvailable ? 'Start Pre-loaded Subtitles' : 'Start Studio Lookahead')
       : 'Start Live Subtitles';
   }
 
@@ -429,7 +465,14 @@ function renderSession() {
   els.resyncLeadBtn.disabled = isBusy;
 
   els.lookaheadToggle.disabled = isCapturing || isBusy;
-  els.lookaheadNote.hidden = !(isLookahead || lookaheadSelected);
+  els.lookaheadNote.hidden = !(isLookahead || isMsePreload || lookaheadSelected);
+  if (isMsePreload || (!isLookahead && probed.mseAvailable)) {
+    els.lookaheadNote.textContent =
+      'Non-DRM audio buffer detected — pre-loads clean long chunks in a single tab (no 2nd tab, no warm-up wait).';
+  } else {
+    els.lookaheadNote.textContent =
+      'Turns this tab into a muted 3× service tab (2× fallback, 12×12 video behind a white cover) and opens a viewer tab (~3.5 s warm-up for a 10 s buffer). Uses 2 concurrent streams on DRM sites.';
+  }
 
   const canPlayCachedOffline =
     !isCapturing && !isBusy && Boolean(probed.mediaKey) && probed.cachedCueCount > 0;
@@ -440,8 +483,8 @@ function renderSession() {
     els.cachePlayBtn.textContent = `Play Cached Subtitles (${probed.cachedCueCount} ${cueLabel} · offline)`;
   }
 
-  els.liveMeterRow.hidden = !isCapturing || isCacheOnly;
-  if (isCapturing && !isCacheOnly) {
+  els.liveMeterRow.hidden = !isCapturing || isCacheOnly || isMsePreload;
+  if (isCapturing && !isCacheOnly && !isMsePreload) {
     const pct = Math.min(100, Math.round((session.audioRms || 0) * 650));
     els.meterFill.style.inlineSize = `${pct}%`;
     if (isLookahead) {
@@ -474,9 +517,11 @@ function renderSession() {
     els.cachedReplayPill.hidden = !(isCapturing && session.usingCache);
     els.cachedReplayPill.textContent = isCacheOnly
       ? 'Offline SRT'
-      : isLookahead
-        ? 'Studio Lookahead'
-        : 'Cached replay';
+      : isMsePreload
+        ? 'Pre-loaded'
+        : isLookahead
+          ? 'Studio Lookahead'
+          : 'Cached replay';
   } else {
     els.mediaCacheInfo.textContent = '';
     els.mediaCacheInfo.title = '';
@@ -491,6 +536,14 @@ function renderSession() {
     const tabLabel = session.activeTabTitle ? ` "${session.activeTabTitle}"` : ' active tab';
     if (isCacheOnly) {
       els.statusBanner.textContent = `Playing cached subtitles (offline) for${tabLabel}`;
+    } else if (isMsePreload) {
+      if (session.wsState === 'reconnecting') {
+        els.statusBanner.textContent = 'Reconnecting to local ASR server...';
+      } else if (session.wsState === 'connecting') {
+        els.statusBanner.textContent = `Connecting pre-loader for${tabLabel}...`;
+      } else {
+        els.statusBanner.textContent = `Pre-loading studio subtitles (single tab) for${tabLabel}`;
+      }
     } else if (isLookahead) {
       const delaySec = Math.max(1, Math.round(session.lookaheadDelaySec || 10));
       const cushion =
@@ -766,11 +819,43 @@ async function handleToggleCapture() {
         );
       }
 
-      // Acquire tabCapture streamId on the clicked tab (repurposed as the muted lead tab)
+      let mediaInfo = await probeTabMediaInfo(tab.id);
+      if (!mediaInfo) {
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ['content/overlay.js']
+          });
+          mediaInfo = await probeTabMediaInfo(tab.id);
+        } catch {
+          mediaInfo = null;
+        }
+      }
+
+      const mediaKey =
+        mediaInfo?.mediaKey ||
+        currentState.probedTab.mediaKey ||
+        deriveMediaKeyFromUrl(tab.url);
+
+      // Non-DRM MSE audio buffer available (e.g. YouTube): pre-load cleanly in a single tab
+      if (mediaInfo?.mseAvailable) {
+        els.toggleBtn.textContent = 'Starting Pre-load...';
+        const resp = await chrome.runtime.sendMessage({
+          type: 'START_MSE_LOOKAHEAD',
+          tabId: tab.id,
+          tabTitle: tab.title || '',
+          mediaKey
+        });
+        if (!resp?.ok) {
+          throw new Error(resp?.error || 'Failed to start MSE pre-loaded subtitles.');
+        }
+        return;
+      }
+
+      // DRM / non-MSE fallback: acquire tabCapture streamId on the clicked tab (muted lead tab)
       const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
 
       let initialTime = 0;
-      const mediaInfo = await probeTabMediaInfo(tab.id);
       if (mediaInfo && Number.isFinite(mediaInfo.currentTime)) {
         initialTime = Math.max(0, mediaInfo.currentTime);
       } else {
@@ -786,11 +871,6 @@ async function handleToggleCapture() {
           initialTime = 0;
         }
       }
-
-      const mediaKey =
-        mediaInfo?.mediaKey ||
-        currentState.probedTab.mediaKey ||
-        deriveMediaKeyFromUrl(tab.url);
 
       const resp = await chrome.runtime.sendMessage({
         type: 'START_LOOKAHEAD',

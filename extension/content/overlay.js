@@ -65,6 +65,7 @@
     lastUrl: window.location.href,
     cacheOnly: false,
     lookaheadViewer: false,
+    msePreload: false,
     lookaheadBuffering: false,
     lookaheadLeadTime: null,
     lookaheadDelaySec: 10,
@@ -95,6 +96,214 @@
   let lastViewerSyncAt = 0;
   let lastCacheEvalAt = 0;
   let suppressNextSeekEvent = false;
+  let mseDecodeCtx = null;
+  let mseProbeSeq = 0;
+  const mseProbePending = new Map();
+  const mseProcessedKeys = new Set();
+
+  function hasDrmOnPage() {
+    const videos = collectVideos(document);
+    for (let i = 0; i < videos.length; i += 1) {
+      if (videos[i] && videos[i].mediaKeys != null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function probeMseStatus(timeoutMs = 250) {
+    return new Promise((resolve) => {
+      mseProbeSeq += 1;
+      const requestId = mseProbeSeq;
+      const timer = setTimeout(() => {
+        mseProbePending.delete(requestId);
+        resolve({ available: false, encrypted: hasDrmOnPage(), bufferedCount: 0, mimeType: '' });
+      }, timeoutMs);
+
+      mseProbePending.set(requestId, (status) => {
+        clearTimeout(timer);
+        resolve(status);
+      });
+
+      try {
+        window.postMessage(
+          { source: 'rtsubs-ext', type: 'MSE_PROBE', requestId },
+          '*'
+        );
+      } catch {
+        clearTimeout(timer);
+        mseProbePending.delete(requestId);
+        resolve({ available: false, encrypted: hasDrmOnPage(), bufferedCount: 0, mimeType: '' });
+      }
+    });
+  }
+
+  function startMseStream(fromTime = 0, { clearProcessed = false } = {}) {
+    if (clearProcessed) {
+      mseProcessedKeys.clear();
+    }
+    const safeFrom = Number.isFinite(Number(fromTime)) ? Math.max(0, Number(fromTime)) : 0;
+    try {
+      window.postMessage(
+        { source: 'rtsubs-ext', type: 'MSE_START', fromTime: safeFrom },
+        '*'
+      );
+    } catch {
+      // Ignore postMessage failures
+    }
+  }
+
+  async function stopMseStream() {
+    mseProcessedKeys.clear();
+    try {
+      window.postMessage({ source: 'rtsubs-ext', type: 'MSE_STOP' }, '*');
+    } catch {
+      // Ignore postMessage failures
+    }
+    if (mseDecodeCtx) {
+      const ctxToClose = mseDecodeCtx;
+      mseDecodeCtx = null;
+      try {
+        await ctxToClose.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  function bytesToBase64(uint8) {
+    const CHUNK = 0x8000;
+    const parts = [];
+    for (let i = 0; i < uint8.length; i += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, uint8.subarray(i, i + CHUNK)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function downsampleAudioBufferToPcm16(audioBuffer, targetRate = 16000) {
+    const srcRate = audioBuffer.sampleRate;
+    const srcLen = audioBuffer.length;
+    const numChannels = audioBuffer.numberOfChannels;
+    if (!srcLen || !numChannels || !Number.isFinite(srcRate) || srcRate <= 0) {
+      return new Uint8Array(0);
+    }
+
+    const mono = new Float32Array(srcLen);
+    const invCh = 1 / numChannels;
+    for (let ch = 0; ch < numChannels; ch += 1) {
+      const data = audioBuffer.getChannelData(ch);
+      for (let i = 0; i < srcLen; i += 1) {
+        mono[i] += data[i] * invCh;
+      }
+    }
+
+    const ratio = srcRate / targetRate;
+    const outLen = Math.max(1, Math.floor(srcLen / ratio));
+    const pcm16 = new Int16Array(outLen);
+
+    if (ratio >= 1) {
+      for (let i = 0; i < outLen; i += 1) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(srcLen, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = start; j < end; j += 1) {
+          sum += mono[j];
+        }
+        const s = Math.max(-1, Math.min(1, sum / (end - start)));
+        pcm16[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+      }
+    } else {
+      for (let i = 0; i < outLen; i += 1) {
+        const pos = i * ratio;
+        const idx = Math.min(srcLen - 1, Math.floor(pos));
+        const nextIdx = Math.min(srcLen - 1, idx + 1);
+        const frac = pos - idx;
+        const val = mono[idx] + (mono[nextIdx] - mono[idx]) * frac;
+        const s = Math.max(-1, Math.min(1, val));
+        pcm16[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+      }
+    }
+
+    return new Uint8Array(pcm16.buffer);
+  }
+
+  async function decodeAndForwardMseSegment(msg) {
+    if (!state.msePreload || !state.visible) return;
+    const rawBuffer = msg.initAndMediaBuffer;
+    const startSec = Number(msg.startSec);
+    if (!(rawBuffer instanceof ArrayBuffer) || rawBuffer.byteLength < 16 || !Number.isFinite(startSec)) {
+      return;
+    }
+
+    const dedupKey = `${Math.round(startSec * 4)}`;
+    if (mseProcessedKeys.has(dedupKey)) return;
+    mseProcessedKeys.add(dedupKey);
+    if (mseProcessedKeys.size > 400) {
+      const oldest = mseProcessedKeys.values().next().value;
+      mseProcessedKeys.delete(oldest);
+    }
+
+    try {
+      if (!mseDecodeCtx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        mseDecodeCtx = new AudioCtx();
+      }
+
+      const decoded = await mseDecodeCtx.decodeAudioData(rawBuffer.slice(0));
+      if (!state.msePreload || !state.visible) return;
+
+      const durationSec = Number.isFinite(decoded.duration) ? decoded.duration : 0;
+      if (durationSec < 0.05) return;
+
+      // Skip segments whose audio span is already fully transcribed in IndexedDB
+      if (
+        state.coveredRanges.length > 0 &&
+        durationSec > 1.0 &&
+        isTimeInRanges(startSec + 0.4, state.coveredRanges, 0) &&
+        isTimeInRanges(startSec + durationSec - 0.4, state.coveredRanges, 0)
+      ) {
+        return;
+      }
+
+      const pcmBytes = downsampleAudioBufferToPcm16(decoded, 16000);
+      if (pcmBytes.byteLength < 640) return;
+
+      await sendRuntimeMessage({
+        type: 'MSE_DECODED_SEGMENT',
+        startSec: Math.max(0, startSec),
+        durationSec,
+        pcmBase64: bytesToBase64(pcmBytes)
+      });
+    } catch {
+      // Ignore corrupt or unsupported partial segments
+    }
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || event.data.source !== 'rtsubs-mse') return;
+    const msg = event.data;
+
+    if (msg.type === 'MSE_STATUS') {
+      const resolver = mseProbePending.get(msg.requestId);
+      if (resolver) {
+        mseProbePending.delete(msg.requestId);
+        resolver({
+          available: Boolean(msg.available) && !msg.encrypted && !hasDrmOnPage(),
+          encrypted: Boolean(msg.encrypted) || hasDrmOnPage(),
+          bufferedCount: Number.isFinite(Number(msg.bufferedCount)) ? Number(msg.bufferedCount) : 0,
+          mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : ''
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'MSE_SEGMENT') {
+      if (state.msePreload && state.visible) {
+        decodeAndForwardMseSegment(msg);
+      }
+    }
+  });
 
   async function sendRuntimeMessage(message) {
     try {
@@ -400,7 +609,7 @@
   }
 
   function evaluateCachePlayback(video, force = false) {
-    if (state.cacheOnly || state.lookaheadViewer) {
+    if (state.cacheOnly || state.lookaheadViewer || state.msePreload) {
       if (!video || !video.isConnected) {
         if (state.cachedDisplaySegments.length > 0 || state.cachedRenderKey) {
           state.cachedDisplaySegments = [];
@@ -482,7 +691,7 @@
     state.replayableRanges = [];
     state.cachedDisplaySegments = [];
     state.cachedRenderKey = '';
-    if (state.usingCache && !state.cacheOnly && !state.lookaheadViewer) {
+    if (state.usingCache && !state.cacheOnly && !state.lookaheadViewer && !state.msePreload) {
       state.usingCache = false;
       sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: false });
     }
@@ -520,7 +729,7 @@
           return;
         }
         sendMediaSync(video, true);
-        if (state.cacheOnly || state.usingCache) {
+        if (state.cacheOnly || state.msePreload || state.usingCache) {
           evaluateCachePlayback(video, true);
         } else if (state.finals.length > 0 || state.live !== null) {
           resetAutoClearTimer();
@@ -551,6 +760,14 @@
           const wasProgrammatic = suppressNextSeekEvent;
           suppressNextSeekEvent = false;
           sendViewerSync(video, { force: true, seeked: !wasProgrammatic });
+          evaluateCachePlayback(video, true);
+          scheduleRender();
+          return;
+        }
+        if (state.msePreload) {
+          state.cachedRenderKey = '';
+          const seekTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+          startMseStream(seekTime, { clearProcessed: true });
           evaluateCachePlayback(video, true);
           scheduleRender();
           return;
@@ -679,6 +896,12 @@
         sendViewerSync(activeVideo, { force: true, seeked: false });
       } else {
         sendMediaSync(activeVideo, true);
+        if (state.msePreload) {
+          startMseStream(
+            Number.isFinite(activeVideo.currentTime) ? Math.max(0, activeVideo.currentTime) : 0,
+            { clearProcessed: true }
+          );
+        }
       }
       scheduleRender();
     } else if (state.lookaheadViewer) {
@@ -1071,7 +1294,7 @@
   function computeDisplayLines() {
     let segments;
 
-    if (state.cacheOnly || state.lookaheadViewer || state.usingCache) {
+    if (state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache) {
       segments = state.cachedDisplaySegments;
     } else {
       const now = Date.now();
@@ -1459,12 +1682,26 @@
 
   function resetAutoClearTimer() {
     clearAutoClearTimer();
-    if (state.cacheOnly || state.lookaheadViewer || state.usingCache || (boundVideo && boundVideo.paused)) {
+    if (
+      state.cacheOnly ||
+      state.lookaheadViewer ||
+      state.msePreload ||
+      state.usingCache ||
+      (boundVideo && boundVideo.paused)
+    ) {
       return;
     }
     state.autoClearTimer = setTimeout(() => {
       state.autoClearTimer = null;
-      if (state.cacheOnly || state.lookaheadViewer || state.usingCache || (boundVideo && boundVideo.paused)) return;
+      if (
+        state.cacheOnly ||
+        state.lookaheadViewer ||
+        state.msePreload ||
+        state.usingCache ||
+        (boundVideo && boundVideo.paused)
+      ) {
+        return;
+      }
       if (state.finals.length > 0 || state.live !== null) {
         state.finals = [];
         state.live = null;
@@ -1534,7 +1771,9 @@
     }
 
     const labelParts = ['RTSubs'];
-    if (state.lookaheadViewer) {
+    if (state.msePreload) {
+      labelParts.push('Pre-loaded');
+    } else if (state.lookaheadViewer) {
       labelParts.push('Studio Lookahead');
     } else if (state.cacheOnly) {
       labelParts.push('Cached');
@@ -1544,7 +1783,7 @@
     }
     statusBadgeEl.textContent = labelParts.join(' · ');
     latencyEl.textContent =
-      !state.cacheOnly && !state.lookaheadViewer && !state.usingCache && state.latencyMs != null
+      !state.cacheOnly && !state.lookaheadViewer && !state.msePreload && !state.usingCache && state.latencyMs != null
         ? `${Math.round(state.latencyMs)} ms`
         : '';
 
@@ -1557,6 +1796,7 @@
     const showInitialWaitingState =
       !state.cacheOnly &&
       !state.lookaheadViewer &&
+      !state.msePreload &&
       !state.usingCache &&
       !hasSubtitles &&
       (!state.hasReceivedSubtitle ||
@@ -1666,12 +1906,24 @@
     if (!message) return;
 
     if (message.type === 'PROBE_MEDIA_INFO') {
-      const video = boundVideo || findActiveVideo();
-      const hasVideo = Boolean(video);
-      const mediaKey = deriveMediaKey(window.location.href, hasVideo);
-      const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
-      sendResponse({ ok: true, mediaKey, currentTime, hasVideo });
-      return;
+      (async () => {
+        const video = boundVideo || findActiveVideo();
+        const hasVideo = Boolean(video);
+        const mediaKey = deriveMediaKey(window.location.href, hasVideo);
+        const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
+        const mseStatus = await probeMseStatus(250);
+        const hasDrm = hasDrmOnPage() || Boolean(mseStatus.encrypted);
+        sendResponse({
+          ok: true,
+          mediaKey,
+          currentTime,
+          hasVideo,
+          hasDrm,
+          mseAvailable: Boolean(mseStatus.available) && !hasDrm,
+          mseBufferedCount: mseStatus.bufferedCount || 0
+        });
+      })();
+      return true;
     }
 
     if (message.type === 'OVERLAY_CONFIG') {
@@ -1679,17 +1931,29 @@
       if (message.settings) {
         normalizeSettings(message.settings);
       }
+      if (typeof message.msePreload === 'boolean') {
+        state.msePreload = message.msePreload;
+      } else if (message.status === 'listening' || message.lookaheadViewer || message.cacheOnly) {
+        state.msePreload = false;
+      }
       if (typeof message.lookaheadViewer === 'boolean') {
         state.lookaheadViewer = message.lookaheadViewer;
-      } else if (message.status === 'listening') {
+      } else if (message.status === 'listening' || state.msePreload) {
         state.lookaheadViewer = false;
       }
       if (typeof message.cacheOnly === 'boolean') {
         state.cacheOnly = message.cacheOnly;
-      } else if (message.status === 'listening' || state.lookaheadViewer) {
+      } else if (message.status === 'listening' || state.lookaheadViewer || state.msePreload) {
         state.cacheOnly = false;
       }
-      if (state.lookaheadViewer) {
+      if (state.msePreload) {
+        state.usingCache = true;
+        state.backendLabel = '';
+        state.hasReceivedSubtitle = true;
+        state.finals = [];
+        state.live = null;
+        clearAutoClearTimer();
+      } else if (state.lookaheadViewer) {
         state.usingCache = true;
         state.backendLabel = '';
         state.hasReceivedSubtitle = true;
@@ -1715,12 +1979,18 @@
       }
       if (message.status) {
         state.status = message.status;
-        if (message.status === 'listening' && !state.cacheOnly && !state.lookaheadViewer) {
+        if (message.status === 'listening' && !state.cacheOnly && !state.lookaheadViewer && !state.msePreload) {
           state.hasReceivedSubtitle = false;
         }
       }
       startVideoMonitoring();
-      if (state.lookaheadViewer && boundVideo && boundVideo.isConnected) {
+      if (state.msePreload) {
+        const currentPos =
+          boundVideo && Number.isFinite(boundVideo.currentTime)
+            ? Math.max(0, boundVideo.currentTime)
+            : 0;
+        startMseStream(currentPos, { clearProcessed: Boolean(message.resetMse) });
+      } else if (state.lookaheadViewer && boundVideo && boundVideo.isConnected) {
         applyLookaheadPlaybackControl(boundVideo, !state.lookaheadBuffering);
       }
       scheduleRender();
@@ -1761,7 +2031,7 @@
       state.visible = true;
       state.status = message.status || state.status;
       state.statusMessage = message.message || '';
-      if (!state.lookaheadViewer && message.backendInfo?.backend) {
+      if (!state.lookaheadViewer && !state.msePreload && message.backendInfo?.backend) {
         state.backendLabel = `${message.backendInfo.backend} (${message.backendInfo.engine || 'local'})`;
       }
       startVideoMonitoring();
@@ -1777,7 +2047,10 @@
       if (typeof message.lookaheadViewer === 'boolean') {
         state.lookaheadViewer = message.lookaheadViewer;
       }
-      const isStaticCacheMode = state.cacheOnly || state.lookaheadViewer;
+      if (typeof message.msePreload === 'boolean') {
+        state.msePreload = message.msePreload;
+      }
+      const isStaticCacheMode = state.cacheOnly || state.lookaheadViewer || state.msePreload;
       if (!isStaticCacheMode && message.mediaKey && state.mediaKey && message.mediaKey !== state.mediaKey) {
         sendResponse({ ok: true });
         return;
@@ -1799,6 +2072,13 @@
       state.coveredRanges = cloneRanges(message.coveredRanges);
       state.replayableRanges = cloneRanges(message.coveredRanges);
       state.cachedRenderKey = '';
+      if (state.msePreload && message.resetMse) {
+        const currentPos =
+          boundVideo && Number.isFinite(boundVideo.currentTime)
+            ? Math.max(0, boundVideo.currentTime)
+            : 0;
+        startMseStream(currentPos, { clearProcessed: true });
+      }
       if (boundVideo && boundVideo.isConnected) {
         evaluateCachePlayback(boundVideo, true);
       } else if (!isStaticCacheMode && state.usingCache) {
@@ -1812,7 +2092,11 @@
     if (message.type === 'CACHE_UPDATED') {
       state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
       state.coveredRanges = cloneRanges(message.coveredRanges);
-      if ((state.cacheOnly || state.lookaheadViewer || state.usingCache) && boundVideo && boundVideo.isConnected) {
+      if (
+        (state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache) &&
+        boundVideo &&
+        boundVideo.isConnected
+      ) {
         evaluateCachePlayback(boundVideo, true);
       }
       sendResponse({ ok: true });
@@ -1820,7 +2104,7 @@
     }
 
     if (message.type === 'SUBTITLE_UPDATE' && message.subtitle) {
-      if (state.cacheOnly || state.lookaheadViewer || state.usingCache) {
+      if (state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache) {
         sendResponse({ ok: true });
         return;
       }
@@ -1886,6 +2170,8 @@
       state.visible = false;
       state.cacheOnly = false;
       state.lookaheadViewer = false;
+      state.msePreload = false;
+      stopMseStream();
       state.lookaheadBuffering = false;
       state.lookaheadLeadTime = null;
       state.lookaheadTargetTime = null;

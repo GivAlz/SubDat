@@ -22,7 +22,93 @@ let flushResolver = null;
 let lastMediaSync = null;
 let asrMuted = false;
 let currentCaptureSpeed = 1.0;
+let mseMode = false;
+let mseQueue = [];
+let mseProcessing = false;
+let mseGeneration = 0;
 const pendingAsrEvents = new Set();
+
+function base64ToUint8Array(b64) {
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function waitForFlushed(timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      flushResolver = null;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    flushResolver = finish;
+    try {
+      ws.send(JSON.stringify({ type: 'flush' }));
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function processMseQueue() {
+  if (mseProcessing || intentionalStop || !mseMode) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+  mseProcessing = true;
+  try {
+    while (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
+      const item = mseQueue.shift();
+      if (!item || item.gen !== mseGeneration) continue;
+      if (!item.pcmBytes || item.pcmBytes.byteLength < 640) continue;
+
+      ws.send(JSON.stringify({
+        type: 'seek',
+        currentTime: item.startSec
+      }));
+
+      const bytes = item.pcmBytes;
+      const chunkSize = 3200; // 100 ms @ 16 kHz Int16
+      for (let off = 0; off < bytes.byteLength; off += chunkSize) {
+        if (intentionalStop || item.gen !== mseGeneration || !ws || ws.readyState !== WebSocket.OPEN) {
+          break;
+        }
+        while (ws.bufferedAmount > 131072 && ws.readyState === WebSocket.OPEN && !intentionalStop) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const slice = bytes.subarray(off, Math.min(off + chunkSize, bytes.byteLength));
+        ws.send(slice);
+      }
+
+      if (intentionalStop || item.gen !== mseGeneration || !ws || ws.readyState !== WebSocket.OPEN) {
+        break;
+      }
+
+      await waitForFlushed(8000);
+      if (pendingAsrEvents.size > 0) {
+        await Promise.allSettled([...pendingAsrEvents]);
+      }
+
+      if (!intentionalStop && item.gen === mseGeneration && currentTabId != null) {
+        await notifyServiceWorker({
+          type: 'OFFSCREEN_MSE_SEGMENT_DONE',
+          tabId: currentTabId,
+          startSec: item.startSec,
+          durationSec: item.durationSec
+        });
+      }
+    }
+  } finally {
+    mseProcessing = false;
+  }
+}
 
 function clampCaptureSpeed(speed) {
   const parsed = Number(speed);
@@ -150,6 +236,9 @@ function connectWebSocket() {
       state: 'connected',
       wsUrl
     });
+    if (mseMode && mseQueue.length > 0) {
+      processMseQueue();
+    }
   };
 
   ws.onmessage = (event) => {
@@ -287,6 +376,9 @@ async function stopCaptureInternal(notifyEnded = false) {
   lastMediaSync = null;
   asrMuted = false;
   currentCaptureSpeed = 1.0;
+  mseMode = false;
+  mseQueue = [];
+  mseGeneration += 1;
 
   if (notifyEnded && endedTabId != null) {
     await notifyServiceWorker({
@@ -381,6 +473,18 @@ async function startCapture({
   connectWebSocket();
 }
 
+async function startMseSession({ tabId, config }) {
+  await stopCaptureInternal(false);
+
+  intentionalStop = false;
+  mseMode = true;
+  mseQueue = [];
+  mseGeneration += 1;
+  currentTabId = tabId;
+  currentConfig = { ...config, studioMode: true };
+  connectWebSocket();
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.target !== 'offscreen') return;
 
@@ -389,6 +493,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.type === 'OFFSCREEN_START') {
         await startCapture(message);
         sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_START_MSE') {
+        await startMseSession(message);
+        sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_MSE_SEGMENT') {
+        if (!mseMode || intentionalStop) {
+          sendResponse({ ok: false, error: 'MSE pre-load session is not active.' });
+        } else {
+          const startSec = Number(message.startSec);
+          const durationSec = Number(message.durationSec);
+          const pcmBytes =
+            typeof message.pcmBase64 === 'string' && message.pcmBase64.length > 0
+              ? base64ToUint8Array(message.pcmBase64)
+              : null;
+          if (pcmBytes && Number.isFinite(startSec)) {
+            if (mseQueue.length >= 24) {
+              mseQueue.shift();
+            }
+            mseQueue.push({
+              startSec: Math.max(0, startSec),
+              durationSec: Number.isFinite(durationSec) && durationSec > 0
+                ? durationSec
+                : pcmBytes.byteLength / 32000,
+              pcmBytes,
+              gen: mseGeneration
+            });
+            processMseQueue();
+          }
+          sendResponse({ ok: true });
+        }
       } else if (message.type === 'OFFSCREEN_STOP') {
         await stopCaptureInternal(false);
         sendResponse({ ok: true });
@@ -402,6 +535,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_RESET') {
+        mseQueue = [];
+        mseGeneration += 1;
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'reset' }));
         }

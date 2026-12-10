@@ -47,6 +47,17 @@
     "service_worker": "background/service-worker.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://youtu.be/*"
+      ],
+      "js": ["content/mse-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
   "web_accessible_resources": [
     {
       "resources": ["offscreen/pcm-worklet.js"],

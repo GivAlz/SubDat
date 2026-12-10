@@ -1,0 +1,718 @@
+/**
+ * RTSubs Non-DRM MSE Audio Pre-Loader Hook (MAIN world, document_start).
+ * Transparently observes unencrypted audio/* SourceBuffer appends on MSE players
+ * (e.g. YouTube), extracts exact media timestamps from fMP4 (mdhd/tfdt) or WebM
+ * (TimecodeScale/Cluster Timecode) headers, retains a bounded idle ring buffer,
+ * and bridges segments to overlay.js via window.postMessage when requested.
+ *
+ * Strictly ignores DRM/encrypted streams (pssh/enca/sinf, WebM ContentEncryption,
+ * or video.mediaKeys != null) and leaves video/* SourceBuffers untouched.
+ */
+(() => {
+  const MAX_RING_SEGMENTS = 8;
+  const MAX_RING_BYTES = 6 * 1024 * 1024; // 6 MB cap
+  const DEFAULT_WEBM_TIMESCALE = 1000000; // 1 ms in ns
+
+  const MP4_CONTAINERS = new Set([
+    'moov', 'trak', 'mdia', 'minf', 'stbl', 'moof', 'traf', 'dinf', 'edts'
+  ]);
+  const MP4_ENCRYPTED_BOXES = new Set(['pssh', 'enca', 'sinf', 'encv']);
+
+  // ---------------- Pure fMP4 binary parser ----------------
+
+  function readUint32BE(bytes, offset) {
+    return (
+      ((bytes[offset] << 24) >>> 0) +
+      (bytes[offset + 1] << 16) +
+      (bytes[offset + 2] << 8) +
+      bytes[offset + 3]
+    );
+  }
+
+  function readFourCC(bytes, offset) {
+    return String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3]
+    );
+  }
+
+  function parseMp4Boxes(bytes, start = 0, end = bytes.length) {
+    const boxes = [];
+    let offset = start;
+    while (offset + 8 <= end) {
+      const size32 = readUint32BE(bytes, offset);
+      const type = readFourCC(bytes, offset + 4);
+      let headerSize = 8;
+      let boxSize = size32;
+
+      if (size32 === 1) {
+        if (offset + 16 > end) break;
+        const hi = readUint32BE(bytes, offset + 8);
+        const lo = readUint32BE(bytes, offset + 12);
+        boxSize = hi * 4294967296 + lo;
+        headerSize = 16;
+      } else if (size32 === 0) {
+        boxSize = end - offset;
+      }
+
+      if (boxSize < headerSize || offset + boxSize > end) break;
+
+      boxes.push({
+        type,
+        start: offset,
+        contentStart: offset + headerSize,
+        end: offset + boxSize
+      });
+      offset += boxSize;
+    }
+    return boxes;
+  }
+
+  function parseMdhdTimescale(bytes, contentStart, boxEnd) {
+    if (contentStart + 4 > boxEnd) return null;
+    const version = bytes[contentStart];
+    const tsOffset = version === 1 ? contentStart + 20 : contentStart + 12;
+    if (tsOffset + 4 > boxEnd) return null;
+    const ts = readUint32BE(bytes, tsOffset);
+    return ts > 0 ? ts : null;
+  }
+
+  function parseTfdtBaseDecodeTime(bytes, contentStart, boxEnd) {
+    if (contentStart + 4 > boxEnd) return null;
+    const version = bytes[contentStart];
+    if (version === 1) {
+      if (contentStart + 12 > boxEnd) return null;
+      const hi = readUint32BE(bytes, contentStart + 4);
+      const lo = readUint32BE(bytes, contentStart + 8);
+      return hi * 4294967296 + lo;
+    }
+    if (contentStart + 8 > boxEnd) return null;
+    return readUint32BE(bytes, contentStart + 4);
+  }
+
+  function inspectMp4Buffer(bytes) {
+    const result = {
+      isInit: false,
+      isMedia: false,
+      encrypted: false,
+      timescale: null,
+      baseMediaDecodeTime: null,
+      moofOffset: -1
+    };
+    if (!bytes || bytes.length < 8) return result;
+
+    let hasMoof = false;
+    let hasMdat = false;
+    const topBoxes = parseMp4Boxes(bytes, 0, bytes.length);
+
+    function walk(boxList, depth) {
+      if (depth > 8) return;
+      for (let i = 0; i < boxList.length; i += 1) {
+        const box = boxList[i];
+        if (MP4_ENCRYPTED_BOXES.has(box.type)) {
+          result.encrypted = true;
+        }
+        if (depth === 0) {
+          if (box.type === 'ftyp' || box.type === 'moov') {
+            result.isInit = true;
+          } else if (box.type === 'moof') {
+            hasMoof = true;
+            if (result.moofOffset < 0) result.moofOffset = box.start;
+          } else if (box.type === 'mdat') {
+            hasMdat = true;
+          }
+        }
+
+        if (box.type === 'mdhd' && result.timescale === null) {
+          result.timescale = parseMdhdTimescale(bytes, box.contentStart, box.end);
+        } else if (box.type === 'tfdt' && result.baseMediaDecodeTime === null) {
+          result.baseMediaDecodeTime = parseTfdtBaseDecodeTime(bytes, box.contentStart, box.end);
+        } else if (MP4_CONTAINERS.has(box.type)) {
+          walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1);
+        } else if (box.type === 'stsd' && box.contentStart + 8 <= box.end) {
+          // FullBox: 4-byte version/flags + 4-byte entry_count before sample entries
+          walk(parseMp4Boxes(bytes, box.contentStart + 8, box.end), depth + 1);
+        } else if (
+          (box.type === 'mp4a' || box.type === 'enca' || box.type === 'Opus') &&
+          box.contentStart + 28 <= box.end
+        ) {
+          // AudioSampleEntry has 28 bytes of header fields before nested boxes (e.g. sinf)
+          walk(parseMp4Boxes(bytes, box.contentStart + 28, box.end), depth + 1);
+        }
+      }
+    }
+
+    walk(topBoxes, 0);
+    result.isMedia = hasMoof && hasMdat;
+    return result;
+  }
+
+  // ---------------- Pure WebM / EBML binary parser ----------------
+
+  function readEbmlId(bytes, pos, end) {
+    if (pos >= end) return null;
+    const first = bytes[pos];
+    if (first === 0) return null;
+    let mask = 0x80;
+    let length = 1;
+    while (length <= 4 && (first & mask) === 0) {
+      mask >>= 1;
+      length += 1;
+    }
+    if (length > 4 || pos + length > end) return null;
+    let id = 0;
+    for (let i = 0; i < length; i += 1) {
+      id = id * 256 + bytes[pos + i];
+    }
+    return { id, length, nextPos: pos + length };
+  }
+
+  function readEbmlSize(bytes, pos, end) {
+    if (pos >= end) return null;
+    const first = bytes[pos];
+    if (first === 0) return null;
+    let mask = 0x80;
+    let length = 1;
+    while (length <= 8 && (first & mask) === 0) {
+      mask >>= 1;
+      length += 1;
+    }
+    if (length > 8 || pos + length > end) return null;
+
+    const firstMask = mask - 1;
+    const firstVal = first & firstMask;
+    let size = firstVal;
+    let allOnes = firstVal === firstMask;
+
+    for (let i = 1; i < length; i += 1) {
+      const b = bytes[pos + i];
+      size = size * 256 + b;
+      if (b !== 0xff) allOnes = false;
+    }
+    return { size, unknown: allOnes, length, nextPos: pos + length };
+  }
+
+  function readEbmlUint(bytes, pos, size) {
+    let val = 0;
+    for (let i = 0; i < size; i += 1) {
+      val = val * 256 + bytes[pos + i];
+    }
+    return val;
+  }
+
+  function isWebmInit(bytes) {
+    return (
+      Boolean(bytes) &&
+      bytes.length >= 4 &&
+      bytes[0] === 0x1a &&
+      bytes[1] === 0x45 &&
+      bytes[2] === 0xdf &&
+      bytes[3] === 0xa3
+    );
+  }
+
+  function isWebmCluster(bytes) {
+    return (
+      Boolean(bytes) &&
+      bytes.length >= 4 &&
+      bytes[0] === 0x1f &&
+      bytes[1] === 0x43 &&
+      bytes[2] === 0xb6 &&
+      bytes[3] === 0x75
+    );
+  }
+
+  function scanEbmlChildren(bytes, start, end, onElement) {
+    let pos = start;
+    while (pos < end) {
+      const idInfo = readEbmlId(bytes, pos, end);
+      if (!idInfo) break;
+      const sizeInfo = readEbmlSize(bytes, idInfo.nextPos, end);
+      if (!sizeInfo) break;
+      const dataStart = sizeInfo.nextPos;
+      const dataEnd = sizeInfo.unknown ? end : Math.min(end, dataStart + sizeInfo.size);
+      const stop = onElement(idInfo.id, dataStart, dataEnd, sizeInfo.unknown);
+      if (stop === true) break;
+      if (sizeInfo.unknown) break;
+      pos = dataEnd;
+    }
+  }
+
+  function parseWebmInit(bytes) {
+    const result = {
+      isInit: false,
+      timecodeScale: DEFAULT_WEBM_TIMESCALE,
+      encrypted: false
+    };
+    if (!isWebmInit(bytes)) return result;
+    result.isInit = true;
+
+    scanEbmlChildren(bytes, 0, bytes.length, (id, dataStart, dataEnd) => {
+      if (id !== 0x18538067) return false; // Segment
+      scanEbmlChildren(bytes, dataStart, dataEnd, (segChildId, childStart, childEnd) => {
+        if (segChildId === 0x1549a966) {
+          // Info
+          scanEbmlChildren(bytes, childStart, childEnd, (infoId, infoStart, infoEnd) => {
+            if (infoId === 0x2ad7b1 && infoEnd > infoStart && infoEnd - infoStart <= 8) {
+              const scale = readEbmlUint(bytes, infoStart, infoEnd - infoStart);
+              if (scale > 0) result.timecodeScale = scale;
+              return true;
+            }
+            return false;
+          });
+        } else if (segChildId === 0x1654ae6b) {
+          // Tracks -> TrackEntry -> ContentEncodings -> ContentEncoding -> ContentEncryption (0x5035)
+          scanEbmlChildren(bytes, childStart, childEnd, (trackId, tStart, tEnd) => {
+            if (trackId !== 0xae) return false;
+            scanEbmlChildren(bytes, tStart, tEnd, (entryId, eStart, eEnd) => {
+              if (entryId !== 0x6d80) return false;
+              scanEbmlChildren(bytes, eStart, eEnd, (encId, cStart, cEnd) => {
+                if (encId !== 0x6240) return false;
+                scanEbmlChildren(bytes, cStart, cEnd, (innerId) => {
+                  if (innerId === 0x5035) {
+                    result.encrypted = true;
+                    return true;
+                  }
+                  return false;
+                });
+                return result.encrypted;
+              });
+              return result.encrypted;
+            });
+            return result.encrypted;
+          });
+        }
+        return false;
+      });
+      return true;
+    });
+
+    return result;
+  }
+
+  function parseWebmCluster(bytes, timecodeScale = DEFAULT_WEBM_TIMESCALE) {
+    const result = {
+      isMedia: false,
+      timecode: null,
+      startSec: null
+    };
+    if (!isWebmCluster(bytes)) return result;
+    result.isMedia = true;
+
+    const idInfo = readEbmlId(bytes, 0, bytes.length);
+    if (!idInfo || idInfo.id !== 0x1f43b675) return result;
+    const sizeInfo = readEbmlSize(bytes, idInfo.nextPos, bytes.length);
+    if (!sizeInfo) return result;
+
+    const clusterStart = sizeInfo.nextPos;
+    const clusterEnd = sizeInfo.unknown
+      ? bytes.length
+      : Math.min(bytes.length, clusterStart + sizeInfo.size);
+
+    scanEbmlChildren(bytes, clusterStart, clusterEnd, (childId, cStart, cEnd) => {
+      if (childId === 0xe7 && cEnd > cStart && cEnd - cStart <= 8) {
+        const tc = readEbmlUint(bytes, cStart, cEnd - cStart);
+        result.timecode = tc;
+        const scale = timecodeScale > 0 ? timecodeScale : DEFAULT_WEBM_TIMESCALE;
+        result.startSec = (tc * scale) / 1e9;
+        return true;
+      }
+      return false;
+    });
+
+    return result;
+  }
+
+  function diffBufferedStart(before, after) {
+    if (!Array.isArray(after) || after.length === 0) return null;
+    const prev = Array.isArray(before) ? before : [];
+    const EPS = 0.05;
+
+    for (let i = 0; i < after.length; i += 1) {
+      const [aStart, aEnd] = after[i];
+      let matched = null;
+      for (let j = 0; j < prev.length; j += 1) {
+        const [bStart, bEnd] = prev[j];
+        if (bEnd >= aStart - EPS && bStart <= aEnd + EPS) {
+          matched = prev[j];
+          break;
+        }
+      }
+      if (!matched) {
+        return aStart;
+      }
+      if (aEnd > matched[1] + EPS) {
+        return matched[1];
+      }
+      if (aStart < matched[0] - EPS) {
+        return aStart;
+      }
+    }
+    return null;
+  }
+
+  // Export pure parsers for Node unit tests without touching browser globals
+  if (typeof window === 'undefined' && typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      parseMp4Boxes,
+      inspectMp4Buffer,
+      readEbmlId,
+      readEbmlSize,
+      readEbmlUint,
+      isWebmInit,
+      isWebmCluster,
+      parseWebmInit,
+      parseWebmCluster,
+      diffBufferedStart
+    };
+    return;
+  }
+
+  if (typeof window === 'undefined') return;
+  if (window.__rtsubsMseHookInstalled) return;
+  window.__rtsubsMseHookInstalled = true;
+
+  // ---------------- Browser MAIN-world MSE hook ----------------
+
+  const trackedBuffers = new WeakMap();
+
+  const state = {
+    lastUrl: window.location.href,
+    initSegment: null, // Uint8Array
+    mimeType: '',
+    encrypted: false,
+    streaming: false,
+    seq: 0,
+    ringBuffer: [], // [{ startSec, bytes, initBytes, mimeType, seq }]
+    ringBytes: 0
+  };
+
+  function hasDrmVideo() {
+    try {
+      const videos = document.querySelectorAll('video');
+      for (let i = 0; i < videos.length; i += 1) {
+        if (videos[i] && videos[i].mediaKeys != null) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore DOM access errors
+    }
+    return false;
+  }
+
+  function resetRingState() {
+    state.initSegment = null;
+    state.mimeType = '';
+    state.encrypted = false;
+    state.ringBuffer = [];
+    state.ringBytes = 0;
+  }
+
+  function checkUrlChange() {
+    const href = window.location.href;
+    if (href !== state.lastUrl) {
+      state.lastUrl = href;
+      resetRingState();
+    }
+  }
+
+  function toUint8ArrayCopy(data) {
+    if (!data) return null;
+    if (data instanceof ArrayBuffer) {
+      return new Uint8Array(data.slice(0));
+    }
+    if (ArrayBuffer.isView(data)) {
+      return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+    }
+    return null;
+  }
+
+  function snapshotBuffered(sb) {
+    const ranges = [];
+    try {
+      const buf = sb.buffered;
+      if (!buf) return ranges;
+      for (let i = 0; i < buf.length; i += 1) {
+        ranges.push([buf.start(i), buf.end(i)]);
+      }
+    } catch {
+      // SourceBuffer may be removed or updating
+    }
+    return ranges;
+  }
+
+  function concatBuffers(a, b) {
+    const out = new Uint8Array(a.byteLength + b.byteLength);
+    out.set(a, 0);
+    out.set(b, a.byteLength);
+    return out.buffer;
+  }
+
+  function postSegmentToExtension(seg) {
+    if (!seg || !seg.initBytes || !seg.bytes || !Number.isFinite(seg.startSec)) return;
+    if (state.encrypted || hasDrmVideo()) return;
+    const initAndMediaBuffer = concatBuffers(seg.initBytes, seg.bytes);
+    window.postMessage(
+      {
+        source: 'rtsubs-mse',
+        type: 'MSE_SEGMENT',
+        initAndMediaBuffer,
+        startSec: seg.startSec,
+        mimeType: seg.mimeType,
+        seq: seg.seq
+      },
+      '*',
+      [initAndMediaBuffer]
+    );
+  }
+
+  function recordMediaSegment(meta, mediaBytes, startSec) {
+    if (meta.encrypted || state.encrypted || hasDrmVideo()) {
+      state.encrypted = true;
+      state.ringBuffer = [];
+      state.ringBytes = 0;
+      return;
+    }
+    const initBytes = meta.initSegment || state.initSegment;
+    if (!initBytes || !mediaBytes || mediaBytes.byteLength === 0 || !Number.isFinite(startSec)) {
+      return;
+    }
+
+    state.seq += 1;
+    const seg = {
+      startSec,
+      bytes: mediaBytes,
+      initBytes,
+      mimeType: meta.mimeType,
+      seq: state.seq
+    };
+
+    state.ringBuffer.push(seg);
+    state.ringBytes += mediaBytes.byteLength;
+    while (
+      state.ringBuffer.length > MAX_RING_SEGMENTS ||
+      (state.ringBytes > MAX_RING_BYTES && state.ringBuffer.length > 1)
+    ) {
+      const removed = state.ringBuffer.shift();
+      if (removed) {
+        state.ringBytes -= removed.bytes.byteLength;
+      }
+    }
+
+    if (state.streaming) {
+      postSegmentToExtension(seg);
+    }
+  }
+
+  function hookMediaSourceClass(MsClass) {
+    if (!MsClass || !MsClass.prototype || typeof MsClass.prototype.addSourceBuffer !== 'function') {
+      return;
+    }
+    const origAddSourceBuffer = MsClass.prototype.addSourceBuffer;
+    MsClass.prototype.addSourceBuffer = function rtsubsAddSourceBuffer(mimeType) {
+      const sb = origAddSourceBuffer.apply(this, arguments);
+      try {
+        if (typeof mimeType === 'string' && /^audio\//i.test(mimeType)) {
+          checkUrlChange();
+          const lower = mimeType.toLowerCase();
+          trackedBuffers.set(sb, {
+            mimeType,
+            isMp4: lower.includes('mp4') || lower.includes('aac') || lower.includes('m4a'),
+            isWebm: lower.includes('webm') || lower.includes('opus'),
+            timescale: null,
+            timecodeScale: DEFAULT_WEBM_TIMESCALE,
+            initSegment: null,
+            encrypted: false
+          });
+        }
+      } catch {
+        // Never disrupt media playback
+      }
+      return sb;
+    };
+  }
+
+  if (typeof window.MediaSource === 'function') {
+    hookMediaSourceClass(window.MediaSource);
+  }
+  if (typeof window.ManagedMediaSource === 'function') {
+    hookMediaSourceClass(window.ManagedMediaSource);
+  }
+
+  if (
+    typeof window.SourceBuffer === 'function' &&
+    window.SourceBuffer.prototype &&
+    typeof window.SourceBuffer.prototype.appendBuffer === 'function'
+  ) {
+    const origAppendBuffer = window.SourceBuffer.prototype.appendBuffer;
+
+    window.SourceBuffer.prototype.appendBuffer = function rtsubsAppendBuffer(data) {
+      const meta = trackedBuffers.get(this);
+      if (!meta) {
+        return origAppendBuffer.call(this, data);
+      }
+
+      let copy = null;
+      let needsBufferedFallback = false;
+      let beforeBuffered = null;
+      let pendingMediaBytes = null;
+
+      try {
+        checkUrlChange();
+        if (!meta.encrypted && !state.encrypted) {
+          if (hasDrmVideo()) {
+            meta.encrypted = true;
+            state.encrypted = true;
+            state.ringBuffer = [];
+            state.ringBytes = 0;
+          } else {
+            copy = toUint8ArrayCopy(data);
+          }
+        }
+
+        if (copy && copy.byteLength >= 8) {
+          if (meta.isMp4 || (!meta.isWebm && !isWebmInit(copy) && !isWebmCluster(copy))) {
+            const info = inspectMp4Buffer(copy);
+            if (info.encrypted) {
+              meta.encrypted = true;
+              state.encrypted = true;
+              state.ringBuffer = [];
+              state.ringBytes = 0;
+            } else {
+              if (info.timescale) {
+                meta.timescale = info.timescale;
+              }
+              if (info.isInit) {
+                const initSlice =
+                  info.isMedia && info.moofOffset > 0 ? copy.slice(0, info.moofOffset) : copy;
+                meta.initSegment = initSlice;
+                state.initSegment = initSlice;
+                state.mimeType = meta.mimeType;
+              }
+              if (info.isMedia) {
+                const mediaSlice =
+                  info.isInit && info.moofOffset > 0 ? copy.slice(info.moofOffset) : copy;
+                if (info.baseMediaDecodeTime !== null && meta.timescale) {
+                  const startSec = info.baseMediaDecodeTime / meta.timescale;
+                  recordMediaSegment(meta, mediaSlice, startSec);
+                } else {
+                  needsBufferedFallback = true;
+                  beforeBuffered = snapshotBuffered(this);
+                  pendingMediaBytes = mediaSlice;
+                }
+              }
+            }
+          } else if (isWebmInit(copy)) {
+            const info = parseWebmInit(copy);
+            if (info.encrypted) {
+              meta.encrypted = true;
+              state.encrypted = true;
+              state.ringBuffer = [];
+              state.ringBytes = 0;
+            } else {
+              meta.timecodeScale = info.timecodeScale;
+              meta.initSegment = copy;
+              state.initSegment = copy;
+              state.mimeType = meta.mimeType;
+            }
+          } else if (isWebmCluster(copy)) {
+            const cluster = parseWebmCluster(copy, meta.timecodeScale);
+            if (cluster.startSec !== null) {
+              recordMediaSegment(meta, copy, cluster.startSec);
+            } else {
+              needsBufferedFallback = true;
+              beforeBuffered = snapshotBuffered(this);
+              pendingMediaBytes = copy;
+            }
+          }
+        }
+      } catch {
+        // Never disrupt media playback
+      }
+
+      const result = origAppendBuffer.call(this, data);
+
+      if (needsBufferedFallback && pendingMediaBytes) {
+        try {
+          const sb = this;
+          const onUpdateEnd = () => {
+            try {
+              const afterBuffered = snapshotBuffered(sb);
+              const inferredStart = diffBufferedStart(beforeBuffered, afterBuffered);
+              if (inferredStart !== null) {
+                recordMediaSegment(meta, pendingMediaBytes, inferredStart);
+              }
+            } catch {
+              // Ignore fallback errors
+            }
+          };
+          sb.addEventListener('updateend', onUpdateEnd, { once: true });
+        } catch {
+          // Ignore listener attachment errors
+        }
+      }
+
+      return result;
+    };
+  }
+
+  window.addEventListener('popstate', checkUrlChange);
+  window.addEventListener('yt-navigate-start', checkUrlChange);
+  window.addEventListener('yt-navigate-finish', checkUrlChange);
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || event.data.source !== 'rtsubs-ext') return;
+
+    const msg = event.data;
+    if (msg.type === 'MSE_PROBE') {
+      checkUrlChange();
+      const drm = state.encrypted || hasDrmVideo();
+      if (drm) {
+        state.encrypted = true;
+        state.ringBuffer = [];
+        state.ringBytes = 0;
+      }
+      window.postMessage(
+        {
+          source: 'rtsubs-mse',
+          type: 'MSE_STATUS',
+          requestId: msg.requestId ?? null,
+          available: !drm && Boolean(state.initSegment),
+          encrypted: drm,
+          bufferedCount: drm ? 0 : state.ringBuffer.length,
+          mimeType: state.mimeType || ''
+        },
+        '*'
+      );
+      return;
+    }
+
+    if (msg.type === 'MSE_START') {
+      checkUrlChange();
+      if (state.encrypted || hasDrmVideo()) {
+        state.encrypted = true;
+        state.streaming = false;
+        state.ringBuffer = [];
+        state.ringBytes = 0;
+        return;
+      }
+      state.streaming = true;
+      const rawFrom = Number(msg.fromTime);
+      const fromTime = Number.isFinite(rawFrom) ? Math.max(0, rawFrom) : 0;
+      for (let i = 0; i < state.ringBuffer.length; i += 1) {
+        const seg = state.ringBuffer[i];
+        if (seg.startSec + 12 >= fromTime) {
+          postSegmentToExtension(seg);
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'MSE_STOP') {
+      state.streaming = false;
+    }
+  });
+})();
