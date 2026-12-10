@@ -5,6 +5,8 @@
  * gesture so activeTab permissions apply cleanly.
  */
 
+import { isDrmMediaKey, isDrmUrl } from '../background/subtitle-cache.js';
+
 const SPEAKER_COLORS = [
   '#FFFFFF',
   '#FDE047',
@@ -29,6 +31,7 @@ const SRT_SPEAKER_SWITCH_DASH_SEC = 2.0;
 const els = {
   serverPill: document.getElementById('server-pill'),
   toggleBtn: document.getElementById('toggle-btn'),
+  bufferSubsBtn: document.getElementById('buffer-subs-btn'),
   resyncLeadBtn: document.getElementById('resync-lead-btn'),
   cachePlayBtn: document.getElementById('cache-play-btn'),
   lookaheadBox: document.getElementById('lookahead-box'),
@@ -53,6 +56,7 @@ const els = {
   scriptFilterToggle: document.getElementById('script-filter-toggle'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
+  drmExportNote: document.getElementById('drm-export-note'),
   transcriptBox: document.getElementById('transcript-box'),
   copyBtn: document.getElementById('copy-btn'),
   importSrtBtn: document.getElementById('import-srt-btn'),
@@ -77,11 +81,35 @@ let currentState = {
     mediaKey: null,
     cachedCueCount: 0,
     language: null,
+    sessionOnly: false,
     hasDrm: false,
     mseAvailable: false,
     mseBufferedCount: 0
   }
 };
+
+function isCurrentContextDrm() {
+  const session = currentState.session;
+  const probed = currentState.probedTab;
+  return Boolean(
+    probed?.hasDrm ||
+    isDrmUrl(probed?.url) ||
+    isDrmMediaKey(probed?.mediaKey) ||
+    session?.activeIsDrm ||
+    isDrmMediaKey(session?.activeMediaKey) ||
+    isDrmUrl(session?.lookaheadUrl)
+  );
+}
+
+function formatClock(sec) {
+  const total = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
 
 function isYoutubeUrl(urlString) {
   if (!urlString) return false;
@@ -247,6 +275,7 @@ async function probeActiveTabCache() {
         mediaKey: null,
         cachedCueCount: 0,
         language: null,
+        sessionOnly: false,
         hasDrm: false,
         mseAvailable: false,
         mseBufferedCount: 0
@@ -279,18 +308,23 @@ async function probeActiveTabCache() {
     }
     const mediaKey = mediaInfo?.mediaKey || deriveMediaKeyFromUrl(tab.url);
     const language = currentState.settings?.language || 'auto';
+    const tabIsDrm = Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey));
 
     let cachedCueCount = 0;
     let resolvedLang = language;
+    let sessionOnly = tabIsDrm;
     if (mediaKey) {
       const resp = await chrome.runtime.sendMessage({
         type: 'PROBE_TAB_CACHE',
         mediaKey,
-        language
+        language,
+        url: tab.url || '',
+        isDrm: tabIsDrm
       });
       if (resp?.ok) {
         cachedCueCount = Number.isFinite(resp.cueCount) ? resp.cueCount : 0;
         resolvedLang = resp.language || language;
+        sessionOnly = Boolean(resp.sessionOnly || tabIsDrm);
       }
     }
 
@@ -303,8 +337,9 @@ async function probeActiveTabCache() {
       mediaKey,
       cachedCueCount,
       language: resolvedLang,
-      hasDrm: Boolean(mediaInfo?.hasDrm),
-      mseAvailable: Boolean(mediaInfo?.mseAvailable),
+      sessionOnly,
+      hasDrm: tabIsDrm,
+      mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
       mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0
     };
     renderSession();
@@ -435,23 +470,29 @@ function renderSession() {
   const isCacheOnly = isCapturing && session.captureMode === 'cache-only';
   const isLookahead = isCapturing && session.captureMode === 'lookahead';
   const isMsePreload = isCapturing && session.captureMode === 'mse-preload';
+  const isBufferSubs = isCapturing && session.captureMode === 'buffer-subs';
   const isBusy = session.captureState === 'starting' || session.captureState === 'stopping';
   const lookaheadSelected = Boolean(els.lookaheadToggle.checked);
   const probed = currentState.probedTab;
+  const drmContext = isCurrentContextDrm();
 
   els.toggleBtn.disabled = isBusy;
   els.toggleBtn.classList.toggle('is-stop', isCapturing);
   if (session.captureState === 'starting') {
     els.toggleBtn.textContent =
-      session.captureMode === 'mse-preload'
-        ? 'Starting Pre-load...'
-        : session.captureMode === 'lookahead'
-          ? 'Starting Lookahead...'
-          : 'Starting...';
+      session.captureMode === 'buffer-subs'
+        ? 'Starting Buffer...'
+        : session.captureMode === 'mse-preload'
+          ? 'Starting Pre-load...'
+          : session.captureMode === 'lookahead'
+            ? 'Starting Lookahead...'
+            : 'Starting...';
   } else if (session.captureState === 'stopping') {
     els.toggleBtn.textContent = 'Stopping...';
   } else if (isCacheOnly) {
     els.toggleBtn.textContent = 'Stop Cached Subtitles';
+  } else if (isBufferSubs) {
+    els.toggleBtn.textContent = 'Stop Buffering Subtitles';
   } else if (isMsePreload) {
     els.toggleBtn.textContent = 'Stop Pre-loaded Subtitles';
   } else if (isLookahead) {
@@ -463,6 +504,9 @@ function renderSession() {
       ? (probed.mseAvailable ? 'Start Pre-loaded Subtitles' : 'Start Studio Lookahead')
       : 'Start Live Subtitles';
   }
+
+  els.bufferSubsBtn.hidden = isCapturing || isBusy;
+  els.bufferSubsBtn.disabled = isBusy;
 
   els.resyncLeadBtn.hidden = !isLookahead;
   els.resyncLeadBtn.disabled = isBusy;
@@ -483,14 +527,24 @@ function renderSession() {
   els.cachePlayBtn.disabled = isBusy;
   if (canPlayCachedOffline) {
     const cueLabel = probed.cachedCueCount === 1 ? 'cue' : 'cues';
-    els.cachePlayBtn.textContent = `Play Cached Subtitles (${probed.cachedCueCount} ${cueLabel} · offline)`;
+    const scopeLabel = probed.sessionOnly ? 'session' : 'offline';
+    els.cachePlayBtn.textContent = `Play Cached Subtitles (${probed.cachedCueCount} ${cueLabel} · ${scopeLabel})`;
   }
 
   els.liveMeterRow.hidden = !isCapturing || isCacheOnly || isMsePreload;
   if (isCapturing && !isCacheOnly && !isMsePreload) {
     const pct = Math.min(100, Math.round((session.audioRms || 0) * 650));
     els.meterFill.style.inlineSize = `${pct}%`;
-    if (isLookahead) {
+    if (isBufferSubs) {
+      if (Number.isFinite(session.leadTime) && Number.isFinite(session.activeMediaDuration) && session.activeMediaDuration > 0) {
+        const progressPct = Math.min(100, Math.round((session.leadTime / session.activeMediaDuration) * 100));
+        els.latencyChip.textContent = `${progressPct}%`;
+      } else if (Number.isFinite(session.leadTime)) {
+        els.latencyChip.textContent = formatClock(session.leadTime);
+      } else {
+        els.latencyChip.textContent = '';
+      }
+    } else if (isLookahead) {
       const cushion =
         Number.isFinite(session.leadTime) && Number.isFinite(session.viewerTime)
           ? Math.max(0, Math.round(session.leadTime - session.viewerTime))
@@ -514,22 +568,34 @@ function renderSession() {
   els.mediaCacheStrip.hidden = !hasMediaSync;
   if (hasMediaSync) {
     const lang = (currentState.settings?.language || 'auto').toLowerCase();
-    const label = `${displayMediaKey} · ${lang} · ${displayCueCount} cached`;
+    const storageLabel = drmContext ? 'session only' : 'cached';
+    const label = `${displayMediaKey} · ${lang} · ${displayCueCount} ${storageLabel}`;
     els.mediaCacheInfo.textContent = label;
     els.mediaCacheInfo.title = label;
-    els.cachedReplayPill.hidden = !(isCapturing && session.usingCache);
+    els.cachedReplayPill.hidden = !(isCapturing && (session.usingCache || isBufferSubs));
     els.cachedReplayPill.textContent = isCacheOnly
-      ? 'Offline SRT'
-      : isMsePreload
-        ? 'Pre-loaded'
-        : isLookahead
-          ? 'Studio Lookahead'
-          : 'Cached replay';
+      ? (drmContext ? 'Session replay' : 'Offline SRT')
+      : isBufferSubs
+        ? 'Buffering 3×'
+        : isMsePreload
+          ? 'Pre-loaded'
+          : isLookahead
+            ? 'Studio Lookahead'
+            : 'Cached replay';
   } else {
     els.mediaCacheInfo.textContent = '';
     els.mediaCacheInfo.title = '';
     els.cachedReplayPill.hidden = true;
   }
+
+  // Block subtitle export (SRT/TXT download and clipboard copy) on DRM-protected websites
+  els.downloadSrtBtn.hidden = drmContext;
+  els.downloadSrtBtn.disabled = drmContext;
+  els.downloadBtn.hidden = drmContext;
+  els.downloadBtn.disabled = drmContext;
+  els.copyBtn.hidden = drmContext;
+  els.copyBtn.disabled = drmContext;
+  els.drmExportNote.hidden = !drmContext;
 
   const canClearCache = Boolean(displayMediaKey && displayCueCount > 0);
   els.clearCacheBtn.hidden = !canClearCache;
@@ -538,7 +604,25 @@ function renderSession() {
   if (isCapturing) {
     const tabLabel = session.activeTabTitle ? ` "${session.activeTabTitle}"` : ' active tab';
     if (isCacheOnly) {
-      els.statusBanner.textContent = `Playing cached subtitles (offline) for${tabLabel}`;
+      els.statusBanner.textContent = drmContext
+        ? `Playing buffered subtitles (session only) for${tabLabel}`
+        : `Playing cached subtitles (offline) for${tabLabel}`;
+    } else if (isBufferSubs) {
+      const speedLabel =
+        Number.isFinite(session.leadCaptureSpeed) && session.leadCaptureSpeed > 1.05
+          ? ` at ${Number(session.leadCaptureSpeed).toFixed(1)}×`
+          : '';
+      const timePart = Number.isFinite(session.leadTime)
+        ? (Number.isFinite(session.activeMediaDuration) && session.activeMediaDuration > 0
+          ? `${formatClock(session.leadTime)} / ${formatClock(session.activeMediaDuration)}`
+          : formatClock(session.leadTime))
+        : 'starting...';
+      if (session.wsState === 'reconnecting') {
+        els.statusBanner.textContent = 'Reconnecting to local ASR server...';
+      } else {
+        els.statusBanner.textContent =
+          `Buffering subtitles${speedLabel} (${timePart} · ${displayCueCount} cues) — 1 tab`;
+      }
     } else if (isMsePreload) {
       if (session.wsState === 'reconnecting') {
         els.statusBanner.textContent = 'Reconnecting to local ASR server...';
@@ -882,6 +966,7 @@ async function handleToggleCapture() {
         tabUrl: tab.url || '',
         initialTime,
         mediaKey,
+        isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey)),
         streamId
       });
 
@@ -904,11 +989,106 @@ async function handleToggleCapture() {
       type: 'START_CAPTURE',
       tabId: tab.id,
       tabTitle: tab.title || '',
+      tabUrl: tab.url || '',
+      isDrm: Boolean(currentState.probedTab?.hasDrm || isDrmUrl(tab.url)),
       streamId
     });
 
     if (!resp?.ok) {
       throw new Error(resp?.error || 'Failed to start subtitle capture.');
+    }
+  } catch (err) {
+    els.errorBanner.hidden = false;
+    els.errorBanner.textContent = err?.message || String(err);
+  } finally {
+    await refreshState();
+    await probeActiveTabCache();
+  }
+}
+
+async function handleStartBufferSubs() {
+  const probedOrigin = currentState.probedTab?.originPattern;
+  if (probedOrigin && !currentState.probedTab?.hasHostPermission) {
+    try {
+      const granted = await chrome.permissions.request({ origins: [probedOrigin] });
+      if (!granted) {
+        els.errorBanner.hidden = false;
+        els.errorBanner.textContent =
+          `Site permission for ${probedOrigin} is required to buffer subtitles on this website.`;
+        return;
+      }
+      currentState.probedTab.hasHostPermission = true;
+    } catch (err) {
+      els.errorBanner.hidden = false;
+      els.errorBanner.textContent = err?.message || String(err);
+      return;
+    }
+  }
+
+  els.errorBanner.hidden = true;
+  els.bufferSubsBtn.disabled = true;
+  els.toggleBtn.disabled = true;
+  els.toggleBtn.textContent = 'Starting Buffer...';
+
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) {
+      throw new Error('No active browser tab found.');
+    }
+    if (isInternalPageUrl(tab.url)) {
+      throw new Error('Cannot buffer subtitles on browser internal pages. Open a normal video page.');
+    }
+
+    const originPattern = getOriginPattern(tab.url);
+    if (!originPattern) {
+      throw new Error('Buffer Subs requires a standard http(s) web page.');
+    }
+    const hasPerm = await chrome.permissions.contains({ origins: [originPattern] });
+    if (!hasPerm) {
+      currentState.probedTab.originPattern = originPattern;
+      currentState.probedTab.hasHostPermission = false;
+      throw new Error(`Click Buffer Subs again to grant site access for ${originPattern}.`);
+    }
+
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
+
+    let initialTime = 0;
+    const mediaInfo = await probeTabMediaInfo(tab.id);
+    if (mediaInfo && Number.isFinite(mediaInfo.currentTime)) {
+      initialTime = Math.max(0, mediaInfo.currentTime);
+    } else {
+      try {
+        const [execResult] = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: readActiveVideoSnapshotInPage
+        });
+        if (Number.isFinite(execResult?.result?.currentTime)) {
+          initialTime = Math.max(0, execResult.result.currentTime);
+        }
+      } catch {
+        initialTime = 0;
+      }
+    }
+
+    const mediaKey =
+      mediaInfo?.mediaKey ||
+      currentState.probedTab.mediaKey ||
+      deriveMediaKeyFromUrl(tab.url);
+    const isDrm = Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey));
+
+    const resp = await chrome.runtime.sendMessage({
+      type: 'START_BUFFER_SUBS',
+      tabId: tab.id,
+      tabTitle: tab.title || '',
+      tabUrl: tab.url || '',
+      initialTime,
+      mediaKey,
+      isDrm,
+      streamId
+    });
+
+    if (!resp?.ok) {
+      throw new Error(resp?.error || 'Failed to start subtitle buffering.');
     }
   } catch (err) {
     els.errorBanner.hidden = false;
@@ -984,7 +1164,9 @@ async function handleStartCacheOnly() {
       type: 'START_CACHE_ONLY',
       tabId: tab.id,
       tabTitle: tab.title || '',
-      mediaKey
+      tabUrl: tab.url || '',
+      mediaKey,
+      isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey))
     });
 
     if (!resp?.ok) {
@@ -1027,6 +1209,8 @@ async function handleImportSrt(file) {
       mediaKey,
       language: currentState.settings?.language || 'auto',
       title: tab.title || '',
+      url: tab.url || '',
+      isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey)),
       srtText,
       tabId: tab.id
     });
@@ -1408,6 +1592,10 @@ function wireEvents() {
     handleToggleCapture();
   });
 
+  els.bufferSubsBtn.addEventListener('click', () => {
+    handleStartBufferSubs();
+  });
+
   els.resyncLeadBtn.addEventListener('click', () => {
     handleResyncLeadTab();
   });
@@ -1464,6 +1652,7 @@ function wireEvents() {
   });
 
   els.copyBtn.addEventListener('click', async () => {
+    if (isCurrentContextDrm()) return;
     const text = getPlainTranscript();
     if (!text) return;
     try {
@@ -1490,6 +1679,7 @@ function wireEvents() {
   });
 
   els.downloadSrtBtn.addEventListener('click', () => {
+    if (isCurrentContextDrm()) return;
     const srt = buildSrt(currentState.session?.transcript || []);
     if (!srt) return;
     const blob = new Blob([`${srt}\n`], { type: 'text/plain;charset=utf-8' });
@@ -1505,6 +1695,7 @@ function wireEvents() {
   });
 
   els.downloadBtn.addEventListener('click', () => {
+    if (isCurrentContextDrm()) return;
     const text = getPlainTranscript();
     if (!text) return;
     const blob = new Blob([`${text}\n`], { type: 'text/plain;charset=utf-8' });
@@ -1519,7 +1710,11 @@ function wireEvents() {
   els.clearCacheBtn.addEventListener('click', async () => {
     els.clearCacheBtn.disabled = true;
     const mediaKey = currentState.session?.activeMediaKey || currentState.probedTab.mediaKey || null;
-    await chrome.runtime.sendMessage({ type: 'CLEAR_TITLE_CACHE', mediaKey });
+    await chrome.runtime.sendMessage({
+      type: 'CLEAR_TITLE_CACHE',
+      mediaKey,
+      isDrm: isCurrentContextDrm()
+    });
     await refreshState();
     await probeActiveTabCache();
   });

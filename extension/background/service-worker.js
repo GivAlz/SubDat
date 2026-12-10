@@ -10,7 +10,10 @@ import {
   markCoveredSpan,
   replaceTitleCache,
   parseSrtToCues,
-  clearTitleCache
+  clearTitleCache,
+  isDrmMediaKey,
+  isDrmUrl,
+  purgeDrmRecordsFromIndexedDb
 } from './subtitle-cache.js';
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
@@ -40,11 +43,13 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_SESSION = {
   captureState: 'idle', // 'idle' | 'starting' | 'capturing' | 'stopping'
-  captureMode: 'live', // 'live' | 'cache-only' | 'lookahead' | 'mse-preload'
+  captureMode: 'live', // 'live' | 'cache-only' | 'lookahead' | 'mse-preload' | 'buffer-subs'
   activeTabId: null,
   activeTabTitle: '',
   activeMediaKey: null,
   activeMediaTime: null,
+  activeMediaDuration: null,
+  activeIsDrm: false,
   leadTabId: null,
   viewerTabId: null,
   leadTime: null,
@@ -90,6 +95,9 @@ async function updateBadge(captureState, wsState, captureMode = 'live') {
         await chrome.action.setBadgeBackgroundColor({ color: '#0F766E' });
       } else if (captureMode === 'mse-preload') {
         await chrome.action.setBadgeText({ text: 'PRE' });
+        await chrome.action.setBadgeBackgroundColor({ color: '#0F766E' });
+      } else if (captureMode === 'buffer-subs') {
+        await chrome.action.setBadgeText({ text: 'BUF' });
         await chrome.action.setBadgeBackgroundColor({ color: '#0F766E' });
       } else {
         await chrome.action.setBadgeText({ text: 'LIVE' });
@@ -186,6 +194,15 @@ function buildOffscreenConfig(settings, forceStudio = false) {
   };
 }
 
+function resolveIsDrm(session, { mediaKey = null, url = '', hasDrm = false } = {}) {
+  return Boolean(
+    hasDrm ||
+    session?.activeIsDrm ||
+    isDrmMediaKey(mediaKey || session?.activeMediaKey) ||
+    isDrmUrl(url || session?.lookaheadUrl)
+  );
+}
+
 function isTimeCoveredInRanges(t, ranges, tolerance = 0.25) {
   if (!Number.isFinite(t) || !Array.isArray(ranges) || ranges.length === 0) return false;
   for (let i = 0; i < ranges.length; i += 1) {
@@ -240,7 +257,7 @@ async function waitForTabComplete(tabId, timeoutMs = 12000) {
   });
 }
 
-async function startCapture({ tabId, tabTitle, streamId }) {
+async function startCapture({ tabId, tabTitle, tabUrl, isDrm = false, streamId }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
     return { ok: false, error: 'Capture transition already in progress.' };
@@ -251,6 +268,8 @@ async function startCapture({ tabId, tabTitle, streamId }) {
     await stopCapture();
   }
 
+  const initialIsDrm = Boolean(isDrm || isDrmUrl(tabUrl));
+
   await chrome.storage.session.set({
     captureState: 'starting',
     captureMode: 'live',
@@ -258,6 +277,8 @@ async function startCapture({ tabId, tabTitle, streamId }) {
     activeTabTitle: tabTitle || '',
     activeMediaKey: null,
     activeMediaTime: null,
+    activeMediaDuration: null,
+    activeIsDrm: initialIsDrm,
     usingCache: false,
     cachedCueCount: 0,
     lastError: '',
@@ -331,7 +352,7 @@ async function startCapture({ tabId, tabTitle, streamId }) {
   }
 }
 
-async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, streamId }) {
+async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, isDrm = false, streamId }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
     return { ok: false, error: 'Capture transition already in progress.' };
@@ -347,6 +368,7 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
   const startTime = Number.isFinite(Number(initialTime)) ? Math.max(0, Number(initialTime)) : 0;
   const normalizedMediaKey =
     typeof mediaKey === 'string' && mediaKey.trim() ? mediaKey.trim() : null;
+  const initialIsDrm = Boolean(isDrm || isDrmMediaKey(normalizedMediaKey) || isDrmUrl(tabUrl));
 
   await chrome.storage.session.set({
     captureState: 'starting',
@@ -355,6 +377,8 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
     activeTabTitle: tabTitle || '',
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: startTime,
+    activeMediaDuration: null,
+    activeIsDrm: initialIsDrm,
     leadTabId: tabId,
     viewerTabId: null,
     leadTime: startTime,
@@ -458,8 +482,13 @@ async function startLookahead({ tabId, tabTitle, tabUrl, initialTime, mediaKey, 
 
     const latestAfterInject = await getSession();
     const resolvedMediaKey = latestAfterInject.activeMediaKey || normalizedMediaKey;
+    const resolvedIsDrm = resolveIsDrm(latestAfterInject, {
+      mediaKey: resolvedMediaKey,
+      url: targetUrl,
+      hasDrm: initialIsDrm
+    });
     const initialCache = resolvedMediaKey
-      ? await getTitleCache(resolvedMediaKey, settings.language)
+      ? await getTitleCache(resolvedMediaKey, settings.language, { ephemeral: resolvedIsDrm })
       : null;
     const alreadyCovered = Boolean(
       initialCache &&
@@ -714,7 +743,7 @@ async function resyncLeadTab() {
   return { ok: true };
 }
 
-async function startCacheOnly({ tabId, tabTitle, mediaKey }) {
+async function startCacheOnly({ tabId, tabTitle, tabUrl = '', mediaKey, isDrm = false }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
     return { ok: false, error: 'Capture transition already in progress.' };
@@ -725,8 +754,11 @@ async function startCacheOnly({ tabId, tabTitle, mediaKey }) {
     return { ok: false, error: 'No video detected for cached subtitle playback.' };
   }
 
+  const resolvedIsDrm = Boolean(isDrm || isDrmMediaKey(normalizedMediaKey) || isDrmUrl(tabUrl));
   const settings = await getSettings();
-  const cache = await getTitleCache(normalizedMediaKey, settings.language);
+  const cache = await getTitleCache(normalizedMediaKey, settings.language, {
+    ephemeral: resolvedIsDrm
+  });
   if (!Array.isArray(cache.cues) || cache.cues.length === 0) {
     return { ok: false, error: 'No cached subtitles found for this video and language.' };
   }
@@ -742,6 +774,8 @@ async function startCacheOnly({ tabId, tabTitle, mediaKey }) {
     activeTabTitle: tabTitle || '',
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: null,
+    activeMediaDuration: null,
+    activeIsDrm: resolvedIsDrm,
     usingCache: true,
     cachedCueCount: cache.cues.length,
     wsState: 'disconnected',
@@ -884,6 +918,143 @@ async function startMseLookahead({ tabId, tabTitle, mediaKey }) {
   }
 }
 
+async function startBufferSubs({ tabId, tabTitle, tabUrl, initialTime, mediaKey, isDrm = false, streamId }) {
+  const session = await getSession();
+  if (session.captureState === 'starting' || session.captureState === 'stopping') {
+    return { ok: false, error: 'Capture transition already in progress.' };
+  }
+
+  if (session.captureState === 'capturing') {
+    await stopCapture();
+  }
+
+  const settings = await getSettings();
+  const lookaheadSpeed = clampLookaheadSpeed(settings.lookaheadSpeed);
+  const startTime = Number.isFinite(Number(initialTime)) ? Math.max(0, Number(initialTime)) : 0;
+  const normalizedMediaKey =
+    typeof mediaKey === 'string' && mediaKey.trim() ? mediaKey.trim() : null;
+  const resolvedIsDrm = Boolean(isDrm || isDrmMediaKey(normalizedMediaKey) || isDrmUrl(tabUrl));
+
+  await chrome.storage.session.set({
+    captureState: 'starting',
+    captureMode: 'buffer-subs',
+    activeTabId: tabId,
+    activeTabTitle: tabTitle || '',
+    activeMediaKey: normalizedMediaKey,
+    activeMediaTime: startTime,
+    activeMediaDuration: null,
+    activeIsDrm: resolvedIsDrm,
+    leadTabId: tabId,
+    viewerTabId: null,
+    leadTime: startTime,
+    viewerTime: null,
+    leadPaused: false,
+    viewerPaused: false,
+    leadCaptureSpeed: lookaheadSpeed,
+    leadZeroAudioSince: null,
+    lookaheadBuffering: false,
+    lookaheadUrl: tabUrl || '',
+    usingCache: false,
+    cachedCueCount: 0,
+    lastError: '',
+    wsState: 'connecting',
+    lastSubtitle: null,
+    audioRms: 0
+  });
+  await updateBadge('starting', 'connecting', 'buffer-subs');
+
+  try {
+    await sendToTab(tabId, { type: 'OVERLAY_HIDE' });
+    await ensureOffscreenDocument();
+
+    const offscreenResp = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'OFFSCREEN_START',
+      streamId,
+      tabId,
+      passthroughAudio: false,
+      captureSpeed: lookaheadSpeed,
+      config: buildOffscreenConfig(settings, true)
+    });
+
+    if (!offscreenResp?.ok) {
+      throw new Error(offscreenResp?.error || 'Offscreen audio capture failed to start.');
+    }
+
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content/lookahead-lead.js']
+    });
+
+    await sendToTab(tabId, {
+      type: 'LEAD_CONTROL',
+      action: 'init',
+      bufferOnly: true,
+      playbackRate: lookaheadSpeed,
+      initialTime: startTime,
+      autoPlay: true
+    });
+
+    await sendToOffscreen({
+      type: 'OFFSCREEN_MEDIA_SYNC',
+      currentTime: startTime,
+      paused: false,
+      playbackRate: 1,
+      duration: null
+    });
+
+    const initialCache = normalizedMediaKey
+      ? await getTitleCache(normalizedMediaKey, settings.language, { ephemeral: resolvedIsDrm })
+      : { cues: [], coveredRanges: [] };
+
+    await chrome.storage.session.set({
+      captureState: 'capturing',
+      captureMode: 'buffer-subs',
+      activeTabId: tabId,
+      activeTabTitle: tabTitle || '',
+      activeMediaKey: normalizedMediaKey,
+      activeIsDrm: resolvedIsDrm,
+      leadTabId: tabId,
+      viewerTabId: null,
+      cachedCueCount: initialCache.cues.length,
+      transcript: initialCache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
+      lastError: ''
+    });
+    await updateBadge('capturing', 'connecting', 'buffer-subs');
+
+    return { ok: true, cueCount: initialCache.cues.length };
+  } catch (err) {
+    const message = err?.message || String(err);
+    await sendToTab(tabId, { type: 'LEAD_CONTROL', action: 'restore' });
+    await closeOffscreenDocument();
+    await chrome.storage.session.set({
+      captureState: 'idle',
+      captureMode: 'live',
+      activeTabId: null,
+      activeTabTitle: '',
+      activeMediaKey: null,
+      activeMediaTime: null,
+      activeMediaDuration: null,
+      leadTabId: null,
+      viewerTabId: null,
+      leadTime: null,
+      viewerTime: null,
+      leadPaused: false,
+      viewerPaused: false,
+      leadCaptureSpeed: 1,
+      leadZeroAudioSince: null,
+      lookaheadBuffering: false,
+      lookaheadUrl: '',
+      usingCache: false,
+      cachedCueCount: 0,
+      wsState: 'disconnected',
+      lastError: message
+    });
+    await updateBadge('idle', 'disconnected', 'live');
+    return { ok: false, error: message };
+  }
+}
+
 async function stopCapture({ closedTabId = null } = {}) {
   const session = await getSession();
   if (session.captureState === 'idle' || session.captureState === 'stopping') {
@@ -895,6 +1066,7 @@ async function stopCapture({ closedTabId = null } = {}) {
   const viewerTabId = session.viewerTabId;
   const wasCacheOnly = session.captureMode === 'cache-only';
   const wasLookahead = session.captureMode === 'lookahead';
+  const wasBufferSubs = session.captureMode === 'buffer-subs';
   await chrome.storage.session.set({ captureState: 'stopping' });
 
   try {
@@ -907,7 +1079,11 @@ async function stopCapture({ closedTabId = null } = {}) {
       await closeOffscreenDocument();
     }
 
-    if (wasLookahead) {
+    if (wasBufferSubs) {
+      if (prevTabId != null && prevTabId !== closedTabId) {
+        await sendToTab(prevTabId, { type: 'LEAD_CONTROL', action: 'restore' });
+      }
+    } else if (wasLookahead) {
       if (viewerTabId != null && viewerTabId !== closedTabId) {
         await sendToTab(viewerTabId, { type: 'OVERLAY_HIDE' });
       }
@@ -966,17 +1142,22 @@ async function handleAsrEvent(tabId, payload) {
   const session = await getSession();
   const isLookahead = session.captureMode === 'lookahead';
   const isMsePreload = session.captureMode === 'mse-preload';
-  const isStudioCachedMode = isLookahead || isMsePreload;
+  const isBufferSubs = session.captureMode === 'buffer-subs';
+  const isStudioCachedMode = isLookahead || isMsePreload || isBufferSubs;
   const isActive =
     session.captureState === 'capturing' ||
     session.captureState === 'stopping' ||
-    (isLookahead && session.captureState === 'starting');
-  const matchesTab = isLookahead
+    ((isLookahead || isBufferSubs) && session.captureState === 'starting');
+  const matchesTab = (isLookahead || isBufferSubs)
     ? session.leadTabId === tabId
     : session.activeTabId === tabId;
   if (!isActive || !matchesTab) return;
 
-  const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
+  const overlayTabId = isLookahead
+    ? session.viewerTabId
+    : isBufferSubs
+      ? null
+      : session.activeTabId;
 
   if (payload.type === 'ready') {
     const backendInfo = {
@@ -1050,11 +1231,13 @@ async function handleAsrEvent(tabId, payload) {
     if (subtitle.isFinal) {
       if (session.activeMediaKey && (isStudioCachedMode || !session.usingCache)) {
         const settings = await getSettings();
+        const isDrm = resolveIsDrm(session);
         updatedCache = await upsertCue(
           session.activeMediaKey,
           settings.language,
           session.activeTabTitle,
-          subtitle
+          subtitle,
+          { ephemeral: isDrm }
         );
         nextState.transcript = updatedCache.cues.slice(-MAX_TRANSCRIPT_ITEMS);
         nextState.cachedCueCount = updatedCache.cues.length;
@@ -1101,7 +1284,59 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     await chrome.storage.local.set({ settings: DEFAULT_SETTINGS });
   }
   await chrome.storage.session.set(DEFAULT_SESSION);
+  try {
+    await purgeDrmRecordsFromIndexedDb();
+  } catch {
+    // Ignore IndexedDB cleanup errors
+  }
   await updateBadge('idle', 'disconnected');
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  try {
+    await purgeDrmRecordsFromIndexedDb();
+  } catch {
+    // Ignore IndexedDB cleanup errors
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete') return;
+  const session = await getSession();
+  if (session.captureState !== 'capturing') return;
+
+  const isLeadTabReload =
+    (session.captureMode === 'lookahead' && session.leadTabId === updatedTabId) ||
+    (session.captureMode === 'buffer-subs' && session.activeTabId === updatedTabId);
+  if (!isLeadTabReload) return;
+
+  try {
+    const settings = await getSettings();
+    const isBufferOnly = session.captureMode === 'buffer-subs';
+    const targetSpeed = clampLookaheadSpeed(session.leadCaptureSpeed || settings.lookaheadSpeed);
+    const resumeTime = Number.isFinite(session.leadTime) ? Math.max(0, session.leadTime) : 0;
+
+    if (tab?.url && isDrmUrl(tab.url) && !session.activeIsDrm) {
+      await chrome.storage.session.set({ activeIsDrm: true });
+    }
+
+    await chrome.scripting.executeScript({
+      target: { tabId: updatedTabId },
+      files: ['content/lookahead-lead.js']
+    });
+
+    await sendToTab(updatedTabId, {
+      type: 'LEAD_CONTROL',
+      action: 'init',
+      bufferOnly: isBufferOnly,
+      leadDelaySec: clampLookaheadDelay(session.lookaheadDelaySec),
+      playbackRate: targetSpeed,
+      initialTime: resumeTime,
+      autoPlay: !session.leadPaused
+    });
+  } catch {
+    // Tab may have navigated to an unscriptable page or closed
+  }
 });
 
 chrome.tabs.onRemoved.addListener(async (closedTabId) => {
@@ -1139,6 +1374,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const result = await startLookahead(message);
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse(result);
+          break;
+        }
+
+        case 'START_BUFFER_SUBS': {
+          const result = await startBufferSubs(message);
+          await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+          sendResponse(result);
+          break;
+        }
+
+        case 'LEAD_MEDIA_ENDED': {
+          const session = await getSession();
+          if (
+            session.captureMode === 'buffer-subs' &&
+            session.captureState === 'capturing' &&
+            sender.tab &&
+            sender.tab.id === session.activeTabId
+          ) {
+            await stopCapture();
+          }
+          sendResponse({ ok: true });
           break;
         }
 
@@ -1220,6 +1476,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             typeof message.mediaKey === 'string' && message.mediaKey.trim()
               ? message.mediaKey.trim()
               : null;
+          const isDrm = Boolean(message.isDrm || isDrmMediaKey(mediaKey) || isDrmUrl(message.url));
           if (!mediaKey) {
             sendResponse({
               ok: true,
@@ -1227,18 +1484,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               language,
               cueCount: 0,
               title: '',
-              updatedAt: 0
+              updatedAt: 0,
+              sessionOnly: isDrm
             });
             break;
           }
-          const cache = await getTitleCache(mediaKey, language);
+          const cache = await getTitleCache(mediaKey, language, { ephemeral: isDrm });
           sendResponse({
             ok: true,
             mediaKey,
             language: cache.language,
             cueCount: cache.cues.length,
             title: cache.title,
-            updatedAt: cache.updatedAt
+            updatedAt: cache.updatedAt,
+            sessionOnly: isDrm
           });
           break;
         }
@@ -1259,12 +1518,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
 
           const [settings, session] = await Promise.all([getSettings(), getSession()]);
+          const isDrm = resolveIsDrm(session, {
+            mediaKey,
+            url: message.url || '',
+            hasDrm: Boolean(message.isDrm)
+          });
           const language = message.language || settings.language;
           const record = await replaceTitleCache(
             mediaKey,
             language,
             message.title || session.activeTabTitle || '',
-            parsedCues
+            parsedCues,
+            { ephemeral: isDrm }
           );
 
           const sessionPatch = {
@@ -1333,12 +1598,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const isCacheOnly = session.captureMode === 'cache-only';
             const isLookahead = session.captureMode === 'lookahead';
             const isMsePreload = session.captureMode === 'mse-preload';
-            const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
+            const isBufferSubs = session.captureMode === 'buffer-subs';
+            const overlayTabId = isLookahead
+              ? session.viewerTabId
+              : isBufferSubs
+                ? null
+                : session.activeTabId;
 
             if (!isCacheOnly) {
               await sendToOffscreen({
                 type: 'OFFSCREEN_UPDATE_CONFIG',
-                config: buildOffscreenConfig(updated, isLookahead || isMsePreload)
+                config: buildOffscreenConfig(updated, isLookahead || isMsePreload || isBufferSubs)
               });
             }
             if (overlayTabId != null) {
@@ -1352,7 +1622,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
 
             if (languageChanged && session.activeMediaKey) {
-              const cache = await getTitleCache(session.activeMediaKey, updated.language);
+              const isDrm = resolveIsDrm(session);
+              const cache = await getTitleCache(session.activeMediaKey, updated.language, {
+                ephemeral: isDrm
+              });
               await chrome.storage.session.set({
                 transcript: cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
                 cachedCueCount: cache.cues.length,
@@ -1387,10 +1660,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'LEAD_MEDIA_SYNC': {
           const session = await getSession();
-          const isLookaheadActive =
-            session.captureMode === 'lookahead' &&
+          const isLeadMode =
+            session.captureMode === 'lookahead' || session.captureMode === 'buffer-subs';
+          const isLeadActive =
+            isLeadMode &&
             (session.captureState === 'capturing' || session.captureState === 'starting');
-          if (!isLookaheadActive || !sender.tab || sender.tab.id !== session.leadTabId) {
+          if (!isLeadActive || !sender.tab || sender.tab.id !== session.leadTabId) {
             sendResponse({ ok: true });
             break;
           }
@@ -1398,6 +1673,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const rawTime = Number(message.currentTime);
           const leadTime = Number.isFinite(rawTime) ? Math.max(0, rawTime) : null;
           const leadPaused = Boolean(message.paused);
+          const rawDuration = Number(message.duration);
+          const mediaDuration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
           const rawActualRate = Number(message.actualPlaybackRate ?? message.playbackRate);
           const actualRate = Number.isFinite(rawActualRate) && rawActualRate > 0 ? rawActualRate : 1;
           const rawCaptureSpeed = Number(message.captureSpeed);
@@ -1412,10 +1689,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const prevLeadTime = session.leadTime;
           const prevCaptureSpeed = Number(session.leadCaptureSpeed) || 1;
           const resolvedMediaKey = session.activeMediaKey || incomingMediaKey;
+          const isDrm = resolveIsDrm(session, {
+            mediaKey: resolvedMediaKey,
+            url: sender.tab?.url || '',
+            hasDrm: Boolean(message.hasDrm)
+          });
           const sessionPatch = {
             leadTime,
             leadPaused,
-            activeMediaTime: leadTime
+            activeMediaTime: leadTime,
+            ...(mediaDuration !== null ? { activeMediaDuration: mediaDuration } : {}),
+            ...(isDrm && !session.activeIsDrm ? { activeIsDrm: true } : {})
           };
 
           if (Math.abs(captureSpeed - prevCaptureSpeed) > 0.01) {
@@ -1429,7 +1713,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (incomingMediaKey && !session.activeMediaKey) {
             sessionPatch.activeMediaKey = incomingMediaKey;
             const settings = await getSettings();
-            const cache = await getTitleCache(incomingMediaKey, settings.language);
+            const cache = await getTitleCache(incomingMediaKey, settings.language, {
+              ephemeral: isDrm
+            });
             sessionPatch.cachedCueCount = cache.cues.length;
             sessionPatch.transcript = cache.cues.slice(-MAX_TRANSCRIPT_ITEMS);
             if (session.viewerTabId != null) {
@@ -1462,7 +1748,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 settings.language,
                 session.activeTabTitle,
                 prevLeadTime,
-                leadTime
+                leadTime,
+                { ephemeral: isDrm }
               );
               if (session.viewerTabId != null && session.captureState === 'capturing') {
                 await sendToTab(session.viewerTabId, {
@@ -1480,11 +1767,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               currentTime: leadTime,
               paused: leadPaused,
               playbackRate: serverPlaybackRate,
-              duration: message.duration ?? null
+              duration: mediaDuration
             });
           }
 
-          if (session.captureState === 'capturing') {
+          if (session.captureState === 'capturing' && session.captureMode === 'lookahead') {
             await coordinateLookahead({ ...session, ...sessionPatch });
           }
 
@@ -1514,10 +1801,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               : null;
           const resolvedMediaKey = session.activeMediaKey || incomingMediaKey;
           const delaySec = clampLookaheadDelay(session.lookaheadDelaySec);
+          const isDrm = resolveIsDrm(session, {
+            mediaKey: resolvedMediaKey,
+            url: sender.tab?.url || '',
+            hasDrm: Boolean(message.hasDrm)
+          });
+          if (isDrm && !session.activeIsDrm) {
+            await chrome.storage.session.set({ activeIsDrm: true });
+          }
 
           if (incomingMediaKey && !session.activeMediaKey) {
             const settings = await getSettings();
-            const cache = await getTitleCache(incomingMediaKey, settings.language);
+            const cache = await getTitleCache(incomingMediaKey, settings.language, {
+              ephemeral: isDrm
+            });
             await chrome.storage.session.set({
               activeMediaKey: incomingMediaKey,
               cachedCueCount: cache.cues.length,
@@ -1536,7 +1833,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (seeked && viewerTime !== null) {
             const settings = await getSettings();
             const cache = resolvedMediaKey
-              ? await getTitleCache(resolvedMediaKey, settings.language)
+              ? await getTitleCache(resolvedMediaKey, settings.language, { ephemeral: isDrm })
               : null;
             const isCovered = Boolean(
               cache &&
@@ -1640,14 +1937,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const paused = Boolean(message.paused);
           const rawRate = Number(message.playbackRate);
           const playbackRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
+          const isDrm = resolveIsDrm(session, {
+            mediaKey,
+            url: sender.tab?.url || '',
+            hasDrm: Boolean(message.hasDrm)
+          });
 
           if (mediaKey !== session.activeMediaKey) {
             if (mediaKey) {
               const settings = await getSettings();
-              const cache = await getTitleCache(mediaKey, settings.language);
+              const cache = await getTitleCache(mediaKey, settings.language, { ephemeral: isDrm });
               await chrome.storage.session.set({
                 activeMediaKey: mediaKey,
                 activeMediaTime: currentTime,
+                activeIsDrm: isDrm,
                 usingCache: isCacheOnly || isMsePreload,
                 cachedCueCount: cache.cues.length,
                 transcript: cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
@@ -1683,7 +1986,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
             await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           } else {
-            await chrome.storage.session.set({ activeMediaTime: currentTime });
+            await chrome.storage.session.set({
+              activeMediaTime: currentTime,
+              ...(isDrm && !session.activeIsDrm ? { activeIsDrm: true } : {})
+            });
 
             if (
               !isCacheOnly &&
@@ -1703,7 +2009,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   settings.language,
                   session.activeTabTitle,
                   session.activeMediaTime,
-                  currentTime
+                  currentTime,
+                  { ephemeral: isDrm }
                 );
                 await sendToTab(session.activeTabId, {
                   type: 'CACHE_UPDATED',
@@ -1787,13 +2094,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             (typeof message.mediaKey === 'string' && message.mediaKey.trim()
               ? message.mediaKey.trim()
               : null);
+          const isDrm = resolveIsDrm(session, {
+            mediaKey: targetMediaKey,
+            hasDrm: Boolean(message.isDrm)
+          });
           if (targetMediaKey) {
-            await clearTitleCache(targetMediaKey, settings.language);
+            await clearTitleCache(targetMediaKey, settings.language, { ephemeral: isDrm });
           }
           const isCacheOnly = session.captureState === 'capturing' && session.captureMode === 'cache-only';
           const isLookahead = session.captureState === 'capturing' && session.captureMode === 'lookahead';
           const isMsePreload = session.captureState === 'capturing' && session.captureMode === 'mse-preload';
-          const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
+          const isBufferSubs = session.captureState === 'capturing' && session.captureMode === 'buffer-subs';
+          const overlayTabId = isLookahead
+            ? session.viewerTabId
+            : isBufferSubs
+              ? null
+              : session.activeTabId;
           await chrome.storage.session.set({
             transcript: [],
             lastSubtitle: null,
@@ -1848,7 +2164,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'OFFSCREEN_WS_STATE': {
           const session = await getSession();
           const isLookahead = session.captureMode === 'lookahead';
-          const matchesTab = isLookahead
+          const isBufferSubs = session.captureMode === 'buffer-subs';
+          const matchesTab = (isLookahead || isBufferSubs)
             ? session.leadTabId === message.tabId
             : session.activeTabId === message.tabId;
           if (!matchesTab) {
@@ -1860,7 +2177,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           else if (message.state === 'connected') patch.lastError = '';
           await chrome.storage.session.set(patch);
           await updateBadge(session.captureState, message.state, session.captureMode);
-          const overlayTabId = isLookahead ? session.viewerTabId : session.activeTabId;
+          const overlayTabId = isLookahead
+            ? session.viewerTabId
+            : isBufferSubs
+              ? null
+              : session.activeTabId;
           if (overlayTabId != null) {
             await sendToTab(overlayTabId, {
               type: 'OVERLAY_STATUS',
@@ -1883,8 +2204,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const rms = Number(message.rms) || 0;
           const patch = { audioRms: rms };
           const session = await getSession();
+          const isHighSpeedLead =
+            session.captureMode === 'lookahead' || session.captureMode === 'buffer-subs';
           if (
-            session.captureMode === 'lookahead' &&
+            isHighSpeedLead &&
             session.captureState === 'capturing' &&
             !session.leadPaused &&
             (Number(session.leadCaptureSpeed) || 1) > 2.2

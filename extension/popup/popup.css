@@ -269,6 +269,16 @@
     border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
   }
 
+  .drm-export-note {
+    font-size: 11px;
+    line-height: 1.4;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--muted);
+    border: 1px solid var(--border);
+  }
+
   .meter-row {
     display: flex;
     align-items: center;

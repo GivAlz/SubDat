@@ -22,6 +22,9 @@
       <button id="toggle-btn" type="button" class="primary-btn">
         Start Live Subtitles
       </button>
+      <button id="buffer-subs-btn" type="button" class="secondary-btn">
+        Buffer Subs (3× · 1 tab)
+      </button>
       <button id="resync-lead-btn" type="button" class="secondary-btn" hidden>
         Re-sync lead tab (language)
       </button>
@@ -146,6 +149,9 @@
           <button id="clear-btn" type="button" class="ghost-btn">Clear</button>
         </div>
       </div>
+      <p id="drm-export-note" class="drm-export-note" hidden>
+        Subtitle export is disabled on DRM-protected sites. Buffered subtitles are stored for this browser session only.
+      </p>
       <div id="transcript-box" class="transcript-box" tabindex="0">
         <p class="transcript-empty">Subtitles from the current session will appear here.</p>
       </div>
