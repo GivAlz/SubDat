@@ -68,6 +68,7 @@ const DEFAULT_SESSION = {
   viewerPaused: false,
   leadCaptureSpeed: 1,
   leadZeroAudioSince: null,
+  leadSeekSentAt: 0,
   lookaheadBuffering: false,
   lookaheadDelaySec: 10,
   lookaheadUrl: '',
@@ -749,6 +750,53 @@ async function coordinateLookahead(session) {
   if (leadTime === null || viewerTime === null) return;
 
   const cushion = leadTime - viewerTime;
+
+  // Self-healing catch-up: if the lead tab fell behind the viewer (e.g. player reverted
+  // an earlier seek or reloaded), pull the lead tab forward cleanly.
+  if (cushion < -3.5) {
+    const now = Date.now();
+    if (now - (session.leadSeekSentAt || 0) >= 3000) {
+      await chrome.storage.session.set({
+        leadSeekSentAt: now,
+        leadPaused: false
+      });
+      await sendToOffscreen({ type: 'OFFSCREEN_SEEK', currentTime: viewerTime });
+      await sendToTab(session.leadTabId, {
+        type: 'LEAD_CONTROL',
+        action: 'seek',
+        time: viewerTime,
+        autoPlay: true
+      });
+    }
+    if (!session.lookaheadBuffering) {
+      const settings = await getSettings();
+      const isDrm = resolveIsDrm(session);
+      const cache = session.activeMediaKey
+        ? await getTitleCache(session.activeMediaKey, settings.language, { ephemeral: isDrm })
+        : null;
+      const isCovered = Boolean(
+        cache &&
+        cache.cues.length > 0 &&
+        isTimeCoveredInRanges(viewerTime, cache.coveredRanges, 0.25)
+      );
+      if (!isCovered) {
+        await chrome.storage.session.set({
+          lookaheadBuffering: true,
+          viewerPaused: true
+        });
+        await sendToTab(session.viewerTabId, {
+          type: 'LOOKAHEAD_PROGRESS',
+          buffering: true,
+          leadTime: viewerTime,
+          viewerTime,
+          delaySec,
+          readyToPlay: false
+        });
+        await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+        return;
+      }
+    }
+  }
 
   if (session.lookaheadBuffering) {
     if (cushion >= delaySec) {
@@ -2098,7 +2146,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   time: viewerTime,
                   autoPlay: true
                 });
-                await chrome.storage.session.set({ leadTime: viewerTime, leadPaused: false });
+                await chrome.storage.session.set({
+                  leadTime: viewerTime,
+                  leadPaused: false,
+                  leadSeekSentAt: Date.now()
+                });
               } else {
                 await coordinateLookahead({ ...session, ...patch });
               }
@@ -2109,6 +2161,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 viewerPaused: true,
                 leadTime: viewerTime,
                 leadPaused: false,
+                leadSeekSentAt: Date.now(),
                 lookaheadBuffering: true,
                 lastSubtitle: null
               });

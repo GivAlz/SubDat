@@ -61,7 +61,7 @@
   let mutationTimer = null;
   let watchdogTimer = null;
   let lastSyncAt = 0;
-  let pendingSeekTime = null;
+  let pendingSeek = null; // { time, attempts, lastAttemptAt, maxAttempts }
   let pendingPlay = false;
   let restored = false;
   let drmMode = false;
@@ -551,19 +551,85 @@
     return `web:${url.hostname}${pathname}`;
   }
 
+  function clampToSeekable(video, targetTime) {
+    let clamped = Math.max(0, Number.isFinite(targetTime) ? targetTime : 0);
+    try {
+      const seekable = video.seekable;
+      if (seekable && seekable.length > 0) {
+        const minT = seekable.start(0);
+        const maxT = seekable.end(seekable.length - 1);
+        if (Number.isFinite(minT) && clamped < minT) clamped = minT;
+        if (Number.isFinite(maxT) && maxT > minT && clamped > maxT) clamped = Math.max(minT, maxT - 0.5);
+      } else if (Number.isFinite(video.duration) && video.duration > 1 && clamped > video.duration) {
+        clamped = Math.max(0, video.duration - 0.5);
+      }
+    } catch {
+      // Ignore seekable read errors
+    }
+    return clamped;
+  }
+
+  function startPendingSeek(video, targetTime, maxAttempts = 10) {
+    if (!Number.isFinite(targetTime) || targetTime < 0) return;
+    pendingSeek = {
+      time: Math.max(0, targetTime),
+      attempts: 0,
+      lastAttemptAt: 0,
+      maxAttempts
+    };
+    if (video && video.isConnected && video.readyState >= 1) {
+      drivePendingSeek(video);
+    }
+  }
+
+  function drivePendingSeek(video) {
+    if (!pendingSeek || !video || !video.isConnected || restored || video.readyState < 1) {
+      return false;
+    }
+
+    const target = clampToSeekable(video, pendingSeek.time);
+    const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    if (Math.abs(cur - target) <= 2.5) {
+      pendingSeek = null;
+      applyLeadPlaybackSettings(video);
+      if (pendingPlay && video.paused) {
+        safePlay(video);
+      }
+      return true;
+    }
+
+    if (video.seeking) {
+      return false;
+    }
+
+    const now = performance.now();
+    if (pendingSeek.attempts >= pendingSeek.maxAttempts) {
+      pendingSeek = null;
+      return false;
+    }
+    if (pendingSeek.attempts > 0 && now - pendingSeek.lastAttemptAt < 450) {
+      return false;
+    }
+
+    pendingSeek.attempts += 1;
+    pendingSeek.lastAttemptAt = now;
+    try {
+      if (pendingSeek.attempts % 2 === 0 && typeof video.fastSeek === 'function') {
+        video.fastSeek(target);
+      } else {
+        video.currentTime = target;
+      }
+    } catch {
+      // Will retry on next watchdog tick
+    }
+    return false;
+  }
+
   function applyPendingControls(video) {
     if (!video || !video.isConnected || restored) return;
 
-    if (pendingSeekTime !== null && video.readyState >= 1) {
-      const target = Math.max(0, pendingSeekTime);
-      pendingSeekTime = null;
-      if (Math.abs((video.currentTime || 0) - target) > 1.0) {
-        try {
-          video.currentTime = target;
-        } catch {
-          // Ignore seek errors on transient media state
-        }
-      }
+    if (pendingSeek !== null && video.readyState >= 1) {
+      drivePendingSeek(video);
     }
 
     if (pendingPlay && video.readyState >= 1) {
@@ -579,10 +645,19 @@
     if (!video || !video.isConnected || restored) return;
     const now = performance.now();
     if (!force && now - lastSyncAt < SYNC_THROTTLE_MS) return;
+
+    const currentTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+    // Do not report stale pre-seek timestamps while a programmatic seek is still in flight
+    if (
+      video.seeking ||
+      (pendingSeek !== null && Math.abs(currentTime - clampToSeekable(video, pendingSeek.time)) > 2.5)
+    ) {
+      updateBannerText();
+      return;
+    }
     lastSyncAt = now;
 
     const mediaKey = deriveMediaKey(window.location.href, true);
-    const currentTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
     const actualPlaybackRate =
       Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
     const preservesPitch = Boolean(video.preservesPitch ?? video.webkitPreservesPitch ?? true);
@@ -689,6 +764,7 @@
       },
       onSeeked: () => {
         if (boundVideo !== video || restored) return;
+        drivePendingSeek(video);
         applyLeadPlaybackSettings(video);
         sendLeadSync(video, true);
       },
@@ -769,7 +845,7 @@
     if (restored) return;
     restored = true;
     drmMode = false;
-    pendingSeekTime = null;
+    pendingSeek = null;
     pendingPlay = false;
     stopDrmKeepalive();
 
@@ -878,16 +954,8 @@
         applyLeadPlaybackSettings(video);
       }
       if (Number.isFinite(targetTime) && targetTime >= 0) {
-        if (video && video.readyState >= 1) {
-          if (Math.abs((video.currentTime || 0) - targetTime) > 1.2) {
-            try {
-              video.currentTime = targetTime;
-            } catch {
-              pendingSeekTime = targetTime;
-            }
-          }
-        } else {
-          pendingSeekTime = targetTime;
+        if (!video || video.readyState < 1 || Math.abs((video.currentTime || 0) - targetTime) > 1.2) {
+          startPendingSeek(video, targetTime);
         }
       }
       if (wantsPlay) {
@@ -910,15 +978,7 @@
         applyLeadPlaybackSettings(video);
       }
       if (Number.isFinite(targetTime) && targetTime >= 0) {
-        if (video && video.readyState >= 1) {
-          try {
-            video.currentTime = targetTime;
-          } catch {
-            pendingSeekTime = targetTime;
-          }
-        } else {
-          pendingSeekTime = targetTime;
-        }
+        startPendingSeek(video, targetTime);
       }
       if (wantsPlay) {
         pendingPlay = true;

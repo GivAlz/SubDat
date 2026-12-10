@@ -106,7 +106,9 @@
   let lastMediaSyncAt = 0;
   let lastViewerSyncAt = 0;
   let lastCacheEvalAt = 0;
-  let suppressNextSeekEvent = false;
+  let suppressSeekUntil = 0;
+  let suppressSeekTarget = null;
+  let lastSentViewerTime = null;
   let mseDecodeCtx = null;
   let mseProbeSeq = 0;
   const mseProbePending = new Map();
@@ -664,8 +666,22 @@
   function sendViewerSync(video, { force = false, seeked = false } = {}) {
     if (!video || !video.isConnected || !state.lookaheadViewer) return;
     const now = performance.now();
-    if (!force && !seeked && now - lastViewerSyncAt < VIEWER_SYNC_THROTTLE_MS) return;
+    const currentTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+
+    let effectiveSeeked = Boolean(seeked);
+    const isSuppressed =
+      suppressSeekUntil > now &&
+      suppressSeekTarget !== null &&
+      Math.abs(currentTime - suppressSeekTarget) <= 2.5;
+    if (!effectiveSeeked && !isSuppressed && lastSentViewerTime !== null) {
+      if (Math.abs(currentTime - lastSentViewerTime) > 3.5) {
+        effectiveSeeked = true;
+      }
+    }
+
+    if (!force && !effectiveSeeked && now - lastViewerSyncAt < VIEWER_SYNC_THROTTLE_MS) return;
     lastViewerSyncAt = now;
+    lastSentViewerTime = currentTime;
 
     const mediaKey = deriveMediaKey(window.location.href, true);
     state.mediaKey = mediaKey;
@@ -674,11 +690,11 @@
     sendRuntimeMessage({
       type: 'VIEWER_SYNC',
       mediaKey,
-      currentTime: Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0,
+      currentTime,
       paused: Boolean(video.paused),
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       duration,
-      seeked: Boolean(seeked),
+      seeked: effectiveSeeked,
       hasDrm: hasDrmOnPage()
     });
   }
@@ -694,11 +710,14 @@
       const target = Math.max(0, state.lookaheadTargetTime);
       state.lookaheadInitialSeekDone = true;
       if (Math.abs((video.currentTime || 0) - target) > 1.0) {
-        suppressNextSeekEvent = true;
+        suppressSeekUntil = performance.now() + 2000;
+        suppressSeekTarget = target;
+        lastSentViewerTime = target;
         try {
           video.currentTime = target;
         } catch {
-          suppressNextSeekEvent = false;
+          suppressSeekUntil = 0;
+          suppressSeekTarget = null;
         }
       }
     }
@@ -885,9 +904,16 @@
         if (!state.visible || boundVideo !== video) return;
         if (state.lookaheadViewer) {
           state.cachedRenderKey = '';
-          const wasProgrammatic = suppressNextSeekEvent;
-          suppressNextSeekEvent = false;
-          sendViewerSync(video, { force: true, seeked: !wasProgrammatic });
+          const curTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+          const isProgrammatic =
+            suppressSeekUntil > performance.now() &&
+            suppressSeekTarget !== null &&
+            Math.abs(curTime - suppressSeekTarget) <= 2.5;
+          if (isProgrammatic) {
+            suppressSeekUntil = 0;
+            suppressSeekTarget = null;
+          }
+          sendViewerSync(video, { force: true, seeked: !isProgrammatic });
           evaluateCachePlayback(video, true);
           scheduleRender();
           return;
@@ -2366,7 +2392,9 @@
       state.lookaheadLeadTime = null;
       state.lookaheadTargetTime = null;
       state.lookaheadInitialSeekDone = false;
-      suppressNextSeekEvent = false;
+      suppressSeekUntil = 0;
+      suppressSeekTarget = null;
+      lastSentViewerTime = null;
       state.usingCache = false;
       state.backendLabel = '';
       state.hasReceivedSubtitle = false;
