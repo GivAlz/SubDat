@@ -162,7 +162,8 @@ function sendConfigToServer() {
     silenceThreshold: Number(currentConfig.silenceThreshold) || 0.008,
     scriptFilter: currentConfig.scriptFilter !== false,
     studioMode: Boolean(currentConfig.studioMode),
-    studioChunkSec: Number(currentConfig.studioChunkSec) || 10
+    studioChunkSec: Number(currentConfig.studioChunkSec) || 10,
+    drm: Boolean(currentConfig.drm)
   }));
 }
 

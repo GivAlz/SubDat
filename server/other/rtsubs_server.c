@@ -1148,6 +1148,7 @@ typedef struct {
     int quality_mode;        /* 0 = nano, 1 = hybrid, 2 = 2b */
     int studio_mode;         /* Long-chunk studio mode: zero partials, commit on pause/chunk (default 0) */
     double studio_chunk_sec; /* Studio chunk duration in seconds (default 10.0, clamped 5.0..20.0) */
+    int drm;                 /* DRM log redaction: never log recognized text when non-zero (default 0) */
     int step_ms;             /* Fast short-chunk tail cadence (default 300 ms) */
     int long_step_ms;       /* Long-context refinement cadence (default 1200 ms) */
     double tail_window_sec; /* Short-chunk window (default 3.5 s) */
@@ -1223,6 +1224,7 @@ static void session_init(ws_session *s, int fd) {
         (g_asr.variant && strcmp(g_asr.variant, "2b") == 0) ? QUALITY_2B : QUALITY_NANO;
     s->studio_mode = 0;
     s->studio_chunk_sec = 10.0;
+    s->drm = 0;
     s->step_ms = 300;
     s->long_step_ms = 1200;
     s->tail_window_sec = 3.5;
@@ -2125,7 +2127,9 @@ static void session_log_verbose(const ws_session *s, const char *tag, const char
 
     strbuf preview;
     sb_init(&preview);
-    if (words && words->len > 0) {
+    if (s->drm) {
+        sb_append(&preview, "[redacted:drm]");
+    } else if (words && words->len > 0) {
         bool cjk = strcmp(s->language, "zh") == 0 || strcmp(s->language, "ja") == 0;
         join_word_list(words, cjk ? "" : " ", &preview);
         if (preview.len > 96) {
@@ -3012,6 +3016,13 @@ static void session_handle_text(ws_session *s, const char *text) {
             if (g_asr.verbose) {
                 fprintf(stderr, "[rtsubs-server] Studio mode %s (chunk=%.1fs)\n",
                         s->studio_mode ? "enabled" : "disabled", s->studio_chunk_sec);
+            }
+        }
+        if (json_get_bool(text, "drm", &flag)) {
+            s->drm = flag ? 1 : 0;
+            if (g_asr.verbose) {
+                fprintf(stderr, "[rtsubs-server] DRM log redaction %s\n",
+                        s->drm ? "enabled" : "disabled");
             }
         }
         if (json_get_double(text, "silenceThreshold", &num)) {
