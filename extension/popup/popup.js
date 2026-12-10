@@ -316,6 +316,7 @@ async function probeActiveTabCache() {
     if (mediaKey) {
       const resp = await chrome.runtime.sendMessage({
         type: 'PROBE_TAB_CACHE',
+        tabId: tab.id,
         mediaKey,
         language,
         url: tab.url || '',
@@ -699,12 +700,29 @@ function appendTokenText(current, tokenText) {
 
 function renderTranscript() {
   const session = currentState.session;
+  const probed = currentState.probedTab;
+  const drmContext = isCurrentContextDrm();
+
+  els.transcriptBox.classList.toggle('is-drm', drmContext);
+  els.transcriptBox.textContent = '';
+
+  if (drmContext) {
+    const displayCueCount = session?.activeMediaKey
+      ? (Number.isFinite(session.cachedCueCount) ? session.cachedCueCount : 0)
+      : (probed?.cachedCueCount || 0);
+    const empty = document.createElement('p');
+    empty.className = 'transcript-empty';
+    empty.textContent = displayCueCount > 0
+      ? `${displayCueCount} buffered subtitle ${displayCueCount === 1 ? 'cue' : 'cues'} active for playback. Transcript view and export are disabled on DRM-protected sites (encrypted in RAM; cleared 5 min after tab close).`
+      : 'Transcript view and export are disabled on DRM-protected sites. Subtitles are buffered encrypted in RAM and cleared 5 min after closing the tab.';
+    els.transcriptBox.appendChild(empty);
+    return;
+  }
+
   const items = Array.isArray(session?.transcript) ? session.transcript : [];
   const livePartial = session?.lastSubtitle && !session.lastSubtitle.isFinal
     ? session.lastSubtitle
     : null;
-
-  els.transcriptBox.textContent = '';
 
   if (items.length === 0 && !livePartial) {
     const empty = document.createElement('p');
@@ -1729,6 +1747,10 @@ function wireEvents() {
     if (message.type === 'SESSION_CHANGED') {
       refreshState();
     } else if (message.type === 'SUBTITLE_UPDATE' && currentState.session) {
+      if (isCurrentContextDrm()) {
+        renderSession();
+        return;
+      }
       currentState.session.lastSubtitle = message.subtitle;
       if (message.subtitle.isFinal) {
         const list = currentState.session.transcript || [];

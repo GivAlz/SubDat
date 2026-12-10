@@ -8,6 +8,7 @@
     "offscreen",
     "scripting",
     "storage",
+    "alarms",
     "activeTab",
     "tabs"
   ],

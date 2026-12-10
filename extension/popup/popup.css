@@ -515,6 +515,11 @@
     gap: 4px;
   }
 
+  .transcript-box.is-drm {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
   .transcript-empty {
     color: var(--muted);
   }
