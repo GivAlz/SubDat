@@ -25,10 +25,15 @@
   const MAX_ANNOUNCED_IDS = 120;
   const MEDIA_SYNC_THROTTLE_MS = 1000;
   const VIEWER_SYNC_THROTTLE_MS = 500;
-  const CACHE_EVAL_THROTTLE_MS = 120;
+  const CACHE_EVAL_THROTTLE_MS = 40;
+  const CACHE_SYNC_INTERVAL_MS = 50;
   const VIDEO_WATCHDOG_MS = 1000;
   const MUTATION_DEBOUNCE_MS = 250;
-  const RANGE_TOLERANCE_SEC = 0.25;
+  const RANGE_TOLERANCE_SEC = 0.35;
+  const CUE_LEAD_IN_SEC = 0.30;
+  const CUE_TAIL_HOLD_SEC = 0.25;
+  const MIN_CUE_DURATION_SEC = 1.40;
+  const CUE_MIN_GAP_SEC = 0.04;
 
   const SPEAKER_PALETTE = [
     '#FFFFFF',
@@ -73,6 +78,7 @@
     lookaheadInitialSeekDone: false,
     usingCache: false,
     cachedCues: [],
+    cachedCueTimings: [],
     coveredRanges: [],
     replayableRanges: [],
     cachedDisplaySegments: [],
@@ -92,6 +98,7 @@
   let domObserver = null;
   let mutationTimer = null;
   let watchdogTimer = null;
+  let cacheSyncTimer = null;
   let lastMediaSyncAt = 0;
   let lastViewerSyncAt = 0;
   let lastCacheEvalAt = 0;
@@ -490,27 +497,90 @@
     return `web:${url.hostname}${pathname}`;
   }
 
-  function findActiveCachedCues(t) {
-    if (!Number.isFinite(t) || state.cachedCues.length === 0) return [];
-    const strictMatches = [];
-    const tailMatches = [];
+  function computeCachedCueTimings(cues) {
+    if (!Array.isArray(cues) || cues.length === 0) return [];
 
-    for (let i = 0; i < state.cachedCues.length; i += 1) {
-      const cue = state.cachedCues[i];
+    const items = [];
+    for (let i = 0; i < cues.length; i += 1) {
+      const cue = cues[i];
       if (!cue || !Number.isFinite(cue.startSec) || !Number.isFinite(cue.endSec)) continue;
-      if (cue.startSec > t + 0.05) break;
-      if (cue.endSec >= t - 0.1) {
-        strictMatches.push(cue);
-      } else if (cue.endSec >= t - 0.25) {
-        tailMatches.push(cue);
+      const speechStart = Math.max(0, cue.startSec);
+      const speechEnd = Math.max(speechStart, cue.endSec);
+      const isImportedSrt = typeof cue.id === 'string' && cue.id.startsWith('srt-');
+      items.push({
+        cue,
+        speechStart,
+        speechEnd,
+        isImportedSrt,
+        displayStart: speechStart,
+        displayEnd: speechEnd
+      });
+    }
+
+    // Pass 1: pull start slightly early (anticipation) on ASR-transcribed cues
+    // without stomping on the previous cue's natural speech or minimum reading window.
+    for (let i = 0; i < items.length; i += 1) {
+      const cur = items[i];
+      const leadIn = cur.isImportedSrt ? 0 : CUE_LEAD_IN_SEC;
+      let start = Math.max(0, cur.speechStart - leadIn);
+
+      if (i > 0) {
+        const prev = items[i - 1];
+        const floorFromPrevSpeech = Math.min(cur.speechStart, prev.speechEnd);
+        const prevMinEnd = prev.displayStart + MIN_CUE_DURATION_SEC + CUE_MIN_GAP_SEC;
+        const floorFromPrevMin = Math.min(cur.speechStart, prevMinEnd);
+        start = Math.max(start, floorFromPrevSpeech, floorFromPrevMin);
+      }
+
+      cur.displayStart = start;
+    }
+
+    // Pass 2: enforce minimum readable duration + gentle tail hold, clamped cleanly
+    // before the next cue's displayStart so subtitles stay crisp and non-overlapping.
+    for (let i = 0; i < items.length; i += 1) {
+      const cur = items[i];
+      const tailHold = cur.isImportedSrt ? 0 : CUE_TAIL_HOLD_SEC;
+      const desiredEnd = Math.max(
+        cur.speechEnd + tailHold,
+        cur.displayStart + MIN_CUE_DURATION_SEC
+      );
+      let end = desiredEnd;
+
+      if (i + 1 < items.length) {
+        const nextStart = items[i + 1].displayStart;
+        if (end > nextStart - CUE_MIN_GAP_SEC) {
+          end = Math.max(
+            Math.min(desiredEnd, nextStart - CUE_MIN_GAP_SEC),
+            Math.min(nextStart, Math.max(cur.speechEnd, cur.displayStart + 0.35))
+          );
+        }
+      }
+
+      cur.displayEnd = Math.max(cur.displayStart + 0.1, end);
+    }
+
+    return items;
+  }
+
+  function setCachedCues(cues) {
+    state.cachedCues = Array.isArray(cues) ? cues : [];
+    state.cachedCueTimings = computeCachedCueTimings(state.cachedCues);
+  }
+
+  function findActiveCachedCues(t) {
+    if (!Number.isFinite(t) || state.cachedCueTimings.length === 0) return [];
+    const active = [];
+
+    for (let i = 0; i < state.cachedCueTimings.length; i += 1) {
+      const entry = state.cachedCueTimings[i];
+      if (entry.displayStart > t) break;
+      if (entry.displayEnd >= t) {
+        active.push(entry.cue);
       }
     }
 
-    if (strictMatches.length > 0) {
-      return strictMatches.slice(-2);
-    }
-    if (tailMatches.length > 0) {
-      return tailMatches.slice(-1);
+    if (active.length > 0) {
+      return active.slice(-2);
     }
     return [];
   }
@@ -687,6 +757,7 @@
 
   function resetMediaCacheState() {
     state.cachedCues = [];
+    state.cachedCueTimings = [];
     state.coveredRanges = [];
     state.replayableRanges = [];
     state.cachedDisplaySegments = [];
@@ -927,6 +998,15 @@
       }, VIDEO_WATCHDOG_MS);
     }
 
+    if (!cacheSyncTimer) {
+      cacheSyncTimer = setInterval(() => {
+        if (!state.visible || !boundVideo || !boundVideo.isConnected || boundVideo.paused) return;
+        if (state.cacheOnly || state.lookaheadViewer || state.msePreload || state.cachedCueTimings.length > 0) {
+          evaluateCachePlayback(boundVideo, false);
+        }
+      }, CACHE_SYNC_INTERVAL_MS);
+    }
+
     checkVideoAttachment();
   }
 
@@ -942,6 +1022,10 @@
     if (watchdogTimer) {
       clearInterval(watchdogTimer);
       watchdogTimer = null;
+    }
+    if (cacheSyncTimer) {
+      clearInterval(cacheSyncTimer);
+      cacheSyncTimer = null;
     }
     detachVideo();
     resetMediaCacheState();
@@ -2068,7 +2152,7 @@
         clearAutoClearTimer();
         startVideoMonitoring();
       }
-      state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
+      setCachedCues(message.cues);
       state.coveredRanges = cloneRanges(message.coveredRanges);
       state.replayableRanges = cloneRanges(message.coveredRanges);
       state.cachedRenderKey = '';
@@ -2090,7 +2174,7 @@
     }
 
     if (message.type === 'CACHE_UPDATED') {
-      state.cachedCues = Array.isArray(message.cues) ? message.cues : [];
+      setCachedCues(message.cues);
       state.coveredRanges = cloneRanges(message.coveredRanges);
       if (
         (state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache) &&

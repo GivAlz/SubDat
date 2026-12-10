@@ -18,7 +18,10 @@ const MAX_TRANSCRIPT_ITEMS = 5000;
 const SRT_MAX_LINES = 2;
 const SRT_MAX_CHARS_PER_LINE = 42;
 const SRT_MAX_CUE_DURATION_SEC = 6.0;
-const SRT_MIN_CUE_DURATION_SEC = 0.25;
+const SRT_MIN_CUE_DURATION_SEC = 1.4;
+const SRT_LEAD_IN_SEC = 0.25;
+const SRT_TAIL_HOLD_SEC = 0.25;
+const SRT_MIN_GAP_SEC = 0.04;
 const SRT_PAUSE_BREAK_SEC = 1.0;
 const SRT_MIN_SENTENCE_BREAK_CHARS = 18;
 const SRT_SPEAKER_SWITCH_DASH_SEC = 2.0;
@@ -1314,22 +1317,64 @@ function buildSrt(transcript) {
 
   flushCurrentCue();
 
-  let prevEnd = 0;
-  for (let i = 0; i < cues.length; i++) {
-    const cue = cues[i];
-    cue.start = Math.max(0, cue.start);
-    if (i > 0 && cue.start < prevEnd) {
-      if (cue.start >= cues[i - 1].start + SRT_MIN_CUE_DURATION_SEC) {
-        cues[i - 1].end = cue.start;
-      } else {
-        cue.start = prevEnd;
-      }
+  const allImportedSrt =
+    Array.isArray(transcript) &&
+    transcript.length > 0 &&
+    transcript.every((item) => typeof item?.id === 'string' && item.id.startsWith('srt-'));
+  const leadInSec = allImportedSrt ? 0 : SRT_LEAD_IN_SEC;
+  const tailHoldSec = allImportedSrt ? 0 : SRT_TAIL_HOLD_SEC;
+
+  // Preserve raw speech bounds before applying anticipation & minimum duration
+  const timed = cues.map((cue) => {
+    const speechStart = Math.max(0, cue.start);
+    const speechEnd = Math.max(speechStart, cue.end);
+    return {
+      ...cue,
+      speechStart,
+      speechEnd,
+      start: speechStart,
+      end: speechEnd
+    };
+  });
+
+  // Pass 1: anticipate start slightly without stealing the previous cue's minimum reading time
+  for (let i = 0; i < timed.length; i++) {
+    const cue = timed[i];
+    let start = Math.max(0, cue.speechStart - leadInSec);
+    if (i > 0) {
+      const prev = timed[i - 1];
+      const floorFromPrevSpeech = Math.min(cue.speechStart, prev.speechEnd);
+      const prevMinEnd = prev.start + SRT_MIN_CUE_DURATION_SEC + SRT_MIN_GAP_SEC;
+      const floorFromPrevMin = Math.min(cue.speechStart, prevMinEnd);
+      start = Math.max(start, floorFromPrevSpeech, floorFromPrevMin);
     }
-    cue.end = Math.max(cue.start + SRT_MIN_CUE_DURATION_SEC, cue.end);
-    prevEnd = cue.end;
+    cue.start = start;
   }
 
-  return cues
+  // Pass 2: enforce minimum readable duration + tail hold, clamped cleanly before next cue
+  for (let i = 0; i < timed.length; i++) {
+    const cue = timed[i];
+    const desiredEnd = Math.max(
+      cue.speechEnd + tailHoldSec,
+      cue.start + SRT_MIN_CUE_DURATION_SEC
+    );
+    let end = desiredEnd;
+    if (i + 1 < timed.length) {
+      const nextStart = timed[i + 1].start;
+      if (end > nextStart - SRT_MIN_GAP_SEC) {
+        end = Math.max(
+          Math.min(desiredEnd, nextStart - SRT_MIN_GAP_SEC),
+          Math.min(nextStart, Math.max(cue.speechEnd, cue.start + 0.35))
+        );
+      }
+      if (end > nextStart) {
+        timed[i + 1].start = end;
+      }
+    }
+    cue.end = Math.max(cue.start + 0.1, end);
+  }
+
+  return timed
     .map((cue, index) => {
       const startTs = formatSrtTimestamp(cue.start);
       const endTs = formatSrtTimestamp(cue.end);
