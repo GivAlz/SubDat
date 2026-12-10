@@ -9,6 +9,8 @@ export const DB_VERSION = 1;
 export const STORE_NAME = 'titles';
 export const SESSION_CACHE_STORAGE_KEY = 'rtsubsSessionCaches';
 export const MAX_SESSION_CACHE_TITLES = 6;
+export const DRM_GRACE_TTL_MS = 5 * 60 * 1000;
+export const DRM_WINDOW_RADIUS_SEC = 15;
 export const MAX_CUES_PER_TITLE = 5000;
 export const COVERED_GAP_SEC = 1.2;
 export const IMPORT_COVERED_GAP_SEC = 15;
@@ -100,6 +102,83 @@ export function isSessionOnlyCache(mediaKey, options = {}) {
 }
 
 let sessionCacheTail = Promise.resolve();
+let drmCryptoKey = null;
+
+function bytesToBase64(bytes) {
+  const chunkSize = 0x4000;
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(chunks.join(''));
+}
+
+function base64ToBytes(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function getOrCreateDrmKey() {
+  if (drmCryptoKey) return drmCryptoKey;
+  drmCryptoKey = await crypto.subtle.generateKey(
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+  return drmCryptoKey;
+}
+
+async function encryptRecord(record) {
+  const key = await getOrCreateDrmKey();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(JSON.stringify(record));
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    plaintext
+  );
+  return {
+    v: 1,
+    alg: 'AES-GCM',
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(cipherBuf)),
+    updatedAt: record.updatedAt || Date.now(),
+    expiresAt: record.expiresAt ?? null
+  };
+}
+
+async function decryptRecord(envelope) {
+  if (
+    !drmCryptoKey ||
+    !envelope ||
+    typeof envelope !== 'object' ||
+    envelope.alg !== 'AES-GCM' ||
+    typeof envelope.iv !== 'string' ||
+    typeof envelope.ct !== 'string'
+  ) {
+    return null;
+  }
+  if (envelope.expiresAt != null && envelope.expiresAt <= Date.now()) {
+    return null;
+  }
+  try {
+    const iv = base64ToBytes(envelope.iv);
+    const ct = base64ToBytes(envelope.ct);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv },
+      drmCryptoKey,
+      ct
+    );
+    const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 function runSessionCacheOp(fn) {
   const prev = sessionCacheTail;
@@ -141,28 +220,67 @@ async function writeSessionCacheMap(map) {
   await chrome.storage.session.set({ [SESSION_CACHE_STORAGE_KEY]: trimmed });
 }
 
-async function readSessionRecord(cacheKey, mediaKey, normLang) {
-  const map = await readSessionCacheMap();
-  const record = map[cacheKey];
-  if (!record) return createEmptyRecord(mediaKey, normLang);
-  return {
-    cacheKey,
-    mediaKey: record.mediaKey || mediaKey,
-    language: normalizeLanguage(record.language || normLang),
-    title: typeof record.title === 'string' ? record.title : '',
-    updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
-    cues: Array.isArray(record.cues) ? record.cues : [],
-    coveredRanges: Array.isArray(record.coveredRanges) ? record.coveredRanges : []
-  };
+function readSessionRecord(cacheKey, mediaKey, normLang) {
+  return runSessionCacheOp(async () => {
+    const map = await readSessionCacheMap();
+    if (!Object.prototype.hasOwnProperty.call(map, cacheKey)) {
+      return createEmptyRecord(mediaKey, normLang);
+    }
+    const envelope = map[cacheKey];
+    const record = await decryptRecord(envelope);
+    if (!record) {
+      delete map[cacheKey];
+      await writeSessionCacheMap(map);
+      if (Object.keys(map).length === 0) {
+        drmCryptoKey = null;
+      }
+      return createEmptyRecord(mediaKey, normLang);
+    }
+    if (envelope.expiresAt != null) {
+      map[cacheKey] = { ...envelope, expiresAt: null };
+      await writeSessionCacheMap(map);
+    }
+    return {
+      cacheKey,
+      mediaKey: record.mediaKey || mediaKey,
+      language: normalizeLanguage(record.language || normLang),
+      title: typeof record.title === 'string' ? record.title : '',
+      updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
+      cues: Array.isArray(record.cues) ? record.cues : [],
+      coveredRanges: Array.isArray(record.coveredRanges) ? record.coveredRanges : []
+    };
+  });
 }
 
 function mutateSessionRecord(cacheKey, mutator) {
   return runSessionCacheOp(async () => {
     const map = await readSessionCacheMap();
-    const result = mutator(map[cacheKey] || null);
+    const hasEnvelope = Object.prototype.hasOwnProperty.call(map, cacheKey);
+    const envelope = hasEnvelope ? map[cacheKey] : null;
+    let existing = null;
+    let staleDeleted = false;
+
+    if (hasEnvelope) {
+      existing = await decryptRecord(envelope);
+      if (!existing) {
+        delete map[cacheKey];
+        staleDeleted = true;
+      }
+    }
+
+    const result = mutator(existing);
     if (result.dirty) {
-      map[cacheKey] = result.record;
+      const { expiresAt: _clearedExpiry, ...cleanRecord } = result.record;
+      map[cacheKey] = await encryptRecord(cleanRecord);
       await writeSessionCacheMap(map);
+    } else if (existing && envelope && envelope.expiresAt != null) {
+      map[cacheKey] = { ...envelope, expiresAt: null };
+      await writeSessionCacheMap(map);
+    } else if (staleDeleted) {
+      await writeSessionCacheMap(map);
+      if (Object.keys(map).length === 0) {
+        drmCryptoKey = null;
+      }
     }
     return result.record;
   });
@@ -175,7 +293,131 @@ function deleteSessionRecord(cacheKey) {
       delete map[cacheKey];
       await writeSessionCacheMap(map);
     }
+    if (Object.keys(map).length === 0) {
+      drmCryptoKey = null;
+    }
   });
+}
+
+export async function scheduleSessionGraceExpiry(mediaKey, language, graceMs = DRM_GRACE_TTL_MS) {
+  if (!mediaKey) {
+    return { scheduled: false, expiresAt: null };
+  }
+  const cacheKey = makeCacheKey(mediaKey, language);
+  return await runSessionCacheOp(async () => {
+    const map = await readSessionCacheMap();
+    if (!Object.prototype.hasOwnProperty.call(map, cacheKey)) {
+      return { scheduled: false, expiresAt: null };
+    }
+    const envelope = map[cacheKey];
+    const now = Date.now();
+    if (
+      !drmCryptoKey ||
+      !envelope ||
+      typeof envelope !== 'object' ||
+      envelope.alg !== 'AES-GCM' ||
+      (envelope.expiresAt != null && envelope.expiresAt <= now)
+    ) {
+      delete map[cacheKey];
+      await writeSessionCacheMap(map);
+      if (Object.keys(map).length === 0) {
+        drmCryptoKey = null;
+      }
+      return { scheduled: false, expiresAt: null };
+    }
+    const ttl = Math.max(1000, Number(graceMs) || DRM_GRACE_TTL_MS);
+    const expiresAt = now + ttl;
+    map[cacheKey] = { ...envelope, expiresAt };
+    await writeSessionCacheMap(map);
+    return { scheduled: true, expiresAt };
+  });
+}
+
+export async function cancelSessionGraceExpiry(mediaKey, language) {
+  if (!mediaKey) {
+    return { recovered: false };
+  }
+  const cacheKey = makeCacheKey(mediaKey, language);
+  return await runSessionCacheOp(async () => {
+    const map = await readSessionCacheMap();
+    if (!Object.prototype.hasOwnProperty.call(map, cacheKey)) {
+      return { recovered: false };
+    }
+    const envelope = map[cacheKey];
+    const now = Date.now();
+    const isInvalidOrExpired =
+      !drmCryptoKey ||
+      !envelope ||
+      typeof envelope !== 'object' ||
+      envelope.alg !== 'AES-GCM' ||
+      (envelope.expiresAt != null && envelope.expiresAt <= now);
+
+    if (isInvalidOrExpired) {
+      delete map[cacheKey];
+      await writeSessionCacheMap(map);
+      if (Object.keys(map).length === 0) {
+        drmCryptoKey = null;
+      }
+      return { recovered: false };
+    }
+
+    map[cacheKey] = { ...envelope, expiresAt: null };
+    await writeSessionCacheMap(map);
+    return { recovered: true };
+  });
+}
+
+export async function purgeExpiredSessionCaches(now = Date.now()) {
+  const cutoff = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  return await runSessionCacheOp(async () => {
+    const map = await readSessionCacheMap();
+    let removed = 0;
+    for (const key of Object.keys(map)) {
+      const entry = map[key];
+      const shouldPurge =
+        !drmCryptoKey ||
+        !entry ||
+        typeof entry !== 'object' ||
+        entry.alg !== 'AES-GCM' ||
+        (entry.expiresAt != null && entry.expiresAt <= cutoff);
+      if (shouldPurge) {
+        delete map[key];
+        removed += 1;
+      }
+    }
+    const remaining = Object.keys(map).length;
+    if (removed > 0) {
+      await writeSessionCacheMap(map);
+    }
+    if (remaining === 0) {
+      drmCryptoKey = null;
+    }
+    return { removed, remaining };
+  });
+}
+
+export function sliceCuesForWindow(cues, centerSec, radiusSec = DRM_WINDOW_RADIUS_SEC) {
+  if (!Array.isArray(cues) || cues.length === 0) return [];
+  const parsedCenter =
+    typeof centerSec === 'number' || (typeof centerSec === 'string' && centerSec.trim() !== '')
+      ? Number(centerSec)
+      : NaN;
+  const center = Number.isFinite(parsedCenter) ? parsedCenter : 0;
+  const parsedRadius =
+    typeof radiusSec === 'number' || (typeof radiusSec === 'string' && radiusSec.trim() !== '')
+      ? Number(radiusSec)
+      : NaN;
+  const radius = Number.isFinite(parsedRadius) && parsedRadius >= 0 ? parsedRadius : DRM_WINDOW_RADIUS_SEC;
+  const windowStart = center - radius;
+  const windowEnd = center + radius;
+  return cues.filter(
+    (cue) =>
+      cue &&
+      Number.isFinite(cue.startSec) &&
+      Number.isFinite(cue.endSec) &&
+      cue.endSec >= windowStart &&
+      cue.startSec <= windowEnd
+  );
 }
 
 export async function purgeDrmRecordsFromIndexedDb() {

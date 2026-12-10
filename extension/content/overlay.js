@@ -34,6 +34,7 @@
   const CUE_TAIL_HOLD_SEC = 0.25;
   const MIN_CUE_DURATION_SEC = 1.40;
   const CUE_MIN_GAP_SEC = 0.04;
+  const DRM_KEEPALIVE_INTERVAL_MS = 20000;
 
   const SPEAKER_PALETTE = [
     '#FFFFFF',
@@ -69,6 +70,7 @@
     mediaKey: null,
     lastUrl: window.location.href,
     cacheOnly: false,
+    drmMode: false,
     lookaheadViewer: false,
     msePreload: false,
     lookaheadBuffering: false,
@@ -99,6 +101,8 @@
   let mutationTimer = null;
   let watchdogTimer = null;
   let cacheSyncTimer = null;
+  let drmKeepalivePort = null;
+  let drmKeepaliveTimer = null;
   let lastMediaSyncAt = 0;
   let lastViewerSyncAt = 0;
   let lastCacheEvalAt = 0;
@@ -116,6 +120,57 @@
       }
     }
     return false;
+  }
+
+  function startDrmKeepalive() {
+    if (drmKeepalivePort) return;
+    if (!state.visible || !(state.drmMode || hasDrmOnPage())) return;
+    try {
+      const port = chrome.runtime.connect({ name: 'rtsubs-drm-keepalive' });
+      drmKeepalivePort = port;
+      port.onDisconnect.addListener(() => {
+        if (drmKeepalivePort === port) {
+          drmKeepalivePort = null;
+        }
+        if (drmKeepaliveTimer) {
+          clearInterval(drmKeepaliveTimer);
+          drmKeepaliveTimer = null;
+        }
+      });
+      if (drmKeepaliveTimer) {
+        clearInterval(drmKeepaliveTimer);
+      }
+      drmKeepaliveTimer = setInterval(() => {
+        if (!drmKeepalivePort) return;
+        try {
+          drmKeepalivePort.postMessage({ type: 'PING' });
+        } catch {
+          stopDrmKeepalive();
+        }
+      }, DRM_KEEPALIVE_INTERVAL_MS);
+    } catch {
+      drmKeepalivePort = null;
+      if (drmKeepaliveTimer) {
+        clearInterval(drmKeepaliveTimer);
+        drmKeepaliveTimer = null;
+      }
+    }
+  }
+
+  function stopDrmKeepalive() {
+    if (drmKeepaliveTimer) {
+      clearInterval(drmKeepaliveTimer);
+      drmKeepaliveTimer = null;
+    }
+    if (drmKeepalivePort) {
+      const port = drmKeepalivePort;
+      drmKeepalivePort = null;
+      try {
+        port.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
   }
 
   function probeMseStatus(timeoutMs = 250) {
@@ -906,6 +961,13 @@
     video.addEventListener('loadedmetadata', handlers.onLoadedMetadata);
     video.addEventListener('canplay', handlers.onCanPlay);
 
+    if (hasDrmOnPage()) {
+      state.drmMode = true;
+    }
+    if (state.visible && (state.drmMode || hasDrmOnPage())) {
+      startDrmKeepalive();
+    }
+
     if (state.lookaheadViewer) {
       applyLookaheadPlaybackControl(video, false);
       sendViewerSync(video, { force: true, seeked: false });
@@ -980,6 +1042,15 @@
     } else if (state.lookaheadViewer) {
       applyLookaheadPlaybackControl(activeVideo, false);
     }
+
+    if (hasDrmOnPage()) {
+      const wasDrm = state.drmMode;
+      state.drmMode = true;
+      startDrmKeepalive();
+      if (!wasDrm) {
+        scheduleRender();
+      }
+    }
   }
 
   function startVideoMonitoring() {
@@ -1029,6 +1100,7 @@
       clearInterval(cacheSyncTimer);
       cacheSyncTimer = null;
     }
+    stopDrmKeepalive();
     detachVideo();
     resetMediaCacheState();
     state.mediaKey = null;
@@ -1446,7 +1518,7 @@
       zIndex: '2147483647'
     });
 
-    shadowRoot = hostEl.attachShadow({ mode: 'open' });
+    shadowRoot = hostEl.attachShadow({ mode: 'closed' });
     shadowRoot.innerHTML = `
       <style>
         @layer base, components;
@@ -1597,6 +1669,11 @@
 
           .caption-box.has-captions {
             min-block-size: calc(var(--rtsubs-font-size) * 1.36 * var(--rtsubs-min-lines, 2) + 24px);
+          }
+
+          .overlay.is-drm .caption-box {
+            user-select: none;
+            -webkit-user-select: none;
           }
 
           .caption-box:empty {
@@ -1840,6 +1917,7 @@
 
     ensureOverlay();
     containerEl.classList.remove('is-hidden');
+    containerEl.classList.toggle('is-drm', Boolean(state.drmMode || hasDrmOnPage()));
     hostEl.style.setProperty('--rtsubs-font-size', `${clampFontSize(state.settings.fontSize)}px`);
     hostEl.style.setProperty('--rtsubs-bg-alpha', String(clampOpacity(state.settings.overlayOpacity)));
     hostEl.style.setProperty('--rtsubs-min-lines', String(Math.min(2, clampMaxLines(state.settings.maxLines))));
@@ -2014,6 +2092,11 @@
 
     if (message.type === 'OVERLAY_CONFIG') {
       state.visible = true;
+      if (message.drmMode === true || hasDrmOnPage()) {
+        state.drmMode = true;
+      } else if (message.drmMode === false) {
+        state.drmMode = false;
+      }
       if (message.settings) {
         normalizeSettings(message.settings);
       }
@@ -2070,6 +2153,9 @@
         }
       }
       startVideoMonitoring();
+      if (state.visible && (state.drmMode || hasDrmOnPage())) {
+        startDrmKeepalive();
+      }
       if (state.msePreload) {
         const currentPos =
           boundVideo && Number.isFinite(boundVideo.currentTime)
@@ -2127,6 +2213,9 @@
     }
 
     if (message.type === 'CACHE_LOADED') {
+      if (message.drmMode === true || hasDrmOnPage()) {
+        state.drmMode = true;
+      }
       if (typeof message.cacheOnly === 'boolean') {
         state.cacheOnly = message.cacheOnly;
       }
@@ -2170,20 +2259,33 @@
       } else if (!isStaticCacheMode && state.usingCache) {
         setUsingCache(false, null);
       }
+      if (state.visible && (state.drmMode || hasDrmOnPage())) {
+        startDrmKeepalive();
+      }
       scheduleRender();
       sendResponse({ ok: true });
       return;
     }
 
     if (message.type === 'CACHE_UPDATED') {
+      const wasDrm = state.drmMode;
+      if (message.drmMode === true || hasDrmOnPage()) {
+        state.drmMode = true;
+      }
       setCachedCues(message.cues);
       state.coveredRanges = cloneRanges(message.coveredRanges);
+      if (state.visible && (state.drmMode || hasDrmOnPage())) {
+        startDrmKeepalive();
+      }
       if (
-        (state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache) &&
+        (message.drmWindowed === true || state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache) &&
         boundVideo &&
         boundVideo.isConnected
       ) {
         evaluateCachePlayback(boundVideo, true);
+      }
+      if (!wasDrm && state.drmMode) {
+        scheduleRender();
       }
       sendResponse({ ok: true });
       return;
@@ -2255,9 +2357,11 @@
     if (message.type === 'OVERLAY_HIDE') {
       state.visible = false;
       state.cacheOnly = false;
+      state.drmMode = false;
       state.lookaheadViewer = false;
       state.msePreload = false;
       stopMseStream();
+      stopDrmKeepalive();
       state.lookaheadBuffering = false;
       state.lookaheadLeadTime = null;
       state.lookaheadTargetTime = null;

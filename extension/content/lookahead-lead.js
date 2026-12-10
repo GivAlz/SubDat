@@ -21,6 +21,7 @@
   const WATCHDOG_MS = 500;
   const MUTATION_DEBOUNCE_MS = 250;
   const MAX_RATE_RETRIES_PER_SEC = 3;
+  const DRM_KEEPALIVE_INTERVAL_MS = 20000;
 
   const SHRINK_CSS = `
     video {
@@ -63,6 +64,64 @@
   let pendingSeekTime = null;
   let pendingPlay = false;
   let restored = false;
+  let drmMode = false;
+  let drmKeepalivePort = null;
+  let drmKeepaliveTimer = null;
+
+  function hasDrmVideo(video = boundVideo) {
+    return Boolean(video && video.mediaKeys != null);
+  }
+
+  function startDrmKeepalive() {
+    if (restored || drmKeepalivePort) return;
+    if (!drmMode && !hasDrmVideo()) return;
+    try {
+      const port = chrome.runtime.connect({ name: 'rtsubs-drm-keepalive' });
+      drmKeepalivePort = port;
+      port.onDisconnect.addListener(() => {
+        if (drmKeepalivePort === port) {
+          drmKeepalivePort = null;
+        }
+        if (drmKeepaliveTimer) {
+          clearInterval(drmKeepaliveTimer);
+          drmKeepaliveTimer = null;
+        }
+      });
+      if (drmKeepaliveTimer) {
+        clearInterval(drmKeepaliveTimer);
+      }
+      drmKeepaliveTimer = setInterval(() => {
+        if (restored || !drmKeepalivePort) return;
+        try {
+          drmKeepalivePort.postMessage({ type: 'PING' });
+        } catch {
+          stopDrmKeepalive();
+        }
+      }, DRM_KEEPALIVE_INTERVAL_MS);
+    } catch {
+      drmKeepalivePort = null;
+      if (drmKeepaliveTimer) {
+        clearInterval(drmKeepaliveTimer);
+        drmKeepaliveTimer = null;
+      }
+    }
+  }
+
+  function stopDrmKeepalive() {
+    if (drmKeepaliveTimer) {
+      clearInterval(drmKeepaliveTimer);
+      drmKeepaliveTimer = null;
+    }
+    if (drmKeepalivePort) {
+      const port = drmKeepalivePort;
+      drmKeepalivePort = null;
+      try {
+        port.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+  }
 
   async function sendRuntimeMessage(message) {
     try {
@@ -229,7 +288,7 @@
       zIndex: '2147483647'
     });
 
-    const shadow = bannerHostEl.attachShadow({ mode: 'open' });
+    const shadow = bannerHostEl.attachShadow({ mode: 'closed' });
     shadow.innerHTML = `
       <style>
         :host {
@@ -533,6 +592,10 @@
         : 1.0;
     const duration = Number.isFinite(video.duration) ? video.duration : null;
     const hasDrm = Boolean(video.mediaKeys != null);
+    if (hasDrm) {
+      drmMode = true;
+      startDrmKeepalive();
+    }
 
     updateBannerText();
 
@@ -675,6 +738,11 @@
     video.addEventListener('playing', handlers.onPlaying);
     video.addEventListener('ended', handlers.onEnded);
 
+    if (drmMode || hasDrmVideo(video)) {
+      drmMode = true;
+      startDrmKeepalive();
+    }
+
     applyLeadPlaybackSettings(video);
     applyPendingControls(video);
     sendLeadSync(video, true);
@@ -700,8 +768,10 @@
   function restoreLeadTab() {
     if (restored) return;
     restored = true;
+    drmMode = false;
     pendingSeekTime = null;
     pendingPlay = false;
+    stopDrmKeepalive();
 
     if (statusRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(statusRafId);
@@ -774,6 +844,9 @@
       return;
     }
 
+    if (message.drmMode === true) {
+      drmMode = true;
+    }
     if (typeof message.bufferOnly === 'boolean') {
       bufferOnlyMode = message.bufferOnly;
       updateBannerText();
@@ -790,6 +863,10 @@
     const video = boundVideo && boundVideo.isConnected ? boundVideo : findActiveVideo();
     if (video && video !== boundVideo) {
       attachVideo(video);
+    }
+    if (drmMode || hasDrmVideo(video)) {
+      drmMode = true;
+      startDrmKeepalive();
     }
 
     if (action === 'init') {
