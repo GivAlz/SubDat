@@ -91,7 +91,7 @@ async function processMseQueue() {
         break;
       }
 
-      await waitForFlushed(8000);
+      await waitForFlushed(30000);
       if (pendingAsrEvents.size > 0) {
         await Promise.allSettled([...pendingAsrEvents]);
       }
@@ -107,6 +107,9 @@ async function processMseQueue() {
     }
   } finally {
     mseProcessing = false;
+    if (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
+      processMseQueue();
+    }
   }
 }
 

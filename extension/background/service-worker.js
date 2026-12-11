@@ -1075,6 +1075,9 @@ async function startMseLookahead({ tabId, tabTitle, mediaKey }) {
     activeTabTitle: tabTitle || '',
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: null,
+    activeMediaDuration: null,
+    activeIsDrm: false,
+    lastDrmWindowCenter: null,
     leadTabId: null,
     viewerTabId: null,
     leadTime: null,
@@ -1118,6 +1121,8 @@ async function startMseLookahead({ tabId, tabTitle, mediaKey }) {
       activeTabId: tabId,
       activeTabTitle: tabTitle || '',
       activeMediaKey: normalizedMediaKey,
+      activeIsDrm: false,
+      lastDrmWindowCenter: null,
       usingCache: true,
       cachedCueCount: initialCache.cues.length,
       transcript: initialCache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
@@ -1132,6 +1137,7 @@ async function startMseLookahead({ tabId, tabTitle, mediaKey }) {
       cacheOnly: false,
       lookaheadViewer: false,
       msePreload: true,
+      drmMode: false,
       resetMse: true
     });
 

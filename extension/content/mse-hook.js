@@ -25,8 +25,10 @@
     if (typeof mimeType !== 'string') return null;
     const trimmed = mimeType.trim();
     if (/^audio\//i.test(trimmed)) return { kind: 'audio' };
-    if (/^video\//i.test(trimmed) && AUDIO_CODEC_RE.test(trimmed)) {
-      return { kind: 'muxed' };
+    if (/^video\//i.test(trimmed)) {
+      if (AUDIO_CODEC_RE.test(trimmed)) return { kind: 'muxed' };
+      // Codec-less container MIME (e.g. "video/mp4"): inspect moov before recording
+      if (!/codecs\s*=/i.test(trimmed)) return { kind: 'muxed-probe' };
     }
     return null;
   }
@@ -124,6 +126,7 @@
     const result = {
       isInit: false,
       isMedia: false,
+      hasAudioTrack: false,
       encrypted: false,
       timescale: null,
       timescalesByTrackId: {},
@@ -183,15 +186,21 @@
             if (result.baseMediaDecodeTime === null) result.baseMediaDecodeTime = dt;
             if (ctx) ctx.tfdt = dt;
           }
+        } else if (box.type === 'hdlr' && box.contentStart + 12 <= box.end) {
+          const handlerType = readFourCC(bytes, box.contentStart + 8);
+          if (handlerType === 'soun') {
+            result.hasAudioTrack = true;
+          }
         } else if (MP4_CONTAINERS.has(box.type)) {
           walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1, ctx);
         } else if (box.type === 'stsd' && box.contentStart + 8 <= box.end) {
           // FullBox: 4-byte version/flags + 4-byte entry_count before sample entries
           walk(parseMp4Boxes(bytes, box.contentStart + 8, box.end), depth + 1, ctx);
         } else if (
-          (box.type === 'mp4a' || box.type === 'enca' || box.type === 'Opus') &&
+          (box.type === 'mp4a' || box.type === 'enca' || box.type === 'Opus' || box.type === 'ac-3' || box.type === 'ec-3') &&
           box.contentStart + 28 <= box.end
         ) {
+          result.hasAudioTrack = true;
           // AudioSampleEntry has 28 bytes of header fields before nested boxes (e.g. sinf)
           walk(parseMp4Boxes(bytes, box.contentStart + 28, box.end), depth + 1, ctx);
         }
@@ -555,7 +564,10 @@
       state.ringBytes = 0;
       return;
     }
-    if (meta.kind === 'muxed' && state.hasPureAudio) {
+    if (meta.kind === 'muxed-probe' && !meta.confirmedAudio) {
+      return;
+    }
+    if (meta.kind !== 'audio' && state.hasPureAudio) {
       return;
     }
     const initBytes = meta.initSegment || state.initSegment;
@@ -565,15 +577,15 @@
 
     state.seq += 1;
     const seg = {
-      startSec,
+      startSec: Math.max(0, startSec),
       bytes: mediaBytes,
       initBytes,
       mimeType: meta.mimeType,
       seq: state.seq
     };
 
-    const maxSegs = meta.kind === 'muxed' ? MAX_MUXED_RING_SEGMENTS : MAX_RING_SEGMENTS;
-    const maxBytes = meta.kind === 'muxed' ? MAX_MUXED_RING_BYTES : MAX_RING_BYTES;
+    const maxSegs = meta.kind === 'audio' ? MAX_RING_SEGMENTS : MAX_MUXED_RING_SEGMENTS;
+    const maxBytes = meta.kind === 'audio' ? MAX_RING_BYTES : MAX_MUXED_RING_BYTES;
 
     state.ringBuffer.push(seg);
     state.ringBytes += mediaBytes.byteLength;
@@ -607,6 +619,7 @@
           trackedBuffers.set(sb, {
             mimeType,
             kind: trackable.kind,
+            confirmedAudio: trackable.kind !== 'muxed-probe',
             isMp4: lower.includes('mp4') || lower.includes('aac') || lower.includes('m4a'),
             isWebm: lower.includes('webm') || lower.includes('opus'),
             timescale: null,
@@ -644,13 +657,13 @@
       }
 
       let copy = null;
-      let needsBufferedFallback = false;
       let beforeBuffered = null;
       let pendingMediaBytes = null;
+      let fallbackStartSec = null;
 
       try {
         checkUrlChange();
-        if (meta.kind === 'muxed' && state.hasPureAudio) {
+        if (meta.kind !== 'audio' && state.hasPureAudio) {
           return origAppendBuffer.call(this, data);
         }
         if (!meta.encrypted && !state.encrypted) {
@@ -663,6 +676,8 @@
             copy = toUint8ArrayCopy(data);
           }
         }
+
+        const tsOffset = Number.isFinite(this.timestampOffset) ? this.timestampOffset : 0;
 
         if (copy && copy.byteLength >= 8) {
           if (meta.isMp4 || (!meta.isWebm && !isWebmInit(copy) && !isWebmCluster(copy))) {
@@ -680,30 +695,31 @@
                 Object.assign(meta.timescalesByTrackId, info.timescalesByTrackId);
               }
               if (info.isInit) {
-                const initSlice =
-                  info.isMedia && info.moofOffset > 0 ? copy.slice(0, info.moofOffset) : copy;
-                meta.initSegment = initSlice;
-                if (meta.kind === 'audio' && !state.hasPureAudio) {
-                  state.hasPureAudio = true;
-                  state.ringBuffer = [];
-                  state.ringBytes = 0;
+                if (meta.kind === 'muxed-probe') {
+                  meta.confirmedAudio = Boolean(info.hasAudioTrack);
                 }
-                if (meta.kind === 'audio' || !state.hasPureAudio) {
-                  state.initSegment = initSlice;
-                  state.mimeType = meta.mimeType;
+                if (meta.confirmedAudio) {
+                  const initSlice =
+                    info.isMedia && info.moofOffset > 0 ? copy.slice(0, info.moofOffset) : copy;
+                  meta.initSegment = initSlice;
+                  if (meta.kind === 'audio' && !state.hasPureAudio) {
+                    state.hasPureAudio = true;
+                    state.ringBuffer = [];
+                    state.ringBytes = 0;
+                  }
+                  if (meta.kind === 'audio' || !state.hasPureAudio) {
+                    state.initSegment = initSlice;
+                    state.mimeType = meta.mimeType;
+                  }
                 }
               }
-              if (info.isMedia) {
+              if (info.isMedia && meta.confirmedAudio) {
                 const mediaSlice =
                   info.isInit && info.moofOffset > 0 ? copy.slice(info.moofOffset) : copy;
-                const startSec = resolveMp4StartSec(info, meta);
-                if (startSec !== null) {
-                  recordMediaSegment(meta, mediaSlice, startSec);
-                } else {
-                  needsBufferedFallback = true;
-                  beforeBuffered = snapshotBuffered(this);
-                  pendingMediaBytes = mediaSlice;
-                }
+                const rawStartSec = resolveMp4StartSec(info, meta);
+                fallbackStartSec = rawStartSec !== null ? Math.max(0, rawStartSec + tsOffset) : null;
+                beforeBuffered = snapshotBuffered(this);
+                pendingMediaBytes = mediaSlice;
               }
             }
           } else if (isWebmInit(copy)) {
@@ -728,13 +744,9 @@
             }
           } else if (isWebmCluster(copy)) {
             const cluster = parseWebmCluster(copy, meta.timecodeScale);
-            if (cluster.startSec !== null) {
-              recordMediaSegment(meta, copy, cluster.startSec);
-            } else {
-              needsBufferedFallback = true;
-              beforeBuffered = snapshotBuffered(this);
-              pendingMediaBytes = copy;
-            }
+            fallbackStartSec = cluster.startSec !== null ? Math.max(0, cluster.startSec + tsOffset) : null;
+            beforeBuffered = snapshotBuffered(this);
+            pendingMediaBytes = copy;
           }
         }
       } catch {
@@ -743,23 +755,36 @@
 
       const result = origAppendBuffer.call(this, data);
 
-      if (needsBufferedFallback && pendingMediaBytes) {
+      if (pendingMediaBytes) {
         try {
           const sb = this;
-          const onUpdateEnd = () => {
+          const capturedBefore = beforeBuffered;
+          const capturedFallback = fallbackStartSec;
+          const capturedBytes = pendingMediaBytes;
+          let recorded = false;
+
+          const finalizeSegment = () => {
+            if (recorded) return;
+            recorded = true;
             try {
+              // Prefer authoritative SourceBuffer.buffered delta (exact video.currentTime
+              // coordinates regardless of HLS timestampOffset or edit lists).
               const afterBuffered = snapshotBuffered(sb);
-              const inferredStart = diffBufferedStart(beforeBuffered, afterBuffered);
-              if (inferredStart !== null) {
-                recordMediaSegment(meta, pendingMediaBytes, inferredStart);
+              const inferredStart = diffBufferedStart(capturedBefore, afterBuffered);
+              const startSec = inferredStart !== null ? inferredStart : capturedFallback;
+              if (startSec !== null && Number.isFinite(startSec)) {
+                recordMediaSegment(meta, capturedBytes, startSec);
               }
             } catch {
               // Ignore fallback errors
             }
           };
-          sb.addEventListener('updateend', onUpdateEnd, { once: true });
+
+          sb.addEventListener('updateend', finalizeSegment, { once: true });
         } catch {
-          // Ignore listener attachment errors
+          if (fallbackStartSec !== null) {
+            recordMediaSegment(meta, pendingMediaBytes, fallbackStartSec);
+          }
         }
       }
 
@@ -813,7 +838,7 @@
       const fromTime = Number.isFinite(rawFrom) ? Math.max(0, rawFrom) : 0;
       for (let i = 0; i < state.ringBuffer.length; i += 1) {
         const seg = state.ringBuffer[i];
-        if (seg.startSec + 12 >= fromTime) {
+        if (seg.startSec + 30 >= fromTime) {
           postSegmentToExtension(seg);
         }
       }
