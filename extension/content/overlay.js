@@ -313,11 +313,6 @@
 
     const dedupKey = `${Math.round(startSec * 4)}`;
     if (mseProcessedKeys.has(dedupKey)) return;
-    mseProcessedKeys.add(dedupKey);
-    if (mseProcessedKeys.size > 400) {
-      const oldest = mseProcessedKeys.values().next().value;
-      mseProcessedKeys.delete(oldest);
-    }
 
     try {
       if (!mseDecodeCtx) {
@@ -331,6 +326,12 @@
 
       const durationSec = Number.isFinite(decoded.duration) ? decoded.duration : 0;
       if (durationSec < 0.05) return;
+
+      mseProcessedKeys.add(dedupKey);
+      if (mseProcessedKeys.size > 400) {
+        const oldest = mseProcessedKeys.values().next().value;
+        mseProcessedKeys.delete(oldest);
+      }
 
       // Skip segments whose audio span is already fully transcribed in IndexedDB
       if (
@@ -1996,15 +1997,21 @@
     const { visibleLines } = computeDisplayLines();
     const hasSubtitles = visibleLines.length > 0;
 
-    const showInitialWaitingState =
-      !state.cacheOnly &&
-      !state.lookaheadViewer &&
-      !state.msePreload &&
-      !state.usingCache &&
+    const showMsePreloadingState =
+      state.msePreload &&
       !hasSubtitles &&
-      (!state.hasReceivedSubtitle ||
-        state.status === 'connecting' ||
-        state.status === 'reconnecting');
+      state.cachedCues.length === 0;
+
+    const showInitialWaitingState =
+      showMsePreloadingState ||
+      (!state.cacheOnly &&
+        !state.lookaheadViewer &&
+        !state.msePreload &&
+        !state.usingCache &&
+        !hasSubtitles &&
+        (!state.hasReceivedSubtitle ||
+          state.status === 'connecting' ||
+          state.status === 'reconnecting'));
 
     containerEl.classList.toggle(
       'show-toolbar',
@@ -2049,6 +2056,8 @@
         span.className = 'line-status';
         if (state.status === 'connecting' || state.status === 'reconnecting') {
           span.textContent = 'Connecting to local Cohere ASR server...';
+        } else if (state.msePreload) {
+          span.textContent = 'Pre-loading audio segments...';
         } else {
           span.textContent = 'Listening to tab audio...';
         }
