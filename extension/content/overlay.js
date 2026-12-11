@@ -31,8 +31,10 @@
   const MUTATION_DEBOUNCE_MS = 250;
   const RANGE_TOLERANCE_SEC = 0.35;
   const CUE_LEAD_IN_SEC = 0.30;
-  const CUE_TAIL_HOLD_SEC = 0.25;
-  const MIN_CUE_DURATION_SEC = 1.40;
+  const CUE_TAIL_HOLD_SEC = 0.65;
+  const MIN_CUE_DURATION_SEC = 2.00;
+  const MIN_PREV_PROTECT_SEC = 1.40;
+  const MIN_LATE_VISIBLE_SEC = 1.80;
   const CUE_MIN_GAP_SEC = 0.04;
   const DRM_KEEPALIVE_INTERVAL_MS = 20000;
 
@@ -81,6 +83,7 @@
     usingCache: false,
     cachedCues: [],
     cachedCueTimings: [],
+    visibleCueSince: new Map(), // cueKey -> first media time when cue became visible
     coveredRanges: [],
     replayableRanges: [],
     cachedDisplaySegments: [],
@@ -575,11 +578,13 @@
     for (let i = 0; i < cues.length; i += 1) {
       const cue = cues[i];
       if (!cue || !Number.isFinite(cue.startSec) || !Number.isFinite(cue.endSec)) continue;
+      if (!cleanText(cue.text || '')) continue;
       const speechStart = Math.max(0, cue.startSec);
       const speechEnd = Math.max(speechStart, cue.endSec);
       const isImportedSrt = typeof cue.id === 'string' && cue.id.startsWith('srt-');
       items.push({
         cue,
+        cueKey: `${speechStart.toFixed(2)}:${speechEnd.toFixed(2)}:${cue.text}`,
         speechStart,
         speechEnd,
         isImportedSrt,
@@ -589,7 +594,7 @@
     }
 
     // Pass 1: pull start slightly early (anticipation) on ASR-transcribed cues
-    // without stomping on the previous cue's natural speech or minimum reading window.
+    // without stomping on the previous cue's natural speech or protected reading window.
     for (let i = 0; i < items.length; i += 1) {
       const cur = items[i];
       const leadIn = cur.isImportedSrt ? 0 : CUE_LEAD_IN_SEC;
@@ -598,21 +603,23 @@
       if (i > 0) {
         const prev = items[i - 1];
         const floorFromPrevSpeech = Math.min(cur.speechStart, prev.speechEnd);
-        const prevMinEnd = prev.displayStart + MIN_CUE_DURATION_SEC + CUE_MIN_GAP_SEC;
-        const floorFromPrevMin = Math.min(cur.speechStart, prevMinEnd);
+        const prevProtectEnd = prev.speechStart + MIN_PREV_PROTECT_SEC + CUE_MIN_GAP_SEC;
+        const floorFromPrevMin = Math.min(cur.speechStart, prevProtectEnd);
         start = Math.max(start, floorFromPrevSpeech, floorFromPrevMin);
       }
 
       cur.displayStart = start;
     }
 
-    // Pass 2: enforce minimum readable duration + gentle tail hold, clamped cleanly
-    // before the next cue's displayStart so subtitles stay crisp and non-overlapping.
+    // Pass 2: enforce minimum readable duration (measured from speechStart so lead-in
+    // doesn't steal post-speech reading time) + comfortable tail hold into silence,
+    // clamped cleanly before the next cue's displayStart.
     for (let i = 0; i < items.length; i += 1) {
       const cur = items[i];
       const tailHold = cur.isImportedSrt ? 0 : CUE_TAIL_HOLD_SEC;
       const desiredEnd = Math.max(
         cur.speechEnd + tailHold,
+        cur.speechStart + MIN_CUE_DURATION_SEC,
         cur.displayStart + MIN_CUE_DURATION_SEC
       );
       let end = desiredEnd;
@@ -622,7 +629,7 @@
         if (end > nextStart - CUE_MIN_GAP_SEC) {
           end = Math.max(
             Math.min(desiredEnd, nextStart - CUE_MIN_GAP_SEC),
-            Math.min(nextStart, Math.max(cur.speechEnd, cur.displayStart + 0.35))
+            Math.min(nextStart, Math.max(cur.speechEnd, cur.displayStart + 0.5))
           );
         }
       }
@@ -645,7 +652,31 @@
     for (let i = 0; i < state.cachedCueTimings.length; i += 1) {
       const entry = state.cachedCueTimings[i];
       if (entry.displayStart > t) break;
-      if (entry.displayEnd >= t) {
+
+      let effectiveEnd = entry.displayEnd;
+      const firstSeenAt = state.visibleCueSince.get(entry.cueKey);
+      if (firstSeenAt !== undefined && firstSeenAt <= t) {
+        // If a cue first appeared on screen late (e.g. MSE segment finished transcribing
+        // near the playhead), hold it on screen for at least MIN_LATE_VISIBLE_SEC unless
+        // the next cue starts sooner.
+        let lateHoldEnd = firstSeenAt + MIN_LATE_VISIBLE_SEC;
+        if (i + 1 < state.cachedCueTimings.length) {
+          const nextStart = state.cachedCueTimings[i + 1].displayStart;
+          lateHoldEnd = Math.min(lateHoldEnd, Math.max(entry.displayEnd, nextStart - CUE_MIN_GAP_SEC));
+        }
+        if (lateHoldEnd > effectiveEnd) {
+          effectiveEnd = lateHoldEnd;
+        }
+      }
+
+      if (effectiveEnd >= t) {
+        if (firstSeenAt === undefined || t < firstSeenAt - 0.5) {
+          state.visibleCueSince.set(entry.cueKey, t);
+          if (state.visibleCueSince.size > 60) {
+            const oldestKey = state.visibleCueSince.keys().next().value;
+            state.visibleCueSince.delete(oldestKey);
+          }
+        }
         active.push(entry.cue);
       }
     }
@@ -848,6 +879,7 @@
   function resetMediaCacheState() {
     state.cachedCues = [];
     state.cachedCueTimings = [];
+    state.visibleCueSince.clear();
     state.coveredRanges = [];
     state.replayableRanges = [];
     state.cachedDisplaySegments = [];
@@ -916,6 +948,7 @@
       },
       onSeeked: () => {
         if (!state.visible || boundVideo !== video) return;
+        state.visibleCueSince.clear();
         if (state.lookaheadViewer) {
           state.cachedRenderKey = '';
           const curTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
@@ -2394,6 +2427,7 @@
       state.live = null;
       state.cachedDisplaySegments = [];
       state.cachedRenderKey = '';
+      state.visibleCueSince.clear();
       state.lastRenderedSpeakerId = null;
       state.announcedFinalIds.clear();
       state.pendingAnnouncements = [];

@@ -20,9 +20,9 @@ const MAX_TRANSCRIPT_ITEMS = 5000;
 const SRT_MAX_LINES = 2;
 const SRT_MAX_CHARS_PER_LINE = 42;
 const SRT_MAX_CUE_DURATION_SEC = 6.0;
-const SRT_MIN_CUE_DURATION_SEC = 1.4;
+const SRT_MIN_CUE_DURATION_SEC = 2.0;
 const SRT_LEAD_IN_SEC = 0.25;
-const SRT_TAIL_HOLD_SEC = 0.25;
+const SRT_TAIL_HOLD_SEC = 0.55;
 const SRT_MIN_GAP_SEC = 0.04;
 const SRT_PAUSE_BREAK_SEC = 1.0;
 const SRT_MIN_SENTENCE_BREAK_CHARS = 18;
@@ -1568,6 +1568,7 @@ function buildSrt(transcript) {
     const cue = timed[i];
     const desiredEnd = Math.max(
       cue.speechEnd + tailHoldSec,
+      cue.speechStart + SRT_MIN_CUE_DURATION_SEC,
       cue.start + SRT_MIN_CUE_DURATION_SEC
     );
     let end = desiredEnd;
