@@ -181,7 +181,13 @@
       const requestId = mseProbeSeq;
       const timer = setTimeout(() => {
         mseProbePending.delete(requestId);
-        resolve({ available: false, encrypted: hasDrmOnPage(), bufferedCount: 0, mimeType: '' });
+        resolve({
+          hookInstalled: false,
+          available: false,
+          encrypted: hasDrmOnPage(),
+          bufferedCount: 0,
+          mimeType: ''
+        });
       }, timeoutMs);
 
       mseProbePending.set(requestId, (status) => {
@@ -197,7 +203,13 @@
       } catch {
         clearTimeout(timer);
         mseProbePending.delete(requestId);
-        resolve({ available: false, encrypted: hasDrmOnPage(), bufferedCount: 0, mimeType: '' });
+        resolve({
+          hookInstalled: false,
+          available: false,
+          encrypted: hasDrmOnPage(),
+          bufferedCount: 0,
+          mimeType: ''
+        });
       }
     });
   }
@@ -353,6 +365,7 @@
       if (resolver) {
         mseProbePending.delete(msg.requestId);
         resolver({
+          hookInstalled: Boolean(msg.hookInstalled),
           available: Boolean(msg.available) && !msg.encrypted && !hasDrmOnPage(),
           encrypted: Boolean(msg.encrypted) || hasDrmOnPage(),
           bufferedCount: Number.isFinite(Number(msg.bufferedCount)) ? Number(msg.bufferedCount) : 0,
@@ -2109,6 +2122,7 @@
           currentTime,
           hasVideo,
           hasDrm,
+          mseHookInstalled: Boolean(mseStatus.hookInstalled),
           mseAvailable: Boolean(mseStatus.available) && !hasDrm,
           mseBufferedCount: mseStatus.bufferedCount || 0
         });
