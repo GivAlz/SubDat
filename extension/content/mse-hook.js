@@ -10,13 +10,26 @@
  */
 (() => {
   const MAX_RING_SEGMENTS = 8;
-  const MAX_RING_BYTES = 6 * 1024 * 1024; // 6 MB cap
+  const MAX_RING_BYTES = 6 * 1024 * 1024; // 6 MB cap for audio-only tracks
+  const MAX_MUXED_RING_SEGMENTS = 6;
+  const MAX_MUXED_RING_BYTES = 24 * 1024 * 1024; // 24 MB cap for muxed A/V tracks
   const DEFAULT_WEBM_TIMESCALE = 1000000; // 1 ms in ns
 
   const MP4_CONTAINERS = new Set([
     'moov', 'trak', 'mdia', 'minf', 'stbl', 'moof', 'traf', 'dinf', 'edts'
   ]);
   const MP4_ENCRYPTED_BOXES = new Set(['pssh', 'enca', 'sinf', 'encv']);
+  const AUDIO_CODEC_RE = /(?:mp4a|opus|vorbis|aac|flac|ac-3|ec-3|mp3)/i;
+
+  function isTrackableMime(mimeType) {
+    if (typeof mimeType !== 'string') return null;
+    const trimmed = mimeType.trim();
+    if (/^audio\//i.test(trimmed)) return { kind: 'audio' };
+    if (/^video\//i.test(trimmed) && AUDIO_CODEC_RE.test(trimmed)) {
+      return { kind: 'muxed' };
+    }
+    return null;
+  }
 
   // ---------------- Pure fMP4 binary parser ----------------
 
@@ -70,6 +83,21 @@
     return boxes;
   }
 
+  function parseTkhdTrackId(bytes, contentStart, boxEnd) {
+    if (contentStart + 4 > boxEnd) return null;
+    const version = bytes[contentStart];
+    const idOffset = version === 1 ? contentStart + 20 : contentStart + 12;
+    if (idOffset + 4 > boxEnd) return null;
+    const id = readUint32BE(bytes, idOffset);
+    return id > 0 ? id : null;
+  }
+
+  function parseTfhdTrackId(bytes, contentStart, boxEnd) {
+    if (contentStart + 8 > boxEnd) return null;
+    const id = readUint32BE(bytes, contentStart + 4);
+    return id > 0 ? id : null;
+  }
+
   function parseMdhdTimescale(bytes, contentStart, boxEnd) {
     if (contentStart + 4 > boxEnd) return null;
     const version = bytes[contentStart];
@@ -98,7 +126,9 @@
       isMedia: false,
       encrypted: false,
       timescale: null,
+      timescalesByTrackId: {},
       baseMediaDecodeTime: null,
+      tfdtByTrackId: {},
       moofOffset: -1
     };
     if (!bytes || bytes.length < 8) return result;
@@ -107,7 +137,7 @@
     let hasMdat = false;
     const topBoxes = parseMp4Boxes(bytes, 0, bytes.length);
 
-    function walk(boxList, depth) {
+    function walk(boxList, depth, ctx) {
       if (depth > 8) return;
       for (let i = 0; i < boxList.length; i += 1) {
         const box = boxList[i];
@@ -125,28 +155,73 @@
           }
         }
 
-        if (box.type === 'mdhd' && result.timescale === null) {
-          result.timescale = parseMdhdTimescale(bytes, box.contentStart, box.end);
-        } else if (box.type === 'tfdt' && result.baseMediaDecodeTime === null) {
-          result.baseMediaDecodeTime = parseTfdtBaseDecodeTime(bytes, box.contentStart, box.end);
+        if (box.type === 'trak') {
+          const trakCtx = { trackId: null, timescale: null };
+          walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1, trakCtx);
+          if (trakCtx.trackId != null && trakCtx.timescale != null) {
+            result.timescalesByTrackId[trakCtx.trackId] = trakCtx.timescale;
+          }
+        } else if (box.type === 'traf') {
+          const trafCtx = { trackId: null, tfdt: null };
+          walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1, trafCtx);
+          if (trafCtx.trackId != null && trafCtx.tfdt != null) {
+            result.tfdtByTrackId[trafCtx.trackId] = trafCtx.tfdt;
+          }
+        } else if (box.type === 'tkhd' && ctx) {
+          ctx.trackId = parseTkhdTrackId(bytes, box.contentStart, box.end);
+        } else if (box.type === 'tfhd' && ctx) {
+          ctx.trackId = parseTfhdTrackId(bytes, box.contentStart, box.end);
+        } else if (box.type === 'mdhd') {
+          const ts = parseMdhdTimescale(bytes, box.contentStart, box.end);
+          if (ts !== null) {
+            if (result.timescale === null) result.timescale = ts;
+            if (ctx) ctx.timescale = ts;
+          }
+        } else if (box.type === 'tfdt') {
+          const dt = parseTfdtBaseDecodeTime(bytes, box.contentStart, box.end);
+          if (dt !== null) {
+            if (result.baseMediaDecodeTime === null) result.baseMediaDecodeTime = dt;
+            if (ctx) ctx.tfdt = dt;
+          }
         } else if (MP4_CONTAINERS.has(box.type)) {
-          walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1);
+          walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1, ctx);
         } else if (box.type === 'stsd' && box.contentStart + 8 <= box.end) {
           // FullBox: 4-byte version/flags + 4-byte entry_count before sample entries
-          walk(parseMp4Boxes(bytes, box.contentStart + 8, box.end), depth + 1);
+          walk(parseMp4Boxes(bytes, box.contentStart + 8, box.end), depth + 1, ctx);
         } else if (
           (box.type === 'mp4a' || box.type === 'enca' || box.type === 'Opus') &&
           box.contentStart + 28 <= box.end
         ) {
           // AudioSampleEntry has 28 bytes of header fields before nested boxes (e.g. sinf)
-          walk(parseMp4Boxes(bytes, box.contentStart + 28, box.end), depth + 1);
+          walk(parseMp4Boxes(bytes, box.contentStart + 28, box.end), depth + 1, ctx);
         }
       }
     }
 
-    walk(topBoxes, 0);
+    walk(topBoxes, 0, null);
     result.isMedia = hasMoof && hasMdat;
     return result;
+  }
+
+  function resolveMp4StartSec(info, meta) {
+    if (!info) return null;
+    const tsMap = meta?.timescalesByTrackId;
+    if (tsMap && info.tfdtByTrackId) {
+      const trackIds = Object.keys(info.tfdtByTrackId);
+      for (let i = 0; i < trackIds.length; i += 1) {
+        const tid = trackIds[i];
+        const ts = tsMap[tid];
+        const dt = info.tfdtByTrackId[tid];
+        if (ts > 0 && Number.isFinite(dt)) {
+          return dt / ts;
+        }
+      }
+    }
+    const fallbackTs = meta?.timescale || info.timescale;
+    if (fallbackTs > 0 && info.baseMediaDecodeTime !== null) {
+      return info.baseMediaDecodeTime / fallbackTs;
+    }
+    return null;
   }
 
   // ---------------- Pure WebM / EBML binary parser ----------------
@@ -356,8 +431,10 @@
   // Export pure parsers for Node unit tests without touching browser globals
   if (typeof window === 'undefined' && typeof module !== 'undefined' && module.exports) {
     module.exports = {
+      isTrackableMime,
       parseMp4Boxes,
       inspectMp4Buffer,
+      resolveMp4StartSec,
       readEbmlId,
       readEbmlSize,
       readEbmlUint,
@@ -382,6 +459,7 @@
     lastUrl: window.location.href,
     initSegment: null, // Uint8Array
     mimeType: '',
+    hasPureAudio: false,
     encrypted: false,
     streaming: false,
     seq: 0,
@@ -406,6 +484,7 @@
   function resetRingState() {
     state.initSegment = null;
     state.mimeType = '';
+    state.hasPureAudio = false;
     state.encrypted = false;
     state.ringBuffer = [];
     state.ringBytes = 0;
@@ -476,6 +555,9 @@
       state.ringBytes = 0;
       return;
     }
+    if (meta.kind === 'muxed' && state.hasPureAudio) {
+      return;
+    }
     const initBytes = meta.initSegment || state.initSegment;
     if (!initBytes || !mediaBytes || mediaBytes.byteLength === 0 || !Number.isFinite(startSec)) {
       return;
@@ -490,11 +572,14 @@
       seq: state.seq
     };
 
+    const maxSegs = meta.kind === 'muxed' ? MAX_MUXED_RING_SEGMENTS : MAX_RING_SEGMENTS;
+    const maxBytes = meta.kind === 'muxed' ? MAX_MUXED_RING_BYTES : MAX_RING_BYTES;
+
     state.ringBuffer.push(seg);
     state.ringBytes += mediaBytes.byteLength;
     while (
-      state.ringBuffer.length > MAX_RING_SEGMENTS ||
-      (state.ringBytes > MAX_RING_BYTES && state.ringBuffer.length > 1)
+      state.ringBuffer.length > maxSegs ||
+      (state.ringBytes > maxBytes && state.ringBuffer.length > 1)
     ) {
       const removed = state.ringBuffer.shift();
       if (removed) {
@@ -515,14 +600,17 @@
     MsClass.prototype.addSourceBuffer = function rtsubsAddSourceBuffer(mimeType) {
       const sb = origAddSourceBuffer.apply(this, arguments);
       try {
-        if (typeof mimeType === 'string' && /^audio\//i.test(mimeType)) {
+        const trackable = isTrackableMime(mimeType);
+        if (trackable) {
           checkUrlChange();
           const lower = mimeType.toLowerCase();
           trackedBuffers.set(sb, {
             mimeType,
+            kind: trackable.kind,
             isMp4: lower.includes('mp4') || lower.includes('aac') || lower.includes('m4a'),
             isWebm: lower.includes('webm') || lower.includes('opus'),
             timescale: null,
+            timescalesByTrackId: {},
             timecodeScale: DEFAULT_WEBM_TIMESCALE,
             initSegment: null,
             encrypted: false
@@ -562,6 +650,9 @@
 
       try {
         checkUrlChange();
+        if (meta.kind === 'muxed' && state.hasPureAudio) {
+          return origAppendBuffer.call(this, data);
+        }
         if (!meta.encrypted && !state.encrypted) {
           if (hasDrmVideo()) {
             meta.encrypted = true;
@@ -585,18 +676,28 @@
               if (info.timescale) {
                 meta.timescale = info.timescale;
               }
+              if (info.timescalesByTrackId) {
+                Object.assign(meta.timescalesByTrackId, info.timescalesByTrackId);
+              }
               if (info.isInit) {
                 const initSlice =
                   info.isMedia && info.moofOffset > 0 ? copy.slice(0, info.moofOffset) : copy;
                 meta.initSegment = initSlice;
-                state.initSegment = initSlice;
-                state.mimeType = meta.mimeType;
+                if (meta.kind === 'audio' && !state.hasPureAudio) {
+                  state.hasPureAudio = true;
+                  state.ringBuffer = [];
+                  state.ringBytes = 0;
+                }
+                if (meta.kind === 'audio' || !state.hasPureAudio) {
+                  state.initSegment = initSlice;
+                  state.mimeType = meta.mimeType;
+                }
               }
               if (info.isMedia) {
                 const mediaSlice =
                   info.isInit && info.moofOffset > 0 ? copy.slice(info.moofOffset) : copy;
-                if (info.baseMediaDecodeTime !== null && meta.timescale) {
-                  const startSec = info.baseMediaDecodeTime / meta.timescale;
+                const startSec = resolveMp4StartSec(info, meta);
+                if (startSec !== null) {
                   recordMediaSegment(meta, mediaSlice, startSec);
                 } else {
                   needsBufferedFallback = true;
@@ -615,8 +716,15 @@
             } else {
               meta.timecodeScale = info.timecodeScale;
               meta.initSegment = copy;
-              state.initSegment = copy;
-              state.mimeType = meta.mimeType;
+              if (meta.kind === 'audio' && !state.hasPureAudio) {
+                state.hasPureAudio = true;
+                state.ringBuffer = [];
+                state.ringBytes = 0;
+              }
+              if (meta.kind === 'audio' || !state.hasPureAudio) {
+                state.initSegment = copy;
+                state.mimeType = meta.mimeType;
+              }
             }
           } else if (isWebmCluster(copy)) {
             const cluster = parseWebmCluster(copy, meta.timecodeScale);
@@ -680,6 +788,7 @@
           source: 'rtsubs-mse',
           type: 'MSE_STATUS',
           requestId: msg.requestId ?? null,
+          hookInstalled: true,
           available: !drm && Boolean(state.initSegment),
           encrypted: drm,
           bufferedCount: drm ? 0 : state.ringBuffer.length,

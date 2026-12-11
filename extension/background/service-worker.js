@@ -27,6 +27,7 @@ const MAX_TRANSCRIPT_ITEMS = 5000;
 const DRM_PURGE_ALARM_NAME = 'rtsubs-drm-purge';
 const DRM_TAB_MAP_KEY = 'rtsubsDrmTabMap';
 const DRM_WINDOW_REFRESH_DELTA_SEC = 6;
+const DYNAMIC_MSE_SCRIPT_ID = 'rtsubs-dynamic-mse-hook';
 
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:8765',
@@ -213,6 +214,57 @@ function resolveIsDrm(session, { mediaKey = null, url = '', hasDrm = false } = {
     isDrmMediaKey(mediaKey || session?.activeMediaKey) ||
     isDrmUrl(url || session?.lookaheadUrl)
   );
+}
+
+function isStaticOrExcludedMseOrigin(originPattern) {
+  if (typeof originPattern !== 'string' || !/^https?:\/\//i.test(originPattern)) return true;
+  if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(originPattern)) return true;
+  // Already statically registered in manifest.json
+  if (/^https?:\/\/(?:\*\.|www\.)?(?:youtube\.com|youtu\.be)\//i.test(originPattern)) return true;
+  // Never inject MSE pre-loader hook onto DRM streaming services
+  const probeUrl = originPattern.replace(/\/\*$/, '/').replace('://*.', '://');
+  if (isDrmUrl(probeUrl)) return true;
+  return false;
+}
+
+async function syncDynamicMseContentScript() {
+  if (!chrome.permissions?.getAll || !chrome.scripting?.registerContentScripts) return;
+  try {
+    const perms = await chrome.permissions.getAll();
+    const origins = Array.isArray(perms?.origins) ? perms.origins : [];
+    const matches = Array.from(
+      new Set(origins.filter((pattern) => !isStaticOrExcludedMseOrigin(pattern)))
+    );
+
+    const existing = await chrome.scripting.getRegisteredContentScripts({
+      ids: [DYNAMIC_MSE_SCRIPT_ID]
+    });
+    const isRegistered = Array.isArray(existing) && existing.length > 0;
+
+    if (matches.length === 0) {
+      if (isRegistered) {
+        await chrome.scripting.unregisterContentScripts({ ids: [DYNAMIC_MSE_SCRIPT_ID] });
+      }
+      return;
+    }
+
+    const scriptDef = {
+      id: DYNAMIC_MSE_SCRIPT_ID,
+      js: ['content/mse-hook.js'],
+      matches,
+      runAt: 'document_start',
+      world: 'MAIN',
+      persistAcrossSessions: true
+    };
+
+    if (isRegistered) {
+      await chrome.scripting.updateContentScripts([scriptDef]);
+    } else {
+      await chrome.scripting.registerContentScripts([scriptDef]);
+    }
+  } catch {
+    // Ignore registration errors if permissions are restricted or changing
+  }
 }
 
 async function readDrmTabMap() {
@@ -1501,8 +1553,21 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   } catch {
     // Ignore IndexedDB cleanup errors
   }
+  await syncDynamicMseContentScript();
   await updateBadge('idle', 'disconnected');
 });
+
+if (chrome.permissions?.onAdded) {
+  chrome.permissions.onAdded.addListener(async () => {
+    await syncDynamicMseContentScript();
+  });
+}
+
+if (chrome.permissions?.onRemoved) {
+  chrome.permissions.onRemoved.addListener(async () => {
+    await syncDynamicMseContentScript();
+  });
+}
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port?.name === 'rtsubs-drm-keepalive') {
@@ -1525,6 +1590,7 @@ chrome.runtime.onStartup.addListener(async () => {
   try {
     await purgeDrmRecordsFromIndexedDb();
     await purgeExpiredSessionCaches();
+    await syncDynamicMseContentScript();
   } catch {
     // Ignore cleanup errors
   }
@@ -1634,6 +1700,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const result = await startMseLookahead(message);
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse(result);
+          break;
+        }
+
+        case 'SYNC_MSE_CONTENT_SCRIPTS': {
+          await syncDynamicMseContentScript();
+          sendResponse({ ok: true });
           break;
         }
 

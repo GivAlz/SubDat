@@ -83,6 +83,7 @@ let currentState = {
     language: null,
     sessionOnly: false,
     hasDrm: false,
+    mseHookInstalled: false,
     mseAvailable: false,
     mseBufferedCount: 0
   }
@@ -277,6 +278,7 @@ async function probeActiveTabCache() {
         language: null,
         sessionOnly: false,
         hasDrm: false,
+        mseHookInstalled: false,
         mseAvailable: false,
         mseBufferedCount: 0
       };
@@ -340,6 +342,7 @@ async function probeActiveTabCache() {
       language: resolvedLang,
       sessionOnly,
       hasDrm: tabIsDrm,
+      mseHookInstalled: Boolean(mediaInfo?.mseHookInstalled),
       mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
       mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0
     };
@@ -517,6 +520,12 @@ function renderSession() {
   if (isMsePreload || (!isLookahead && probed.mseAvailable)) {
     els.lookaheadNote.textContent =
       'Non-DRM audio buffer detected — pre-loads clean long chunks in a single tab (no 2nd tab, no warm-up wait).';
+  } else if (!isLookahead && !drmContext && probed.hasHostPermission && !probed.mseHookInstalled) {
+    els.lookaheadNote.textContent =
+      'Single-tab audio pre-loading is registered for this non-DRM site — reload this tab once so the buffer hook attaches (or click Start now for 2-tab Lookahead).';
+  } else if (!isLookahead && !drmContext && !probed.hasHostPermission) {
+    els.lookaheadNote.textContent =
+      'Click Start to grant site access (enables single-tab audio pre-loading on future loads of this non-DRM site, or 2-tab Lookahead immediately).';
   } else {
     els.lookaheadNote.textContent =
       'Turns this tab into a muted 3× service tab (2× fallback, 12×12 video behind a white cover) and opens a viewer tab (~3.5 s warm-up for a 10 s buffer). Uses 2 concurrent streams on DRM sites.';
@@ -881,6 +890,7 @@ async function handleToggleCapture() {
           return;
         }
         currentState.probedTab.hasHostPermission = true;
+        await chrome.runtime.sendMessage({ type: 'SYNC_MSE_CONTENT_SCRIPTS' });
       } catch (err) {
         els.errorBanner.hidden = false;
         els.errorBanner.textContent = err?.message || String(err);
