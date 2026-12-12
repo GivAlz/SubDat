@@ -16,151 +16,176 @@
     <span id="server-pill" class="pill pill-checking" role="status" aria-live="polite">Checking...</span>
   </header>
 
+  <nav class="tab-bar" role="tablist" aria-label="Popup sections">
+    <button id="tab-main" class="tab-btn" type="button" role="tab" aria-controls="panel-main" aria-selected="true" tabindex="0">Transcribe</button>
+    <button id="tab-subtitles" class="tab-btn" type="button" role="tab" aria-controls="panel-subtitles" aria-selected="false" tabindex="-1">Subtitles</button>
+    <button id="tab-model" class="tab-btn" type="button" role="tab" aria-controls="panel-model" aria-selected="false" tabindex="-1">Model</button>
+    <button id="tab-session" class="tab-btn" type="button" role="tab" aria-controls="panel-session" aria-selected="false" tabindex="-1">Session</button>
+  </nav>
+
   <main class="main">
-    <section class="card" aria-labelledby="capture-heading">
-      <h2 id="capture-heading" class="visually-hidden">Capture Controls</h2>
-      <button id="toggle-btn" type="button" class="primary-btn">
-        Start Live Subtitles
-      </button>
-      <button id="buffer-subs-btn" type="button" class="secondary-btn">
-        Buffer Subs (3× · 1 tab)
-      </button>
-      <button id="resync-lead-btn" type="button" class="secondary-btn" hidden>
-        Re-sync lead tab (language)
-      </button>
-      <button id="cache-play-btn" type="button" class="secondary-btn" hidden>Play Cached Subtitles (Offline)</button>
+    <section id="panel-main" class="tab-panel" role="tabpanel" aria-labelledby="tab-main">
+      <section class="card" aria-labelledby="capture-heading">
+        <h2 id="capture-heading" class="visually-hidden">Capture Controls</h2>
+        <button id="toggle-btn" type="button" class="primary-btn">
+          Live Transcribe
+        </button>
+        <button id="enable-buffer-btn" type="button" class="secondary-btn" hidden>
+          Enable Buffer for this site
+        </button>
+        <button id="resync-lead-btn" type="button" class="secondary-btn" hidden>
+          Re-sync lead tab (language)
+        </button>
+        <button id="cache-play-btn" type="button" class="secondary-btn" hidden>
+          Play Cached Subtitles (Offline)
+        </button>
 
-      <div id="lookahead-box" class="lookahead-box">
-        <label class="checkbox-field lookahead-toggle" for="lookahead-toggle">
-          <input id="lookahead-toggle" type="checkbox" aria-describedby="lookahead-note">
-          <span>Lookahead delay (~10 s buffer, up to 3× capture) — clean long chunks</span>
-        </label>
-        <p id="lookahead-note" class="lookahead-note" hidden>
-          Opens a muted background service tab at 3× speed (auto-falls back to 2× if clamped, stalled, or silent; tiny 12×12 video behind a white cover) to build a 10 s subtitle buffer in ~3.5 s warm-up. Uses an extra concurrent stream on Netflix/Disney+.
+        <button id="lookahead-btn" type="button" class="secondary-btn" title="Opens a muted 2nd tab ahead of playback to buffer cleaner subtitles on supported DRM sites" hidden>
+          Buffer Transcribe (2nd tab)
+        </button>
+
+        <div id="live-meter-row" class="meter-row" hidden>
+          <span class="meter-label">Tab audio</span>
+          <div class="meter-track" aria-hidden="true">
+            <div id="meter-fill" class="meter-fill"></div>
+          </div>
+          <span id="latency-chip" class="latency-chip"></span>
+        </div>
+
+        <div id="media-cache-strip" class="media-cache-strip" hidden>
+          <span id="media-cache-info" class="media-cache-info"></span>
+          <span id="cached-replay-pill" class="pill pill-cache" hidden>Cached replay</span>
+        </div>
+
+        <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
+        <p id="error-banner" class="error-banner" role="alert" hidden></p>
+      </section>
+
+      <section class="card settings-grid settings-compact" aria-labelledby="quick-settings-heading">
+        <h2 id="quick-settings-heading" class="visually-hidden">Quick Transcription Controls</h2>
+
+        <div class="field">
+          <label for="language-select">Language</label>
+          <select id="language-select">
+            <option value="auto">Auto-detect</option>
+            <option value="en">English (en)</option>
+            <option value="it">Italian (it)</option>
+            <option value="es">Spanish (es)</option>
+            <option value="fr">French (fr)</option>
+            <option value="de">German (de)</option>
+            <option value="pt">Portuguese (pt)</option>
+            <option value="nl">Dutch (nl)</option>
+            <option value="pl">Polish (pl)</option>
+            <option value="el">Greek (el)</option>
+            <option value="ar">Arabic (ar)</option>
+            <option value="zh">Chinese (zh)</option>
+            <option value="ja">Japanese (ja)</option>
+            <option value="ko">Korean (ko)</option>
+            <option value="vi">Vietnamese (vi)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="mode-select">Transcript mode</label>
+          <select id="mode-select">
+            <option value="clean">Clean (drop fillers)</option>
+            <option value="verbatim">Verbatim (raw)</option>
+          </select>
+        </div>
+
+        <div class="field field-full">
+          <label class="checkbox-field" for="script-filter-toggle">
+            <input id="script-filter-toggle" type="checkbox" checked> Use heuristic to filter noise
+          </label>
+        </div>
+      </section>
+    </section>
+
+    <section id="panel-subtitles" class="tab-panel" role="tabpanel" aria-labelledby="tab-subtitles" hidden>
+      <section class="card settings-grid" aria-labelledby="subtitles-heading">
+        <h2 id="subtitles-heading" class="section-title">Subtitle Appearance</h2>
+
+        <div class="field field-full">
+          <label for="lines-select">Caption lines</label>
+          <select id="lines-select">
+            <option value="2">2 lines (Netflix)</option>
+            <option value="3">3 lines</option>
+          </select>
+        </div>
+
+        <div class="field field-full">
+          <label for="font-range">Subtitle size: <output id="font-value" for="font-range">22 px</output></label>
+          <input id="font-range" type="range" min="14" max="42" step="2" value="22">
+        </div>
+
+        <div class="field field-full">
+          <label for="opacity-range">Background opacity: <output id="opacity-value" for="opacity-range">82%</output></label>
+          <input id="opacity-range" type="range" min="30" max="100" step="5" value="82">
+        </div>
+      </section>
+    </section>
+
+    <section id="panel-model" class="tab-panel" role="tabpanel" aria-labelledby="tab-model" hidden>
+      <section class="card settings-grid" aria-labelledby="model-heading">
+        <h2 id="model-heading" class="section-title">Model &amp; Timing</h2>
+
+        <div class="field field-full">
+          <label for="quality-select">Model quality</label>
+          <select id="quality-select" name="qualityMode" aria-describedby="quality-hint">
+            <option value="hybrid">Balanced — 2B buffered/final, Nano live</option>
+            <option value="nano">Fast — Nano everywhere</option>
+            <option value="2b">Max Live — 2B everywhere</option>
+          </select>
+          <span id="quality-hint" class="field-hint"></span>
+        </div>
+
+        <div class="field field-full">
+          <label for="step-select">Live update cadence</label>
+          <select id="step-select" aria-describedby="step-hint">
+            <option value="250">Fast (250 ms — GPU)</option>
+            <option value="400">Balanced (400 ms)</option>
+            <option value="750">Gentle (750 ms — CPU)</option>
+          </select>
+          <span id="step-hint" class="field-hint">Applies to Live mode only (ignored when buffering).</span>
+        </div>
+      </section>
+    </section>
+
+    <section id="panel-session" class="tab-panel" role="tabpanel" aria-labelledby="tab-session" hidden>
+      <section class="card transcript-card" aria-labelledby="transcript-heading">
+        <div class="transcript-header">
+          <h2 id="transcript-heading" class="section-title">Session Transcript</h2>
+          <div class="transcript-actions">
+            <button id="copy-btn" type="button" class="ghost-btn">Copy</button>
+            <button id="import-srt-btn" type="button" class="ghost-btn">Import .srt</button>
+            <input id="import-srt-input" type="file" accept=".srt,text/plain" aria-label="Import SRT subtitle file" hidden>
+            <button id="download-srt-btn" type="button" class="ghost-btn">Save .srt</button>
+            <button id="download-btn" type="button" class="ghost-btn">Save .txt</button>
+            <button id="clear-cache-btn" type="button" class="ghost-btn" hidden disabled>Clear cache</button>
+            <button id="clear-btn" type="button" class="ghost-btn">Clear</button>
+          </div>
+        </div>
+        <p id="drm-export-note" class="drm-export-note" hidden>
+          Subtitle export is disabled on DRM-protected sites. Buffered subtitles are stored for this browser session only.
         </p>
-      </div>
-
-      <div id="live-meter-row" class="meter-row" hidden>
-        <span class="meter-label">Tab audio</span>
-        <div class="meter-track" aria-hidden="true">
-          <div id="meter-fill" class="meter-fill"></div>
+        <div id="transcript-box" class="transcript-box" tabindex="0">
+          <p class="transcript-empty">Subtitles from the current session will appear here.</p>
         </div>
-        <span id="latency-chip" class="latency-chip"></span>
-      </div>
+      </section>
 
-      <div id="media-cache-strip" class="media-cache-strip" hidden>
-        <span id="media-cache-info" class="media-cache-info"></span>
-        <span id="cached-replay-pill" class="pill pill-cache" hidden>Cached replay</span>
-      </div>
-
-      <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
-      <p id="error-banner" class="error-banner" role="alert" hidden></p>
-    </section>
-
-    <section class="card settings-grid" aria-labelledby="settings-heading">
-      <h2 id="settings-heading" class="section-title">Transcription Settings</h2>
-
-      <div class="field">
-        <label for="language-select">Language</label>
-        <select id="language-select">
-          <option value="auto">Auto-detect</option>
-          <option value="en">English (en)</option>
-          <option value="it">Italian (it)</option>
-          <option value="es">Spanish (es)</option>
-          <option value="fr">French (fr)</option>
-          <option value="de">German (de)</option>
-          <option value="pt">Portuguese (pt)</option>
-          <option value="nl">Dutch (nl)</option>
-          <option value="pl">Polish (pl)</option>
-          <option value="el">Greek (el)</option>
-          <option value="ar">Arabic (ar)</option>
-          <option value="zh">Chinese (zh)</option>
-          <option value="ja">Japanese (ja)</option>
-          <option value="ko">Korean (ko)</option>
-          <option value="vi">Vietnamese (vi)</option>
-        </select>
-      </div>
-
-      <div class="field">
-        <label for="mode-select">Transcript mode</label>
-        <select id="mode-select">
-          <option value="clean">Clean (drop fillers)</option>
-          <option value="verbatim">Verbatim (raw)</option>
-        </select>
-      </div>
-
-      <div class="field field-full">
-        <label for="quality-select">Model quality</label>
-        <select id="quality-select" name="qualityMode" aria-describedby="quality-hint">
-          <option value="nano">Fast (Nano only)</option>
-          <option value="hybrid">Hybrid (Nano live + 2B review)</option>
-          <option value="2b">Definitive (2B only)</option>
-        </select>
-        <span id="quality-hint" class="field-hint"></span>
-      </div>
-
-      <div class="field">
-        <label for="step-select">Update cadence</label>
-        <select id="step-select">
-          <option value="250">Fast (250 ms — GPU)</option>
-          <option value="400">Balanced (400 ms)</option>
-          <option value="750">Gentle (750 ms — CPU)</option>
-        </select>
-      </div>
-
-      <div class="field">
-        <label for="lines-select">Caption lines</label>
-        <select id="lines-select">
-          <option value="2">2 lines (Netflix)</option>
-          <option value="3">3 lines</option>
-        </select>
-      </div>
-
-      <div class="field field-full">
-        <label for="font-range">Subtitle size: <output id="font-value" for="font-range">22 px</output></label>
-        <input id="font-range" type="range" min="14" max="42" step="2" value="22">
-      </div>
-
-      <div class="field field-full">
-        <label class="checkbox-field" for="script-filter-toggle">
-          <input id="script-filter-toggle" type="checkbox" checked> Filter off-script noise (e.g. hide CJK on German)
-        </label>
-      </div>
-
-      <div class="field field-full">
-        <label for="server-url">Local ASR server URL</label>
-        <div class="url-row">
-          <input id="server-url" type="url" value="http://127.0.0.1:8765" spellcheck="false" autocomplete="off">
-          <button id="recheck-btn" type="button" class="secondary-btn">Check</button>
+      <section class="card settings-grid" aria-labelledby="server-heading">
+        <h2 id="server-heading" class="section-title">Local ASR Server</h2>
+        <div class="field field-full">
+          <label for="server-url">Server URL</label>
+          <div class="url-row">
+            <input id="server-url" type="url" value="http://127.0.0.1:8765" spellcheck="false" autocomplete="off">
+            <button id="recheck-btn" type="button" class="secondary-btn">Check</button>
+          </div>
         </div>
-      </div>
-    </section>
-
-    <section class="card transcript-card" aria-labelledby="transcript-heading">
-      <div class="transcript-header">
-        <h2 id="transcript-heading" class="section-title">Session Transcript</h2>
-        <div class="transcript-actions">
-          <button id="copy-btn" type="button" class="ghost-btn">Copy</button>
-          <button id="import-srt-btn" type="button" class="ghost-btn">Import .srt</button>
-          <input id="import-srt-input" type="file" accept=".srt,text/plain" aria-label="Import SRT subtitle file" hidden>
-          <button id="download-srt-btn" type="button" class="ghost-btn">Save .srt</button>
-          <button id="download-btn" type="button" class="ghost-btn">Save .txt</button>
-          <button id="clear-cache-btn" type="button" class="ghost-btn" hidden disabled>Clear cache</button>
-          <button id="clear-btn" type="button" class="ghost-btn">Clear</button>
-        </div>
-      </div>
-      <p id="drm-export-note" class="drm-export-note" hidden>
-        Subtitle export is disabled on DRM-protected sites. Buffered subtitles are stored for this browser session only.
-      </p>
-      <div id="transcript-box" class="transcript-box" tabindex="0">
-        <p class="transcript-empty">Subtitles from the current session will appear here.</p>
-      </div>
+        <p id="backend-meta" class="server-meta field-full">Mac: cohere-metal · Other: cohere-asr.c</p>
+      </section>
     </section>
   </main>
-
-  <footer class="footer">
-    <span id="backend-meta">Mac: cohere-metal · Other: cohere-asr.c</span>
-  </footer>
 
   <script src="popup.js" type="module"></script>
 </body>

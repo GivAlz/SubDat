@@ -1379,12 +1379,12 @@ final class TranscriberSession {
 
     // MARK: - Speaker diarization (read-only live prediction + finalized authoritative review)
 
-    private static let minDiarizationSamples = 11200     // 0.70 s at 16 kHz (finalized identify)
-    private static let minLiveDiarSamples = 12800        // 0.80 s at 16 kHz (read-only live predict)
-    private static let liveDiarThrottleSamples = 9600    // ~600 ms at 16 kHz
+    private static let minLiveDiarSamples = 7200         // 0.45 s at 16 kHz (read-only live predict)
+    private static let liveDiarThrottleSamples = 6400    // 400 ms at 16 kHz
     private static let liveDiarTailSamples = 32000       // 2.00 s at 16 kHz
     private static let liveDiarImmediateSamples = 24000  // 1.50 s at 16 kHz
     private static let liveDiarImmediateSim: Float = 0.58
+    private static let maxLiveDiarWindowSamples = 160000 // 10.0 s single Pyannote window at 16 kHz
 
     private func syncLiveSpeakerToConfirmed() {
         liveSpeakerId = lastSpeakerId
@@ -1403,23 +1403,45 @@ final class TranscriberSession {
         return ".?!。？！".contains(last)
     }
 
-    private func partitionSpeakerTurns(_ words: [TimedWord], rate: Double) -> [Range<Int>] {
-        guard !words.isEmpty else { return [] }
-        // Partition words into candidate speaker turns:
-        // split where pause gap >= 0.35 s OR right after sentence-ending punctuation (. ? !)
-        // when the preceding turn duration is >= 0.85 s.
-        var turns: [Range<Int>] = []
-        var turnStart = 0
-        for i in 1..<words.count {
-            let gap = (words[i].start - words[i - 1].end) / rate
-            let turnDuration = (words[i - 1].end - words[turnStart].start) / rate
-            if gap >= 0.35 || (Self.endsSentence(words[i - 1].text) && turnDuration >= 0.85) {
-                turns.append(turnStart..<i)
-                turnStart = i
+    private static func makeWordSpan(
+        _ word: TimedWord,
+        relativeTo windowStartSec: Double,
+        maxAudioSec: Double,
+        rate: Double,
+        defaultSpeakerId: Int
+    ) -> rtsubs_word_span {
+        let relStart = max(0.0, min(maxAudioSec, (word.start - windowStartSec) / rate))
+        let relEnd = max(relStart, min(maxAudioSec, (word.end - windowStartSec) / rate))
+        let flags = endsSentence(word.text) ? Int32(RTSUBS_WORD_FLAG_SENTENCE_END) : 0
+        return rtsubs_word_span(
+            start_sec: relStart,
+            end_sec: relEnd,
+            flags: flags,
+            speaker_id: Int32(defaultSpeakerId)
+        )
+    }
+
+    private func preservedEarlierSpeaker(for word: TimedWord, at index: Int, fallback: Int) -> Int {
+        let norm = Self.normalizeWord(word.text)
+        if index < lastLongWords.count {
+            let prev = lastLongWords[index]
+            if !norm.isEmpty && norm == Self.normalizeWord(prev.text) {
+                return prev.speakerId
+            }
+            if abs(prev.start - word.start) <= 0.35 {
+                return prev.speakerId
             }
         }
-        turns.append(turnStart..<words.count)
-        return turns
+        var bestSpeaker: Int?
+        var bestDist = 0.5
+        for prev in lastLongWords {
+            let dist = abs(prev.start - word.start)
+            if dist <= bestDist && (norm.isEmpty || norm == Self.normalizeWord(prev.text)) {
+                bestDist = dist
+                bestSpeaker = prev.speakerId
+            }
+        }
+        return bestSpeaker ?? fallback
     }
 
     private func updateLiveSpeaker(audio: [Float]) -> Int {
@@ -1471,103 +1493,134 @@ final class TranscriberSession {
 
     private func predictWordsReadOnly(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> [TimedWord] {
         guard !words.isEmpty else { return [] }
-        guard let ds = diarizerSession else { return stampSpeaker(words, speakerId: liveSpeakerId) }
-
-        let rate = max(0.25, effectivePlaybackRate)
-        let turns = partitionSpeakerTurns(words, rate: rate)
-
-        if turns.count <= 1 {
-            let spk = updateLiveSpeaker(audio: audio)
-            return stampSpeaker(words, speakerId: spk)
+        guard let ds = diarizerSession, audio.count >= Self.minLiveDiarSamples else {
+            return stampSpeaker(words, speakerId: liveSpeakerId)
         }
 
-        var currentSpeakerId = lastSpeakerId
-        var lastSim: Float = 0
+        let rate = max(0.25, effectivePlaybackRate)
+        let sliced = audio.count > Self.maxLiveDiarWindowSamples
+        let tailStart = sliced ? (audio.count - Self.maxLiveDiarWindowSamples) : 0
+        let tailCount = audio.count - tailStart
+        let tailStartSec = windowStartSec + (Double(tailStart) / Double(Self.sampleRate)) * rate
+        let tailAudioSec = Double(tailCount) / Double(Self.sampleRate)
+
         var stamped: [TimedWord] = []
         stamped.reserveCapacity(words.count)
+        var tailIndices: [Int] = []
+        var tailSpans: [rtsubs_word_span] = []
+        tailIndices.reserveCapacity(words.count)
+        tailSpans.reserveCapacity(words.count)
 
-        for range in turns {
-            let turnStartSec = words[range.lowerBound].start
-            let turnEndSec = words[range.upperBound - 1].end
-            let relStartSec = (turnStartSec - windowStartSec) / rate
-            let relEndSec = (turnEndSec - windowStartSec) / rate
-            let sampleStart = max(0, min(audio.count, Int(relStartSec * Double(Self.sampleRate))))
-            let sampleEnd = max(sampleStart, min(audio.count, Int(relEndSec * Double(Self.sampleRate))))
-            let sampleCount = sampleEnd - sampleStart
-
-            let speakerId: Int
-            if sampleCount >= Self.minLiveDiarSamples {
-                var outSim: Float = 0
-                speakerId = audio.withUnsafeBufferPointer { buf -> Int in
-                    guard let base = buf.baseAddress else { return currentSpeakerId }
-                    return Int(rtsubs_diarizer_predict(ds, base.advanced(by: sampleStart), sampleCount, Int32(currentSpeakerId), &outSim))
-                }
-                currentSpeakerId = speakerId
-                lastSim = outSim
+        var prevPrefixSpeaker = lastSpeakerId
+        for (i, w) in words.enumerated() {
+            if sliced && w.end <= tailStartSec {
+                let spk = preservedEarlierSpeaker(for: w, at: i, fallback: prevPrefixSpeaker)
+                prevPrefixSpeaker = spk
+                stamped.append(TimedWord(text: w.text, start: w.start, end: w.end, speakerId: spk))
             } else {
-                speakerId = currentSpeakerId
+                tailIndices.append(i)
+                tailSpans.append(Self.makeWordSpan(
+                    w,
+                    relativeTo: tailStartSec,
+                    maxAudioSec: tailAudioSec,
+                    rate: rate,
+                    defaultSpeakerId: lastSpeakerId
+                ))
+                stamped.append(TimedWord(text: w.text, start: w.start, end: w.end, speakerId: lastSpeakerId))
             }
+        }
 
-            for idx in range {
-                let w = words[idx]
-                stamped.append(TimedWord(text: w.text, start: w.start, end: w.end, speakerId: speakerId))
+        var outSim: Float = 0
+        if !tailSpans.isEmpty {
+            let rc = audio.withUnsafeBufferPointer { audioBuf in
+                tailSpans.withUnsafeMutableBufferPointer { spanBuf in
+                    guard let base = audioBuf.baseAddress, let spanBase = spanBuf.baseAddress else {
+                        return Int32(-1)
+                    }
+                    return rtsubs_diarizer_diarize_words(
+                        ds,
+                        base.advanced(by: tailStart),
+                        tailCount,
+                        spanBase,
+                        spanBuf.count,
+                        1,
+                        &outSim
+                    )
+                }
+            }
+            if rc == 0 {
+                for (k, wordIdx) in tailIndices.enumerated() {
+                    let w = words[wordIdx]
+                    stamped[wordIdx] = TimedWord(
+                        text: w.text,
+                        start: w.start,
+                        end: w.end,
+                        speakerId: Int(tailSpans[k].speaker_id)
+                    )
+                }
             }
         }
 
         let oldLive = liveSpeakerId
-        liveSpeakerId = currentSpeakerId
+        liveSpeakerId = stamped.last?.speakerId ?? liveSpeakerId
         pendingLiveSpeakerId = nil
         pendingLiveSpeakerVotes = 0
         lastLiveDiarSampleCount = audio.count
         if verbose && liveSpeakerId != oldLive {
             stderrPrint(String(format: "[rtsubs-mac] [live-diar] spk=%d->%d sim=%.2f audio=%.1fs",
-                               oldLive, liveSpeakerId, lastSim, Double(audio.count) / Double(Self.sampleRate)))
+                               oldLive, liveSpeakerId, outSim, Double(audio.count) / Double(Self.sampleRate)))
         }
         return stamped
     }
 
     private func diarizeWords(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> (words: [TimedWord], sim: Float?) {
-        guard let ds = diarizerSession, !words.isEmpty else { return (stampSpeaker(words, speakerId: lastSpeakerId), nil) }
+        guard let ds = diarizerSession, !words.isEmpty, !audio.isEmpty else {
+            return (stampSpeaker(words, speakerId: lastSpeakerId), nil)
+        }
 
         let rate = max(0.25, effectivePlaybackRate)
-        let turns = partitionSpeakerTurns(words, rate: rate)
+        let audioSec = Double(audio.count) / Double(Self.sampleRate)
+        var spans = words.map {
+            Self.makeWordSpan(
+                $0,
+                relativeTo: windowStartSec,
+                maxAudioSec: audioSec,
+                rate: rate,
+                defaultSpeakerId: lastSpeakerId
+            )
+        }
 
-        var currentSpeakerId = lastSpeakerId
-        var lastSim: Float?
-        var stamped: [TimedWord] = []
-        stamped.reserveCapacity(words.count)
-
-        for range in turns {
-            let turnStartSec = words[range.lowerBound].start
-            let turnEndSec = words[range.upperBound - 1].end
-            let relStartSec = (turnStartSec - windowStartSec) / rate
-            let relEndSec = (turnEndSec - windowStartSec) / rate
-            let sampleStart = max(0, min(audio.count, Int(relStartSec * Double(Self.sampleRate))))
-            let sampleEnd = max(sampleStart, min(audio.count, Int(relEndSec * Double(Self.sampleRate))))
-            let sampleCount = sampleEnd - sampleStart
-
-            let speakerId: Int
-            if sampleCount >= Self.minDiarizationSamples {
-                var outSim: Float = 0
-                speakerId = audio.withUnsafeBufferPointer { buf -> Int in
-                    guard let base = buf.baseAddress else { return currentSpeakerId }
-                    return Int(rtsubs_diarizer_identify(ds, base.advanced(by: sampleStart), sampleCount, &outSim))
+        var outSim: Float = 0
+        let rc = audio.withUnsafeBufferPointer { audioBuf in
+            spans.withUnsafeMutableBufferPointer { spanBuf in
+                guard let base = audioBuf.baseAddress, let spanBase = spanBuf.baseAddress else {
+                    return Int32(-1)
                 }
-                currentSpeakerId = speakerId
-                lastSim = outSim
-            } else {
-                speakerId = currentSpeakerId
-            }
-
-            for idx in range {
-                let w = words[idx]
-                stamped.append(TimedWord(text: w.text, start: w.start, end: w.end, speakerId: speakerId))
+                return rtsubs_diarizer_diarize_words(
+                    ds,
+                    base,
+                    audio.count,
+                    spanBase,
+                    spanBuf.count,
+                    0,
+                    &outSim
+                )
             }
         }
 
-        lastSpeakerId = currentSpeakerId
+        guard rc == 0 else {
+            return (stampSpeaker(words, speakerId: lastSpeakerId), nil)
+        }
+
+        var stamped: [TimedWord] = []
+        stamped.reserveCapacity(words.count)
+        for (i, w) in words.enumerated() {
+            stamped.append(TimedWord(text: w.text, start: w.start, end: w.end, speakerId: Int(spans[i].speaker_id)))
+        }
+
+        lastSpeakerId = stamped.last?.speakerId ?? lastSpeakerId
         syncLiveSpeakerToConfirmed()
-        return (stamped, lastSim)
+        return (stamped, outSim)
     }
 
     // MARK: - Classic streaming merge & agreement helpers

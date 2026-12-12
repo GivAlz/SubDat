@@ -71,6 +71,10 @@
     // Video time sync & cached replay state
     mediaKey: null,
     lastUrl: window.location.href,
+    audioLanguage: null,
+    audioLanguageLabel: '',
+    audioLanguageSource: '',
+    audioLanguageTrackId: '',
     cacheOnly: false,
     drmMode: false,
     lookaheadViewer: false,
@@ -116,6 +120,8 @@
   let mseProbeSeq = 0;
   const mseProbePending = new Map();
   const mseProcessedKeys = new Set();
+  let audioLangProbeSeq = 0;
+  const audioLangProbePending = new Map();
 
   function hasDrmOnPage() {
     const videos = collectVideos(document);
@@ -213,6 +219,70 @@
           bufferedCount: 0,
           mimeType: ''
         });
+      }
+    });
+  }
+
+  function probeAudioLanguage(timeoutMs = 200) {
+    return new Promise((resolve) => {
+      audioLangProbeSeq += 1;
+      const requestId = audioLangProbeSeq;
+      const timer = setTimeout(() => {
+        audioLangProbePending.delete(requestId);
+        resolve({
+          language: null,
+          label: '',
+          sourceName: '',
+          trackId: ''
+        });
+      }, timeoutMs);
+
+      audioLangProbePending.set(requestId, (status) => {
+        clearTimeout(timer);
+        resolve(status);
+      });
+
+      try {
+        window.postMessage(
+          { source: 'rtsubs-ext', type: 'AUDIO_LANG_PROBE', requestId },
+          '*'
+        );
+      } catch {
+        clearTimeout(timer);
+        audioLangProbePending.delete(requestId);
+        resolve({
+          language: null,
+          label: '',
+          sourceName: '',
+          trackId: ''
+        });
+      }
+    });
+  }
+
+  function resetAudioLanguageState() {
+    state.audioLanguage = null;
+    state.audioLanguageLabel = '';
+    state.audioLanguageSource = '';
+    state.audioLanguageTrackId = '';
+  }
+
+  function refreshAudioLanguageAndSync() {
+    probeAudioLanguage(200).then((res) => {
+      if (!res || !res.language) return;
+      const changed =
+        res.language !== state.audioLanguage ||
+        (res.trackId || '') !== state.audioLanguageTrackId;
+      state.audioLanguage = res.language;
+      state.audioLanguageLabel = res.label || '';
+      state.audioLanguageSource = res.sourceName || '';
+      state.audioLanguageTrackId = res.trackId || '';
+      if (changed && state.visible && boundVideo && boundVideo.isConnected) {
+        if (state.lookaheadViewer) {
+          sendViewerSync(boundVideo, { force: true, seeked: false });
+        } else {
+          sendMediaSync(boundVideo, true);
+        }
       }
     });
   }
@@ -361,8 +431,46 @@
   }
 
   window.addEventListener('message', (event) => {
-    if (event.source !== window || !event.data || event.data.source !== 'rtsubs-mse') return;
+    if (event.source !== window || !event.data) return;
     const msg = event.data;
+
+    if (msg.source === 'rtsubs-audio-lang') {
+      if (msg.type === 'AUDIO_LANG_STATUS') {
+        const resolver = audioLangProbePending.get(msg.requestId);
+        if (resolver) {
+          audioLangProbePending.delete(msg.requestId);
+          resolver({
+            language: msg.language || null,
+            label: typeof msg.label === 'string' ? msg.label : '',
+            sourceName: typeof msg.sourceName === 'string' ? msg.sourceName : '',
+            trackId: typeof msg.trackId === 'string' ? msg.trackId : ''
+          });
+        }
+        return;
+      }
+
+      if (msg.type === 'AUDIO_LANG_CHANGED') {
+        const nextLang = msg.language || null;
+        const nextTrackId = typeof msg.trackId === 'string' ? msg.trackId : '';
+        if (nextLang !== state.audioLanguage || nextTrackId !== state.audioLanguageTrackId) {
+          state.audioLanguage = nextLang;
+          state.audioLanguageLabel = typeof msg.label === 'string' ? msg.label : '';
+          state.audioLanguageSource = typeof msg.sourceName === 'string' ? msg.sourceName : '';
+          state.audioLanguageTrackId = nextTrackId;
+          if (state.visible && boundVideo && boundVideo.isConnected) {
+            if (state.lookaheadViewer) {
+              sendViewerSync(boundVideo, { force: true, seeked: false });
+            } else {
+              sendMediaSync(boundVideo, true);
+            }
+          }
+        }
+        return;
+      }
+      return;
+    }
+
+    if (msg.source !== 'rtsubs-mse') return;
 
     if (msg.type === 'MSE_STATUS') {
       const resolver = mseProbePending.get(msg.requestId);
@@ -704,7 +812,9 @@
       paused: Boolean(video.paused),
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       duration,
-      hasDrm: hasDrmOnPage()
+      hasDrm: hasDrmOnPage(),
+      audioLanguage: state.audioLanguage || null,
+      audioLanguageLabel: state.audioLanguageLabel || ''
     });
   }
 
@@ -740,7 +850,9 @@
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       duration,
       seeked: effectiveSeeked,
-      hasDrm: hasDrmOnPage()
+      hasDrm: hasDrmOnPage(),
+      audioLanguage: state.audioLanguage || null,
+      audioLanguageLabel: state.audioLanguageLabel || ''
     });
   }
 
@@ -1047,6 +1159,7 @@
     } else {
       sendMediaSync(video, true);
     }
+    refreshAudioLanguageAndSync();
     evaluateCachePlayback(video, true);
   }
 
@@ -1062,6 +1175,7 @@
       if (boundVideo || state.mediaKey) {
         detachVideo();
         resetMediaCacheState();
+        resetAudioLanguageState();
         state.mediaKey = null;
         if (!state.lookaheadViewer) {
           sendRuntimeMessage({
@@ -1070,7 +1184,9 @@
             currentTime: null,
             paused: true,
             playbackRate: 1,
-            duration: null
+            duration: null,
+            audioLanguage: null,
+            audioLanguageLabel: ''
           });
         }
       }
@@ -1081,8 +1197,9 @@
     const mediaKeyChanged = nextMediaKey !== state.mediaKey;
 
     if (boundVideo !== activeVideo) {
-      if (mediaKeyChanged) {
+      if (mediaKeyChanged || urlChanged) {
         resetMediaCacheState();
+        resetAudioLanguageState();
         state.finals = [];
         state.live = null;
         state.lastRenderedSpeakerId = null;
@@ -1095,6 +1212,7 @@
 
     if (urlChanged || mediaKeyChanged) {
       resetMediaCacheState();
+      resetAudioLanguageState();
       state.finals = [];
       state.live = null;
       state.lastRenderedSpeakerId = null;
@@ -1111,6 +1229,7 @@
           );
         }
       }
+      refreshAudioLanguageAndSync();
       scheduleRender();
     } else if (state.lookaheadViewer) {
       applyLookaheadPlaybackControl(activeVideo, false);
@@ -1176,6 +1295,7 @@
     stopDrmKeepalive();
     detachVideo();
     resetMediaCacheState();
+    resetAudioLanguageState();
     state.mediaKey = null;
   }
 
@@ -2156,17 +2276,32 @@
         const hasVideo = Boolean(video);
         const mediaKey = deriveMediaKey(window.location.href, hasVideo);
         const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
-        const mseStatus = await probeMseStatus(250);
+        const duration = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+        const [mseStatus, audioStatus] = await Promise.all([
+          probeMseStatus(250),
+          probeAudioLanguage(200)
+        ]);
         const hasDrm = hasDrmOnPage() || Boolean(mseStatus.encrypted);
+        const audioLanguage = audioStatus.language || (!hasDrm ? mseStatus.audioLanguage : null) || null;
+        const audioLanguageLabel = audioStatus.label || (audioLanguage ? String(audioLanguage) : '');
+        if (audioLanguage) {
+          state.audioLanguage = audioLanguage;
+          state.audioLanguageLabel = audioLanguageLabel;
+          state.audioLanguageSource = audioStatus.sourceName || '';
+          state.audioLanguageTrackId = audioStatus.trackId || '';
+        }
         sendResponse({
           ok: true,
           mediaKey,
           currentTime,
+          duration,
           hasVideo,
           hasDrm,
           mseHookInstalled: Boolean(mseStatus.hookInstalled),
           mseAvailable: Boolean(mseStatus.available) && !hasDrm,
-          mseBufferedCount: mseStatus.bufferedCount || 0
+          mseBufferedCount: mseStatus.bufferedCount || 0,
+          audioLanguage,
+          audioLanguageLabel
         });
       })();
       return true;

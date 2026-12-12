@@ -145,7 +145,7 @@ if [[ "${SKIP_MODEL}" -eq 0 && "${WITH_2B}" -eq 1 && "${DOWNLOADED_2B}" -eq 0 ]]
 fi
 
 if [[ "${SKIP_MODEL}" -eq 0 ]]; then
-  echo "==> Fetching WeSpeaker CAM++ speaker diarization model (~28 MB, Apache-2.0 / CC-BY-4.0)..."
+  echo "==> Fetching neural speaker diarization bundle: Pyannote Segmentation 3.0 + WeSpeaker ResNet34-LM (~31 MB)..."
   python3 "${ROOT_DIR}/scripts/download_diarization.py"
   if [[ -x "${VENDOR_DIR}/cohere-metal/.venv/bin/pip" ]]; then
     if ! "${VENDOR_DIR}/cohere-metal/.venv/bin/python" -c "import onnxruntime" >/dev/null 2>&1; then

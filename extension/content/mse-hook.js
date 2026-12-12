@@ -109,6 +109,28 @@
     return ts > 0 ? ts : null;
   }
 
+  const MDHD_PLACEHOLDER_LANGS = new Set(['und', 'zxx', 'mul', 'mis', 'qaa']);
+
+  function parseMdhdLanguage(bytes, contentStart, boxEnd) {
+    if (contentStart + 4 > boxEnd) return null;
+    const version = bytes[contentStart];
+    const langOffset = version === 1 ? contentStart + 32 : contentStart + 20;
+    if (langOffset + 2 > boxEnd) return null;
+    const packed = (bytes[langOffset] << 8) | bytes[langOffset + 1];
+    const c1 = ((packed >> 10) & 0x1f) + 0x60;
+    const c2 = ((packed >> 5) & 0x1f) + 0x60;
+    const c3 = (packed & 0x1f) + 0x60;
+    if (
+      c1 < 0x61 || c1 > 0x7a ||
+      c2 < 0x61 || c2 > 0x7a ||
+      c3 < 0x61 || c3 > 0x7a
+    ) {
+      return null;
+    }
+    const code = String.fromCharCode(c1, c2, c3);
+    return MDHD_PLACEHOLDER_LANGS.has(code) ? null : code;
+  }
+
   function parseTfdtBaseDecodeTime(bytes, contentStart, boxEnd) {
     if (contentStart + 4 > boxEnd) return null;
     const version = bytes[contentStart];
@@ -127,6 +149,7 @@
       isInit: false,
       isMedia: false,
       hasAudioTrack: false,
+      audioLanguage: null,
       encrypted: false,
       timescale: null,
       timescalesByTrackId: {},
@@ -159,10 +182,13 @@
         }
 
         if (box.type === 'trak') {
-          const trakCtx = { trackId: null, timescale: null };
+          const trakCtx = { trackId: null, timescale: null, isAudio: false, language: null };
           walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1, trakCtx);
           if (trakCtx.trackId != null && trakCtx.timescale != null) {
             result.timescalesByTrackId[trakCtx.trackId] = trakCtx.timescale;
+          }
+          if (trakCtx.isAudio && trakCtx.language && !result.audioLanguage) {
+            result.audioLanguage = trakCtx.language;
           }
         } else if (box.type === 'traf') {
           const trafCtx = { trackId: null, tfdt: null };
@@ -180,6 +206,10 @@
             if (result.timescale === null) result.timescale = ts;
             if (ctx) ctx.timescale = ts;
           }
+          const lang = parseMdhdLanguage(bytes, box.contentStart, box.end);
+          if (lang !== null && ctx) {
+            ctx.language = lang;
+          }
         } else if (box.type === 'tfdt') {
           const dt = parseTfdtBaseDecodeTime(bytes, box.contentStart, box.end);
           if (dt !== null) {
@@ -190,6 +220,7 @@
           const handlerType = readFourCC(bytes, box.contentStart + 8);
           if (handlerType === 'soun') {
             result.hasAudioTrack = true;
+            if (ctx) ctx.isAudio = true;
           }
         } else if (MP4_CONTAINERS.has(box.type)) {
           walk(parseMp4Boxes(bytes, box.contentStart, box.end), depth + 1, ctx);
@@ -201,6 +232,7 @@
           box.contentStart + 28 <= box.end
         ) {
           result.hasAudioTrack = true;
+          if (ctx) ctx.isAudio = true;
           // AudioSampleEntry has 28 bytes of header fields before nested boxes (e.g. sinf)
           walk(parseMp4Boxes(bytes, box.contentStart + 28, box.end), depth + 1, ctx);
         }
@@ -442,6 +474,7 @@
     module.exports = {
       isTrackableMime,
       parseMp4Boxes,
+      parseMdhdLanguage,
       inspectMp4Buffer,
       resolveMp4StartSec,
       readEbmlId,
@@ -469,12 +502,14 @@
     initSegment: null, // Uint8Array
     mimeType: '',
     hasPureAudio: false,
+    audioLanguage: null,
     encrypted: false,
     streaming: false,
     seq: 0,
     ringBuffer: [], // [{ startSec, bytes, initBytes, mimeType, seq }]
     ringBytes: 0
   };
+  window.__rtsubsMseAudioLang = null;
 
   function hasDrmVideo() {
     try {
@@ -494,6 +529,8 @@
     state.initSegment = null;
     state.mimeType = '';
     state.hasPureAudio = false;
+    state.audioLanguage = null;
+    window.__rtsubsMseAudioLang = null;
     state.encrypted = false;
     state.ringBuffer = [];
     state.ringBytes = 0;
@@ -560,6 +597,8 @@
   function recordMediaSegment(meta, mediaBytes, startSec) {
     if (meta.encrypted || state.encrypted || hasDrmVideo()) {
       state.encrypted = true;
+      state.audioLanguage = null;
+      window.__rtsubsMseAudioLang = null;
       state.ringBuffer = [];
       state.ringBytes = 0;
       return;
@@ -670,6 +709,8 @@
           if (hasDrmVideo()) {
             meta.encrypted = true;
             state.encrypted = true;
+            state.audioLanguage = null;
+            window.__rtsubsMseAudioLang = null;
             state.ringBuffer = [];
             state.ringBytes = 0;
           } else {
@@ -685,6 +726,8 @@
             if (info.encrypted) {
               meta.encrypted = true;
               state.encrypted = true;
+              state.audioLanguage = null;
+              window.__rtsubsMseAudioLang = null;
               state.ringBuffer = [];
               state.ringBytes = 0;
             } else {
@@ -710,6 +753,10 @@
                   if (meta.kind === 'audio' || !state.hasPureAudio) {
                     state.initSegment = initSlice;
                     state.mimeType = meta.mimeType;
+                    if (info.audioLanguage) {
+                      state.audioLanguage = info.audioLanguage;
+                      window.__rtsubsMseAudioLang = state.audioLanguage || null;
+                    }
                   }
                 }
               }
@@ -727,6 +774,8 @@
             if (info.encrypted) {
               meta.encrypted = true;
               state.encrypted = true;
+              state.audioLanguage = null;
+              window.__rtsubsMseAudioLang = null;
               state.ringBuffer = [];
               state.ringBytes = 0;
             } else {
@@ -805,6 +854,8 @@
       const drm = state.encrypted || hasDrmVideo();
       if (drm) {
         state.encrypted = true;
+        state.audioLanguage = null;
+        window.__rtsubsMseAudioLang = null;
         state.ringBuffer = [];
         state.ringBytes = 0;
       }
@@ -817,7 +868,8 @@
           available: !drm && Boolean(state.initSegment),
           encrypted: drm,
           bufferedCount: drm ? 0 : state.ringBuffer.length,
-          mimeType: state.mimeType || ''
+          mimeType: state.mimeType || '',
+          audioLanguage: drm ? null : (state.audioLanguage || null)
         },
         '*'
       );
@@ -828,6 +880,8 @@
       checkUrlChange();
       if (state.encrypted || hasDrmVideo()) {
         state.encrypted = true;
+        state.audioLanguage = null;
+        window.__rtsubsMseAudioLang = null;
         state.streaming = false;
         state.ringBuffer = [];
         state.ringBytes = 0;

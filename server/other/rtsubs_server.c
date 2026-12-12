@@ -10,7 +10,8 @@
  *     with LocalAgreement-2 and word-boundary sliding window commits)
  *   - Adaptive 50-frame 20th-percentile noise-floor VAD
  *   - Media timeline sync (mediaSync / seek), cache-skip (muteAsr), and flush
- *   - Local speaker diarization via WeSpeaker CAM++ (with acoustic fallback)
+ *   - Local speaker diarization via Pyannote Segmentation 3.0 + WeSpeaker
+ *     ResNet34-LM (with CAM++ / acoustic fallback)
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -48,12 +49,12 @@
 #define MAX_AUDIO_SAMPLES (35 * SAMPLE_RATE)
 #define VAD_RING_SIZE 50
 #define COMMITTED_TAIL_MAX 6
-#define DIARIZER_MIN_SAMPLES 11200U
-#define LIVE_DIAR_MIN_SAMPLES 12800U       /* 0.80 s at 16 kHz */
-#define LIVE_DIAR_STEP_SAMPLES 9600U       /* 0.60 s throttle between live predictions */
-#define LIVE_DIAR_TAIL_SAMPLES 32000U      /* 2.00 s max active tail window */
-#define LIVE_DIAR_IMMED_MIN_SAMPLES 24000U /* 1.50 s for immediate high-sim switch */
+#define LIVE_DIAR_MIN_SAMPLES 7200U          /* 0.45 s at 16 kHz */
+#define LIVE_DIAR_STEP_SAMPLES 6400U         /* 0.40 s throttle between live predictions */
+#define LIVE_DIAR_TAIL_SAMPLES 32000U        /* 2.00 s max active tail window */
+#define LIVE_DIAR_IMMED_MIN_SAMPLES 24000U   /* 1.50 s for immediate high-sim switch */
 #define LIVE_DIAR_IMMED_SIM 0.58f
+#define LIVE_DIAR_MAX_WINDOW_SAMPLES 160000U /* 10.0 s single Pyannote window at 16 kHz */
 
 /* ---------- Monotonic clock & math helpers ---------- */
 
@@ -1126,6 +1127,7 @@ static void format_health_json(strbuf *sb) {
         sb,
         "{\"ok\":true,\"backend\":\"cohere-asr.c\",\"platform\":\"other\",\"engine\":\"%s\","
         "\"model\":\"cohere-transcribe-2.0-%s\",\"wordTimestamps\":%s,\"diarization\":\"%s\","
+        "\"qualityMode\":\"nano\","
         "\"models\":{\"nano\":%s,\"2bAvailable\":%s,\"2bLoaded\":%s},"
         "\"languages\":[\"auto\",\"ar\",\"de\",\"el\",\"en\",\"es\",\"fr\",\"it\",\"ja\",\"ko\",\"nl\",\"pl\",\"pt\",\"vi\",\"zh\"]}",
         g_asr.backend, g_asr.variant, g_asr.has_timed ? "true" : "false",
@@ -1918,176 +1920,195 @@ static int session_update_live_speaker(ws_session *s) {
     return s->live_speaker_id;
 }
 
-/* Read-only live speaker prediction for non-sliding long passes:
- * Uses debounced session_update_live_speaker() for single-turn windows;
- * for multi-turn windows (gap >= 0.35 s or sentence-end >= 0.85 s), predicts
- * each turn (>= 12800 samples) read-only without mutating centroids. */
+static void init_word_span(rtsubs_word_span *span, const timed_word *word,
+                           double window_start_sec, double max_audio_sec, double rate,
+                           int default_speaker_id) {
+    double rel_start = (word->start - window_start_sec) / rate;
+    double rel_end = (word->end - window_start_sec) / rate;
+    if (rel_start < 0.0) rel_start = 0.0;
+    if (rel_start > max_audio_sec) rel_start = max_audio_sec;
+    if (rel_end < rel_start) rel_end = rel_start;
+    if (rel_end > max_audio_sec) rel_end = max_audio_sec;
+
+    span->start_sec = rel_start;
+    span->end_sec = rel_end;
+    span->flags = is_sentence_boundary(word->text) ? RTSUBS_WORD_FLAG_SENTENCE_END : 0;
+    span->speaker_id = default_speaker_id;
+}
+
+static int preserved_earlier_speaker(const ws_session *s, const timed_word *word,
+                                     size_t idx, int fallback) {
+    if (s->last_long_words.len == 0) return fallback;
+    char *norm = normalize_word_alloc(word->text);
+    int result = fallback;
+    bool matched = false;
+
+    if (idx < s->last_long_words.len) {
+        const timed_word *prev = &s->last_long_words.items[idx];
+        char *pnorm = normalize_word_alloc(prev->text);
+        if (norm && norm[0] != '\0' && pnorm && strcmp(norm, pnorm) == 0) {
+            result = prev->speaker_id;
+            matched = true;
+        } else if (fabs(prev->start - word->start) <= 0.35) {
+            result = prev->speaker_id;
+            matched = true;
+        }
+        free(pnorm);
+    }
+
+    if (!matched) {
+        double best_dist = 0.5;
+        for (size_t j = 0; j < s->last_long_words.len; j++) {
+            const timed_word *prev = &s->last_long_words.items[j];
+            double dist = fabs(prev->start - word->start);
+            if (dist <= best_dist) {
+                if (!norm || norm[0] == '\0') {
+                    best_dist = dist;
+                    result = prev->speaker_id;
+                } else {
+                    char *pnorm = normalize_word_alloc(prev->text);
+                    if (pnorm && strcmp(norm, pnorm) == 0) {
+                        best_dist = dist;
+                        result = prev->speaker_id;
+                    }
+                    free(pnorm);
+                }
+            }
+        }
+    }
+
+    free(norm);
+    return result;
+}
+
+/* Read-only live sub-turn speaker prediction for non-sliding long passes:
+ * Runs rtsubs_diarizer_diarize_words(..., read_only=1) on at most the trailing 10.0 s window
+ * without mutating confirmed speaker clusters, preserving earlier speaker IDs before the slice. */
 static void session_predict_live_speakers(ws_session *s, word_list *words, const float *audio,
                                           size_t audio_len, double window_start_sec) {
     if (!words || words->len == 0) return;
-    if (!s->diarizer_session || !audio || audio_len == 0) {
+    if (!s->diarizer_session) {
         stamp_words_speaker(words, 0);
+        return;
+    }
+    if (!audio || audio_len < LIVE_DIAR_MIN_SAMPLES) {
+        stamp_words_speaker(words, s->live_speaker_id);
         return;
     }
 
     double rate = s->media_playback_rate > 0.0 ? s->media_playback_rate : 1.0;
+    if (rate < 0.25) rate = 0.25;
 
-    size_t first_turn_end = 1;
-    while (first_turn_end < words->len) {
-        double gap_sec =
-            (words->items[first_turn_end].start - words->items[first_turn_end - 1].end) / rate;
-        double turn_dur_sec =
-            (words->items[first_turn_end - 1].end - words->items[0].start) / rate;
-        if (gap_sec >= 0.35 ||
-            (is_sentence_boundary(words->items[first_turn_end - 1].text) &&
-             turn_dur_sec >= 0.85)) {
-            break;
-        }
-        first_turn_end++;
-    }
+    bool sliced = audio_len > LIVE_DIAR_MAX_WINDOW_SAMPLES;
+    size_t tail_start = sliced ? (audio_len - LIVE_DIAR_MAX_WINDOW_SAMPLES) : 0;
+    size_t tail_len = audio_len - tail_start;
+    double tail_start_sec =
+        window_start_sec + ((double)tail_start / (double)SAMPLE_RATE) * rate;
+    double tail_audio_sec = (double)tail_len / (double)SAMPLE_RATE;
 
-    if (first_turn_end >= words->len) {
-        int spk = session_update_live_speaker(s);
-        stamp_words_speaker(words, spk);
+    rtsubs_word_span *spans = malloc(words->len * sizeof(*spans));
+    size_t *tail_indices = malloc(words->len * sizeof(*tail_indices));
+    if (!spans || !tail_indices) {
+        free(spans);
+        free(tail_indices);
+        stamp_words_speaker(words, s->live_speaker_id);
         return;
     }
 
-    double max_audio_sec = (double)audio_len / (double)SAMPLE_RATE;
-    int current_spk = s->last_speaker_id;
-    bool any_predicted = false;
-    float last_sim = 0.0f;
+    size_t num_tail = 0;
+    int prev_prefix_spk = s->last_speaker_id;
+    for (size_t i = 0; i < words->len; i++) {
+        if (sliced && words->items[i].end <= tail_start_sec) {
+            int spk = preserved_earlier_speaker(s, &words->items[i], i, prev_prefix_spk);
+            prev_prefix_spk = spk;
+            words->items[i].speaker_id = spk;
+        } else {
+            init_word_span(&spans[num_tail], &words->items[i], tail_start_sec,
+                           tail_audio_sec, rate, s->last_speaker_id);
+            tail_indices[num_tail] = i;
+            words->items[i].speaker_id = s->last_speaker_id;
+            num_tail++;
+        }
+    }
 
-    size_t turn_start = 0;
-    while (turn_start < words->len) {
-        size_t turn_end = (turn_start == 0) ? first_turn_end : turn_start + 1;
-        if (turn_start > 0) {
-            while (turn_end < words->len) {
-                double gap_sec =
-                    (words->items[turn_end].start - words->items[turn_end - 1].end) / rate;
-                double turn_dur_sec =
-                    (words->items[turn_end - 1].end - words->items[turn_start].start) / rate;
-                if (gap_sec >= 0.35 ||
-                    (is_sentence_boundary(words->items[turn_end - 1].text) &&
-                     turn_dur_sec >= 0.85)) {
-                    break;
-                }
-                turn_end++;
+    float sim = 0.0f;
+    if (num_tail > 0) {
+        int rc = rtsubs_diarizer_diarize_words(s->diarizer_session, audio + tail_start, tail_len,
+                                               spans, num_tail, 1, &sim);
+        if (rc == 0) {
+            for (size_t k = 0; k < num_tail; k++) {
+                words->items[tail_indices[k]].speaker_id = spans[k].speaker_id;
             }
         }
-
-        double t0_sec = (words->items[turn_start].start - window_start_sec) / rate;
-        double t1_sec = (words->items[turn_end - 1].end - window_start_sec) / rate;
-        if (t0_sec < 0.0) t0_sec = 0.0;
-        if (t0_sec > max_audio_sec) t0_sec = max_audio_sec;
-        if (t1_sec < t0_sec) t1_sec = t0_sec;
-        if (t1_sec > max_audio_sec) t1_sec = max_audio_sec;
-
-        size_t s0 = (size_t)llround(t0_sec * (double)SAMPLE_RATE);
-        size_t s1 = (size_t)llround(t1_sec * (double)SAMPLE_RATE);
-        if (s0 > audio_len) s0 = audio_len;
-        if (s1 > audio_len) s1 = audio_len;
-        if (s1 < s0) s1 = s0;
-
-        size_t slice_len = s1 - s0;
-        if (slice_len >= LIVE_DIAR_MIN_SAMPLES) {
-            float sim = 0.0f;
-            current_spk = rtsubs_diarizer_predict(s->diarizer_session, audio + s0, slice_len,
-                                                  current_spk, &sim);
-            last_sim = sim;
-            any_predicted = true;
-        }
-
-        for (size_t i = turn_start; i < turn_end; i++) {
-            words->items[i].speaker_id = current_spk;
-        }
-
-        turn_start = turn_end;
     }
 
-    if (!any_predicted) {
-        int spk = session_update_live_speaker(s);
-        stamp_words_speaker(words, spk);
-        return;
-    }
+    free(spans);
+    free(tail_indices);
 
     int prev_spk = s->live_speaker_id;
-    s->live_speaker_id = current_spk;
+    s->live_speaker_id = words->items[words->len - 1].speaker_id;
     s->pending_live_speaker_id = -1;
     s->pending_live_speaker_votes = 0;
     s->last_live_diar_samples = audio_len;
     if (g_asr.verbose && s->live_speaker_id != prev_spk) {
         fprintf(stderr,
-                "[rtsubs-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs (multi-turn)\n",
-                s->utterance_id, prev_spk, s->live_speaker_id, (double)last_sim, max_audio_sec);
+                "[rtsubs-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs\n",
+                s->utterance_id, prev_spk, s->live_speaker_id, (double)sim,
+                (double)audio_len / (double)SAMPLE_RATE);
     }
 }
 
 /* Finalized-review-only speaker diarization:
- * Partition timed words into acoustic turns (gap >= 0.35 s or sentence-ending .?! after >= 0.85 s),
- * slice matching audio from the active buffer, identify speakers for turns >= 11200 samples (0.70 s),
- * and stamp per-word speaker_id while updating s->last_speaker_id for subsequent live/fast words. */
+ * Delegates timed words to rtsubs_diarizer_diarize_words(..., read_only=0) for hybrid
+ * Pyannote Segmentation 3.0 + WeSpeaker clean-frame sub-turn clustering, stamps per-word
+ * speaker_id, and updates s->last_speaker_id for subsequent live/fast words. */
 static void session_assign_speakers(ws_session *s, word_list *words, const float *audio,
                                     size_t audio_len, double window_start_sec,
                                     float *out_sim, bool *out_has_sim) {
     if (out_sim) *out_sim = 0.0f;
     if (out_has_sim) *out_has_sim = false;
     if (!words || words->len == 0) return;
-    if (!s->diarizer_session || !audio || audio_len == 0) {
+    if (!s->diarizer_session) {
         stamp_words_speaker(words, 0);
         s->last_speaker_id = 0;
         return;
     }
-
-    double rate = s->media_playback_rate > 0.0 ? s->media_playback_rate : 1.0;
-    double max_audio_sec = (double)audio_len / (double)SAMPLE_RATE;
-    int current_spk = s->last_speaker_id;
-
-    size_t turn_start = 0;
-    while (turn_start < words->len) {
-        size_t turn_end = turn_start + 1;
-        while (turn_end < words->len) {
-            double gap_sec =
-                (words->items[turn_end].start - words->items[turn_end - 1].end) / rate;
-            double turn_dur_sec =
-                (words->items[turn_end - 1].end - words->items[turn_start].start) / rate;
-            if (gap_sec >= 0.35 ||
-                (is_sentence_boundary(words->items[turn_end - 1].text) && turn_dur_sec >= 0.85)) {
-                break;
-            }
-            turn_end++;
-        }
-
-        double t0_sec = (words->items[turn_start].start - window_start_sec) / rate;
-        double t1_sec = (words->items[turn_end - 1].end - window_start_sec) / rate;
-        if (t0_sec < 0.0) t0_sec = 0.0;
-        if (t0_sec > max_audio_sec) t0_sec = max_audio_sec;
-        if (t1_sec < t0_sec) t1_sec = t0_sec;
-        if (t1_sec > max_audio_sec) t1_sec = max_audio_sec;
-
-        size_t s0 = (size_t)llround(t0_sec * (double)SAMPLE_RATE);
-        size_t s1 = (size_t)llround(t1_sec * (double)SAMPLE_RATE);
-        if (s0 > audio_len) s0 = audio_len;
-        if (s1 > audio_len) s1 = audio_len;
-        if (s1 < s0) s1 = s0;
-
-        size_t slice_len = s1 - s0;
-        if (slice_len >= DIARIZER_MIN_SAMPLES) {
-            float sim = 0.0f;
-            current_spk =
-                rtsubs_diarizer_identify(s->diarizer_session, audio + s0, slice_len, &sim);
-            s->last_speaker_id = current_spk;
-            if (out_sim) *out_sim = sim;
-            if (out_has_sim) *out_has_sim = true;
-        }
-
-        for (size_t i = turn_start; i < turn_end; i++) {
-            words->items[i].speaker_id = current_spk;
-        }
-
-        turn_start = turn_end;
+    if (!audio || audio_len == 0) {
+        stamp_words_speaker(words, s->last_speaker_id);
+        return;
     }
 
-    s->last_speaker_id = words->items[words->len - 1].speaker_id;
+    double rate = s->media_playback_rate > 0.0 ? s->media_playback_rate : 1.0;
+    if (rate < 0.25) rate = 0.25;
+    double audio_sec = (double)audio_len / (double)SAMPLE_RATE;
+
+    rtsubs_word_span *spans = malloc(words->len * sizeof(*spans));
+    if (!spans) {
+        stamp_words_speaker(words, s->last_speaker_id);
+        return;
+    }
+
+    for (size_t i = 0; i < words->len; i++) {
+        init_word_span(&spans[i], &words->items[i], window_start_sec,
+                       audio_sec, rate, s->last_speaker_id);
+    }
+
+    float sim = 0.0f;
+    int rc = rtsubs_diarizer_diarize_words(s->diarizer_session, audio, audio_len,
+                                           spans, words->len, 0, &sim);
+    if (rc == 0) {
+        for (size_t i = 0; i < words->len; i++) {
+            words->items[i].speaker_id = spans[i].speaker_id;
+        }
+        s->last_speaker_id = words->items[words->len - 1].speaker_id;
+        session_sync_live_speaker(s);
+        if (out_sim) *out_sim = sim;
+        if (out_has_sim) *out_has_sim = true;
+    } else {
+        stamp_words_speaker(words, s->last_speaker_id);
+    }
+
+    free(spans);
 }
 
 /* ---------- Subtitle JSON emitter ---------- */
@@ -3419,20 +3440,23 @@ static void print_usage(const char *prog) {
         "Usage:\n"
         "  %s -d MODEL_DIR [--model-2b PATH] [--nano-only] [--preload-2b]\n"
         "     [--host 127.0.0.1] [--port 8765] [-t THREADS]\n"
-        "     [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization] [-v|--verbose]\n\n"
+        "     [--diarizer-model PATH] [--diarizer-seg-model PATH] [--ort-lib PATH]\n"
+        "     [--no-segmentation] [--no-diarization] [-v|--verbose]\n\n"
         "Options:\n"
-        "  -d, --model-dir PATH   Path to primary Cohere Transcribe 2.0 model directory (required)\n"
-        "  --model-2b PATH        Path to Cohere Transcribe 2.0 2B directory for hybrid/2b modes\n"
-        "                         (fallback: $COHERE_2B_DIR or models/cohere-transcribe-2.0)\n"
-        "  --nano-only            Disable optional 2B model even if present on disk\n"
-        "  --preload-2b           Load the 2B model at startup instead of lazily on first switch\n"
-        "  --host IP              Bind IPv4 address (default: 127.0.0.1)\n"
-        "  --port PORT            TCP port (default: 8765)\n"
-        "  -t, --threads N        CPU worker threads for OpenBLAS backend (default: 8)\n"
-        "  --diarizer-model PATH  Path to WeSpeaker CAM++ .onnx model (default: auto-discover)\n"
-        "  --ort-lib PATH         Path to libonnxruntime shared library (default: auto-discover)\n"
-        "  --no-diarization       Disable local speaker diarization\n"
-        "  -v, --verbose          Enable verbose ASR/diarizer/filter diagnostics (or RTSUBS_VERBOSE=1)\n",
+        "  -d, --model-dir PATH       Path to primary Cohere Transcribe 2.0 model directory (required)\n"
+        "  --model-2b PATH            Path to Cohere Transcribe 2.0 2B directory for hybrid/2b modes\n"
+        "                             (fallback: $COHERE_2B_DIR or models/cohere-transcribe-2.0)\n"
+        "  --nano-only                Disable optional 2B model even if present on disk\n"
+        "  --preload-2b               Load the 2B model at startup instead of lazily on first switch\n"
+        "  --host IP                  Bind IPv4 address (default: 127.0.0.1)\n"
+        "  --port PORT                TCP port (default: 8765)\n"
+        "  -t, --threads N            CPU worker threads for OpenBLAS backend (default: 8)\n"
+        "  --diarizer-model PATH      Path to WeSpeaker .onnx embedding model (default: auto-discover)\n"
+        "  --diarizer-seg-model PATH  Path to Pyannote Segmentation 3.0 .onnx model (default: auto-discover)\n"
+        "  --ort-lib PATH             Path to libonnxruntime shared library (default: auto-discover)\n"
+        "  --no-segmentation          Disable Pyannote Segmentation 3.0 (embedding-only mode)\n"
+        "  --no-diarization           Disable local speaker diarization\n"
+        "  -v, --verbose              Enable verbose ASR/diarizer/filter diagnostics (or RTSUBS_VERBOSE=1)\n",
         prog
     );
 }
@@ -3442,7 +3466,9 @@ int main(int argc, char **argv) {
     const char *model_2b_arg = NULL;
     const char *host = "127.0.0.1";
     const char *diarizer_model = NULL;
+    const char *diarizer_seg_model = NULL;
     const char *ort_lib = NULL;
+    bool disable_segmentation = false;
     bool disable_diarization = false;
     bool nano_only = false;
     bool preload_2b = false;
@@ -3476,8 +3502,12 @@ int main(int argc, char **argv) {
             threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--diarizer-model") == 0 && i + 1 < argc) {
             diarizer_model = argv[++i];
+        } else if (strcmp(argv[i], "--diarizer-seg-model") == 0 && i + 1 < argc) {
+            diarizer_seg_model = argv[++i];
         } else if (strcmp(argv[i], "--ort-lib") == 0 && i + 1 < argc) {
             ort_lib = argv[++i];
+        } else if (strcmp(argv[i], "--no-segmentation") == 0) {
+            disable_segmentation = true;
         } else if (strcmp(argv[i], "--no-diarization") == 0) {
             disable_diarization = true;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -3574,7 +3604,13 @@ int main(int argc, char **argv) {
     }
 
     if (!disable_diarization) {
-        g_asr.diarizer = rtsubs_diarizer_create(diarizer_model, ort_lib);
+        rtsubs_diarizer_config dcfg;
+        memset(&dcfg, 0, sizeof(dcfg));
+        dcfg.embedding_model_path = diarizer_model;
+        dcfg.seg_model_path = diarizer_seg_model;
+        dcfg.ort_lib_path = ort_lib;
+        dcfg.disable_segmentation = disable_segmentation ? 1 : 0;
+        g_asr.diarizer = rtsubs_diarizer_create_ex(&dcfg);
         g_asr.diarization_backend =
             g_asr.diarizer ? rtsubs_diarizer_backend(g_asr.diarizer) : "disabled";
     } else {

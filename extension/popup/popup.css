@@ -172,10 +172,54 @@
     padding-inline: 7px;
   }
 
+  .tab-bar {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    padding: 4px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+
+  .tab-btn {
+    min-block-size: 30px;
+    padding-block: 4px;
+    padding-inline: 6px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .tab-btn:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+
+  .tab-btn[aria-selected="true"] {
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+
   .main {
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .tab-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .tab-panel[hidden] {
+    display: none;
   }
 
   .card {
@@ -219,54 +263,10 @@
     cursor: wait;
   }
 
-  .primary-btn.is-stop {
+  .primary-btn.is-stop,
+  .primary-btn.is-offline {
     background: var(--danger);
     color: #ffffff;
-  }
-
-  .lookahead-box {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 6px 9px;
-    border-radius: 9px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-  }
-
-  .lookahead-toggle {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-block-size: 28px;
-    color: var(--text);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .lookahead-toggle input[type="checkbox"] {
-    flex: none;
-    inline-size: 1.2em;
-    aspect-ratio: 1;
-    margin: 0;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-
-  .lookahead-toggle input[type="checkbox"]:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  .lookahead-note {
-    font-size: 11px;
-    line-height: 1.4;
-    padding: 6px 8px;
-    border-radius: 7px;
-    background: var(--warn-bg);
-    color: var(--warn);
-    border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
   }
 
   .drm-export-note {
@@ -359,6 +359,14 @@
   .settings-grid > .section-title,
   .field-full {
     grid-column: 1 / -1;
+  }
+
+  .settings-compact {
+    gap: 8px 10px;
+  }
+
+  .settings-compact .field .checkbox-field {
+    min-block-size: 28px;
   }
 
   .field {
@@ -559,14 +567,15 @@
     font-style: italic;
   }
 
-  .footer {
+  .server-meta {
     font-size: 11px;
     color: var(--muted);
-    text-align: center;
+    word-break: break-word;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .primary-btn,
+    .tab-btn,
     .card > .secondary-btn,
     .meter-fill {
       transition: none;

@@ -30,13 +30,13 @@ const SRT_SPEAKER_SWITCH_DASH_SEC = 2.0;
 
 const els = {
   serverPill: document.getElementById('server-pill'),
+  tabs: Array.from(document.querySelectorAll('[role="tab"]')),
+  tabPanels: Array.from(document.querySelectorAll('[role="tabpanel"]')),
   toggleBtn: document.getElementById('toggle-btn'),
-  bufferSubsBtn: document.getElementById('buffer-subs-btn'),
+  enableBufferBtn: document.getElementById('enable-buffer-btn'),
+  lookaheadBtn: document.getElementById('lookahead-btn'),
   resyncLeadBtn: document.getElementById('resync-lead-btn'),
   cachePlayBtn: document.getElementById('cache-play-btn'),
-  lookaheadBox: document.getElementById('lookahead-box'),
-  lookaheadToggle: document.getElementById('lookahead-toggle'),
-  lookaheadNote: document.getElementById('lookahead-note'),
   liveMeterRow: document.getElementById('live-meter-row'),
   meterFill: document.getElementById('meter-fill'),
   latencyChip: document.getElementById('latency-chip'),
@@ -53,6 +53,8 @@ const els = {
   linesSelect: document.getElementById('lines-select'),
   fontRange: document.getElementById('font-range'),
   fontValue: document.getElementById('font-value'),
+  opacityRange: document.getElementById('opacity-range'),
+  opacityValue: document.getElementById('opacity-value'),
   scriptFilterToggle: document.getElementById('script-filter-toggle'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
@@ -72,6 +74,7 @@ let currentState = {
   settings: null,
   session: null,
   serverHealth: null,
+  serverStatus: 'checking', // 'checking' | 'online' | 'offline'
   probedTab: {
     tabId: null,
     tabTitle: '',
@@ -79,8 +82,13 @@ let currentState = {
     originPattern: null,
     hasHostPermission: false,
     mediaKey: null,
+    duration: null,
     cachedCueCount: 0,
+    coveredRanges: [],
+    allImportedSrt: false,
     language: null,
+    audioLanguage: null,
+    audioLanguageLabel: '',
     sessionOnly: false,
     hasDrm: false,
     mseHookInstalled: false,
@@ -88,6 +96,92 @@ let currentState = {
     mseBufferedCount: 0
   }
 };
+
+function isWholeVideoCached(probed) {
+  if (!probed || !probed.mediaKey || !(probed.cachedCueCount > 0)) return false;
+  if (probed.allImportedSrt) return true;
+  if (
+    Number.isFinite(probed.duration) &&
+    probed.duration > 0 &&
+    Array.isArray(probed.coveredRanges) &&
+    probed.coveredRanges.length > 0
+  ) {
+    let coveredSec = 0;
+    let maxEnd = 0;
+    for (let i = 0; i < probed.coveredRanges.length; i += 1) {
+      const pair = probed.coveredRanges[i];
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const start = Math.max(0, Math.min(probed.duration, Number(pair[0])));
+      const end = Math.max(start, Math.min(probed.duration, Number(pair[1])));
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      coveredSec += end - start;
+      if (end > maxEnd) maxEnd = end;
+    }
+    return (
+      (coveredSec >= Math.max(0, probed.duration - 12) || coveredSec / probed.duration >= 0.92) &&
+      maxEnd >= probed.duration - 15
+    );
+  }
+  return false;
+}
+
+function isNetflixUrl(urlString) {
+  if (!urlString) return false;
+  try {
+    const host = new URL(urlString).hostname.toLowerCase().replace(/^www\./, '');
+    return host === 'netflix.com' || host.endsWith('.netflix.com');
+  } catch {
+    return false;
+  }
+}
+
+function isNetflixContext() {
+  const session = currentState.session;
+  const probed = currentState.probedTab;
+  const isNetflixKey = (key) => typeof key === 'string' && key.toLowerCase().startsWith('netflix:');
+  return Boolean(
+    isNetflixUrl(probed?.url) ||
+    isNetflixKey(probed?.mediaKey) ||
+    isNetflixKey(session?.activeMediaKey) ||
+    isNetflixUrl(session?.lookaheadUrl)
+  );
+}
+
+function setActiveTab(tabId, moveFocus = false) {
+  for (const tab of els.tabs) {
+    const selected = tab.id === tabId;
+    tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+    tab.tabIndex = selected ? 0 : -1;
+    if (selected && moveFocus) {
+      tab.focus();
+    }
+  }
+  const activeTab = els.tabs.find((t) => t.id === tabId);
+  const panelId = activeTab?.getAttribute('aria-controls');
+  for (const panel of els.tabPanels) {
+    panel.hidden = panel.id !== panelId;
+  }
+}
+
+function initTabs() {
+  for (let i = 0; i < els.tabs.length; i += 1) {
+    const tab = els.tabs[i];
+    tab.addEventListener('click', () => {
+      setActiveTab(tab.id, false);
+    });
+    tab.addEventListener('keydown', (event) => {
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (i + 1) % els.tabs.length;
+      else if (event.key === 'ArrowLeft') nextIdx = (i - 1 + els.tabs.length) % els.tabs.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = els.tabs.length - 1;
+      if (nextIdx >= 0) {
+        event.preventDefault();
+        setActiveTab(els.tabs[nextIdx].id, true);
+      }
+    });
+  }
+}
 
 function isCurrentContextDrm() {
   const session = currentState.session;
@@ -253,6 +347,19 @@ function deriveMediaKeyFromUrl(urlString) {
   return `web:${url.hostname}${pathname}`;
 }
 
+async function injectAudioLangProbe(tabId) {
+  if (tabId == null) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      files: ['content/audio-lang-probe.js']
+    });
+  } catch {
+    // Ignore MAIN-world probe injection errors
+  }
+}
+
 async function probeTabMediaInfo(tabId) {
   if (tabId == null) return null;
   try {
@@ -274,8 +381,13 @@ async function probeActiveTabCache() {
         originPattern: null,
         hasHostPermission: false,
         mediaKey: null,
+        duration: null,
         cachedCueCount: 0,
+        coveredRanges: [],
+        allImportedSrt: false,
         language: null,
+        audioLanguage: null,
+        audioLanguageLabel: '',
         sessionOnly: false,
         hasDrm: false,
         mseHookInstalled: false,
@@ -296,9 +408,13 @@ async function probeActiveTabCache() {
       }
     }
 
+    if (hasHostPermission || isYoutubeUrl(tab.url)) {
+      await injectAudioLangProbe(tab.id);
+    }
     let mediaInfo = await probeTabMediaInfo(tab.id);
     if (!mediaInfo && (hasHostPermission || isYoutubeUrl(tab.url))) {
       try {
+        await injectAudioLangProbe(tab.id);
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           files: ['content/overlay.js']
@@ -310,9 +426,14 @@ async function probeActiveTabCache() {
     }
     const mediaKey = mediaInfo?.mediaKey || deriveMediaKeyFromUrl(tab.url);
     const language = currentState.settings?.language || 'auto';
+    const isAutoSetting = language.toLowerCase() === 'auto';
+    const audioLanguage = mediaInfo?.audioLanguage || null;
+    const audioLanguageLabel = mediaInfo?.audioLanguageLabel || '';
     const tabIsDrm = Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey));
 
     let cachedCueCount = 0;
+    let coveredRanges = [];
+    let allImportedSrt = false;
     let resolvedLang = language;
     let sessionOnly = tabIsDrm;
     if (mediaKey) {
@@ -321,11 +442,14 @@ async function probeActiveTabCache() {
         tabId: tab.id,
         mediaKey,
         language,
+        ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {}),
         url: tab.url || '',
         isDrm: tabIsDrm
       });
       if (resp?.ok) {
         cachedCueCount = Number.isFinite(resp.cueCount) ? resp.cueCount : 0;
+        coveredRanges = Array.isArray(resp.coveredRanges) ? resp.coveredRanges : [];
+        allImportedSrt = Boolean(resp.allImportedSrt);
         resolvedLang = resp.language || language;
         sessionOnly = Boolean(resp.sessionOnly || tabIsDrm);
       }
@@ -338,8 +462,13 @@ async function probeActiveTabCache() {
       originPattern,
       hasHostPermission,
       mediaKey,
+      duration: Number.isFinite(mediaInfo?.duration) && mediaInfo.duration > 0 ? mediaInfo.duration : null,
       cachedCueCount,
+      coveredRanges,
+      allImportedSrt,
       language: resolvedLang,
+      audioLanguage,
+      audioLanguageLabel,
       sessionOnly,
       hasDrm: tabIsDrm,
       mseHookInstalled: Boolean(mediaInfo?.mseHookInstalled),
@@ -404,38 +533,46 @@ function renderBackendMeta() {
   els.backendMeta.textContent = metaParts.join(' · ');
 }
 
+const QUALITY_MODE_DESCRIPTIONS = {
+  hybrid: 'Uses 2B for buffered & final subs; Nano for instant live preview.',
+  nano: 'Uses Nano everywhere — lowest GPU load and fastest response.',
+  '2b': 'Uses 2B for live words too (slower live updates; same as Balanced when buffering).'
+};
+
 function syncQualityAvailability() {
   const models = getActiveModels();
   const savedMode = normalizeQualityMode(currentState.settings?.qualityMode);
   const hybridOption = els.qualitySelect.querySelector('option[value="hybrid"]');
   const twoBOption = els.qualitySelect.querySelector('option[value="2b"]');
 
+  let effectiveMode = savedMode;
+  let suffix = '';
+
   if (!models) {
     if (hybridOption) hybridOption.disabled = false;
     if (twoBOption) twoBOption.disabled = false;
-    els.qualitySelect.value = savedMode;
-    els.qualityHint.textContent = '';
-    return;
-  }
-
-  const has2b = Boolean(models['2bAvailable']);
-  const loaded2b = Boolean(models['2bLoaded']);
-
-  if (hybridOption) hybridOption.disabled = !has2b;
-  if (twoBOption) twoBOption.disabled = !has2b;
-
-  if (!has2b) {
-    els.qualitySelect.value = savedMode === 'hybrid' || savedMode === '2b' ? 'nano' : savedMode;
-    els.qualityHint.textContent = 'Run ./setup.sh --with-2b to enable Cohere 2B.';
   } else {
-    els.qualitySelect.value = savedMode;
-    els.qualityHint.textContent = loaded2b
-      ? 'Cohere 2B loaded on GPU.'
-      : 'Cohere 2B available (loads on demand).';
+    const has2b = Boolean(models['2bAvailable']);
+    const loaded2b = Boolean(models['2bLoaded']);
+
+    if (hybridOption) hybridOption.disabled = !has2b;
+    if (twoBOption) twoBOption.disabled = !has2b;
+
+    if (!has2b) {
+      effectiveMode = savedMode === 'hybrid' || savedMode === '2b' ? 'nano' : savedMode;
+      suffix = ' Run ./setup.sh --with-2b to enable 2B.';
+    } else {
+      suffix = loaded2b ? ' (2B loaded on GPU)' : ' (2B loads on demand)';
+    }
   }
+
+  els.qualitySelect.value = effectiveMode;
+  const baseDesc = QUALITY_MODE_DESCRIPTIONS[effectiveMode] || QUALITY_MODE_DESCRIPTIONS.nano;
+  els.qualityHint.textContent = `${baseDesc}${suffix}`;
 }
 
 async function checkServerHealth(serverUrl) {
+  currentState.serverStatus = 'checking';
   els.serverPill.textContent = 'Checking...';
   els.serverPill.className = 'pill pill-checking';
 
@@ -446,6 +583,7 @@ async function checkServerHealth(serverUrl) {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     currentState.serverHealth = data;
+    currentState.serverStatus = 'online';
 
     const backendName = data.backend || 'cohere';
     const engineName = data.engine ? ` (${data.engine})` : '';
@@ -453,13 +591,16 @@ async function checkServerHealth(serverUrl) {
     els.serverPill.className = 'pill pill-ok';
     renderBackendMeta();
     syncQualityAvailability();
+    renderSession();
     return true;
   } catch {
     currentState.serverHealth = null;
+    currentState.serverStatus = 'offline';
     els.serverPill.textContent = 'Server offline';
     els.serverPill.className = 'pill pill-error';
     els.backendMeta.textContent = 'Run ./start-server.sh (Mac: cohere-metal · Other: cohere-asr.c)';
     syncQualityAvailability();
+    renderSession();
     return false;
   } finally {
     clearTimeout(timer);
@@ -476,63 +617,95 @@ function renderSession() {
   const isMsePreload = isCapturing && session.captureMode === 'mse-preload';
   const isBufferSubs = isCapturing && session.captureMode === 'buffer-subs';
   const isBusy = session.captureState === 'starting' || session.captureState === 'stopping';
-  const lookaheadSelected = Boolean(els.lookaheadToggle.checked);
   const probed = currentState.probedTab;
   const drmContext = isCurrentContextDrm();
+  const serverOffline = currentState.serverStatus === 'offline';
+  const wholeCached = isWholeVideoCached(probed);
+  const showServerOff = !isCapturing && !isBusy && serverOffline && !wholeCached;
+  const showOfflinePlayPrimary = !isCapturing && !isBusy && serverOffline && wholeCached;
+  const canUseMseBuffer = !drmContext && Boolean(probed.mseAvailable);
+  const canShowDrmLookahead = !isCapturing && !isBusy && !serverOffline && drmContext && !isNetflixContext();
+  const needsSiteBufferGrant =
+    !isCapturing &&
+    !isBusy &&
+    !serverOffline &&
+    !drmContext &&
+    !probed.mseAvailable &&
+    Boolean(probed.originPattern) &&
+    !probed.hasHostPermission &&
+    !isYoutubeUrl(probed.url);
+  const needsSiteBufferReload =
+    !isCapturing &&
+    !isBusy &&
+    !serverOffline &&
+    !drmContext &&
+    !probed.mseAvailable &&
+    Boolean(probed.originPattern) &&
+    probed.hasHostPermission &&
+    !probed.mseHookInstalled;
 
   els.toggleBtn.disabled = isBusy;
   els.toggleBtn.classList.toggle('is-stop', isCapturing);
+  els.toggleBtn.classList.toggle('is-offline', showServerOff);
   if (session.captureState === 'starting') {
     els.toggleBtn.textContent =
       session.captureMode === 'buffer-subs'
         ? 'Starting Buffer...'
         : session.captureMode === 'mse-preload'
-          ? 'Starting Pre-load...'
+          ? 'Starting Buffer...'
           : session.captureMode === 'lookahead'
             ? 'Starting Lookahead...'
             : 'Starting...';
+    els.toggleBtn.title = '';
   } else if (session.captureState === 'stopping') {
     els.toggleBtn.textContent = 'Stopping...';
+    els.toggleBtn.title = '';
   } else if (isCacheOnly) {
     els.toggleBtn.textContent = 'Stop Cached Subtitles';
+    els.toggleBtn.title = '';
   } else if (isBufferSubs) {
-    els.toggleBtn.textContent = 'Stop Buffering Subtitles';
+    els.toggleBtn.textContent = 'Stop Buffering';
+    els.toggleBtn.title = '';
   } else if (isMsePreload) {
-    els.toggleBtn.textContent = 'Stop Pre-loaded Subtitles';
+    els.toggleBtn.textContent = 'Stop Buffer Transcribe';
+    els.toggleBtn.title = '';
   } else if (isLookahead) {
-    els.toggleBtn.textContent = 'Stop Studio Lookahead';
+    els.toggleBtn.textContent = 'Stop Lookahead';
+    els.toggleBtn.title = '';
   } else if (isCapturing) {
-    els.toggleBtn.textContent = 'Stop Live Subtitles';
+    els.toggleBtn.textContent = 'Stop Live Transcribe';
+    els.toggleBtn.title = '';
+  } else if (showServerOff) {
+    els.toggleBtn.textContent = 'Server off';
+    els.toggleBtn.title = 'Start the local ASR server (./start-server.sh) — click to re-check';
+  } else if (showOfflinePlayPrimary) {
+    els.toggleBtn.textContent = 'Play Cached Subtitles';
+    els.toggleBtn.title = '';
   } else {
-    els.toggleBtn.textContent = lookaheadSelected
-      ? (probed.mseAvailable ? 'Start Pre-loaded Subtitles' : 'Start Studio Lookahead')
-      : 'Start Live Subtitles';
+    els.toggleBtn.textContent = canUseMseBuffer ? 'Buffer Transcribe' : 'Live Transcribe';
+    els.toggleBtn.title = '';
   }
 
-  els.bufferSubsBtn.hidden = isCapturing || isBusy;
-  els.bufferSubsBtn.disabled = isBusy;
+  els.lookaheadBtn.hidden = !canShowDrmLookahead;
+  els.lookaheadBtn.disabled = isBusy;
+
+  els.enableBufferBtn.hidden = !(needsSiteBufferGrant || needsSiteBufferReload);
+  els.enableBufferBtn.disabled = isBusy;
+  if (needsSiteBufferGrant) {
+    els.enableBufferBtn.textContent = 'Enable Buffer for this site';
+    els.enableBufferBtn.title = 'Grant site access so RTSubs can pre-load unencrypted audio in 1 tab';
+  } else if (needsSiteBufferReload) {
+    els.enableBufferBtn.textContent = 'Reload tab for Buffer Transcribe';
+    els.enableBufferBtn.title = 'Reload this tab once so the single-tab audio buffer hook attaches before playback';
+  } else {
+    els.enableBufferBtn.title = '';
+  }
 
   els.resyncLeadBtn.hidden = !isLookahead;
   els.resyncLeadBtn.disabled = isBusy;
 
-  els.lookaheadToggle.disabled = isCapturing || isBusy;
-  els.lookaheadNote.hidden = !(isLookahead || isMsePreload || lookaheadSelected);
-  if (isMsePreload || (!isLookahead && probed.mseAvailable)) {
-    els.lookaheadNote.textContent =
-      'Non-DRM audio buffer detected — pre-loads clean long chunks in a single tab (no 2nd tab, no warm-up wait).';
-  } else if (!isLookahead && !drmContext && probed.hasHostPermission && !probed.mseHookInstalled) {
-    els.lookaheadNote.textContent =
-      'Single-tab audio pre-loading is registered for this non-DRM site — reload this tab once so the buffer hook attaches (or click Start now for 2-tab Lookahead).';
-  } else if (!isLookahead && !drmContext && !probed.hasHostPermission) {
-    els.lookaheadNote.textContent =
-      'Click Start to grant site access (enables single-tab audio pre-loading on future loads of this non-DRM site, or 2-tab Lookahead immediately).';
-  } else {
-    els.lookaheadNote.textContent =
-      'Turns this tab into a muted 3× service tab (2× fallback, 12×12 video behind a white cover) and opens a viewer tab (~3.5 s warm-up for a 10 s buffer). Uses 2 concurrent streams on DRM sites.';
-  }
-
   const canPlayCachedOffline =
-    !isCapturing && !isBusy && Boolean(probed.mediaKey) && probed.cachedCueCount > 0;
+    !isCapturing && !isBusy && !showOfflinePlayPrimary && Boolean(probed.mediaKey) && probed.cachedCueCount > 0;
   els.cachePlayBtn.hidden = !canPlayCachedOffline;
   els.cachePlayBtn.disabled = isBusy;
   if (canPlayCachedOffline) {
@@ -578,10 +751,22 @@ function renderSession() {
   els.mediaCacheStrip.hidden = !hasMediaSync;
   if (hasMediaSync) {
     const lang = (currentState.settings?.language || 'auto').toLowerCase();
+    const detectedLang = session.activeMediaKey
+      ? (session.detectedAudioLanguage || null)
+      : (probed.audioLanguage || null);
+    const detectedLabel = session.activeMediaKey
+      ? (session.detectedAudioLabel || '')
+      : (probed.audioLanguageLabel || '');
+    const langDisplay = lang === 'auto' && detectedLang
+      ? `auto → ${detectedLang}`
+      : lang;
     const storageLabel = drmContext ? 'session only' : 'cached';
-    const label = `${displayMediaKey} · ${lang} · ${displayCueCount} ${storageLabel}`;
+    const label = `${displayMediaKey} · ${langDisplay} · ${displayCueCount} ${storageLabel}`;
+    const titleLabel = lang === 'auto' && detectedLang && detectedLabel && detectedLabel.toLowerCase() !== detectedLang
+      ? `${label} (${detectedLabel})`
+      : label;
     els.mediaCacheInfo.textContent = label;
-    els.mediaCacheInfo.title = label;
+    els.mediaCacheInfo.title = titleLabel;
     els.cachedReplayPill.hidden = !(isCapturing && (session.usingCache || isBufferSubs));
     els.cachedReplayPill.textContent = isCacheOnly
       ? (drmContext ? 'Session replay' : 'Offline SRT')
@@ -842,9 +1027,10 @@ function applySettingsToForm(settings) {
   els.linesSelect.value = String(Number(settings.maxLines) === 3 ? 3 : 2);
   els.fontRange.value = String(settings.fontSize || 22);
   els.fontValue.textContent = `${settings.fontSize || 22} px`;
+  const opacityPct = Math.max(30, Math.min(100, Math.round((settings.overlayOpacity ?? 0.82) * 100)));
+  els.opacityRange.value = String(opacityPct);
+  els.opacityValue.textContent = `${opacityPct}%`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
-  els.lookaheadToggle.checked = Boolean(settings.lookaheadEnabled);
-  els.lookaheadNote.hidden = !els.lookaheadToggle.checked;
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
 }
 
@@ -874,30 +1060,6 @@ async function saveSetting(patch) {
 async function handleToggleCapture() {
   const session = currentState.session;
   const isCapturing = session?.captureState === 'capturing';
-  const useLookahead = Boolean(els.lookaheadToggle.checked);
-
-  // Per Chrome MV3 user-gesture rules, optional host permission MUST be the very first
-  // async call in the click handler (before any other await) when Lookahead needs it.
-  if (!isCapturing && useLookahead) {
-    const probedOrigin = currentState.probedTab?.originPattern;
-    if (probedOrigin && !currentState.probedTab?.hasHostPermission) {
-      try {
-        const granted = await chrome.permissions.request({ origins: [probedOrigin] });
-        if (!granted) {
-          els.errorBanner.hidden = false;
-          els.errorBanner.textContent =
-            `Site permission for ${probedOrigin} is required to run Lookahead mode on this website.`;
-          return;
-        }
-        currentState.probedTab.hasHostPermission = true;
-        await chrome.runtime.sendMessage({ type: 'SYNC_MSE_CONTENT_SCRIPTS' });
-      } catch (err) {
-        els.errorBanner.hidden = false;
-        els.errorBanner.textContent = err?.message || String(err);
-        return;
-      }
-    }
-  }
 
   if (isCapturing) {
     els.toggleBtn.disabled = true;
@@ -907,9 +1069,26 @@ async function handleToggleCapture() {
     return;
   }
 
+  if (currentState.serverStatus === 'offline') {
+    if (isWholeVideoCached(currentState.probedTab)) {
+      await handleStartCacheOnly();
+      return;
+    }
+    els.toggleBtn.disabled = true;
+    const ok = await checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+    if (!ok) {
+      els.errorBanner.hidden = false;
+      els.errorBanner.textContent = 'Server is off — start it with ./start-server.sh';
+      els.toggleBtn.disabled = false;
+      return;
+    }
+  }
+
+  const useMseBuffer = !isCurrentContextDrm() && Boolean(currentState.probedTab?.mseAvailable);
+
   els.errorBanner.hidden = true;
   els.toggleBtn.disabled = true;
-  els.toggleBtn.textContent = useLookahead ? 'Starting Lookahead...' : 'Starting...';
+  els.toggleBtn.textContent = useMseBuffer ? 'Starting Buffer...' : 'Starting...';
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -920,23 +1099,11 @@ async function handleToggleCapture() {
       throw new Error('Cannot capture browser internal pages. Open a normal web page with audio.');
     }
 
-    if (useLookahead) {
-      const originPattern = getOriginPattern(tab.url);
-      if (!originPattern) {
-        throw new Error('Lookahead mode requires a standard http(s) web page.');
-      }
-      const hasPerm = await chrome.permissions.contains({ origins: [originPattern] });
-      if (!hasPerm) {
-        currentState.probedTab.originPattern = originPattern;
-        currentState.probedTab.hasHostPermission = false;
-        throw new Error(
-          `Click Start Studio Lookahead again to grant site access for ${originPattern}.`
-        );
-      }
-
+    if (useMseBuffer) {
       let mediaInfo = await probeTabMediaInfo(tab.id);
       if (!mediaInfo) {
         try {
+          await injectAudioLangProbe(tab.id);
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
             files: ['content/overlay.js']
@@ -951,55 +1118,25 @@ async function handleToggleCapture() {
         mediaInfo?.mediaKey ||
         currentState.probedTab.mediaKey ||
         deriveMediaKeyFromUrl(tab.url);
-
-      // Non-DRM MSE audio buffer available (e.g. YouTube): pre-load cleanly in a single tab
-      if (mediaInfo?.mseAvailable) {
-        els.toggleBtn.textContent = 'Starting Pre-load...';
-        const resp = await chrome.runtime.sendMessage({
-          type: 'START_MSE_LOOKAHEAD',
-          tabId: tab.id,
-          tabTitle: tab.title || '',
-          mediaKey
-        });
-        if (!resp?.ok) {
-          throw new Error(resp?.error || 'Failed to start MSE pre-loaded subtitles.');
-        }
-        return;
-      }
-
-      // DRM / non-MSE fallback: acquire tabCapture streamId on the clicked tab (muted lead tab)
-      const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-
-      let initialTime = 0;
-      if (mediaInfo && Number.isFinite(mediaInfo.currentTime)) {
-        initialTime = Math.max(0, mediaInfo.currentTime);
-      } else {
-        try {
-          const [execResult] = await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: readActiveVideoSnapshotInPage
-          });
-          if (Number.isFinite(execResult?.result?.currentTime)) {
-            initialTime = Math.max(0, execResult.result.currentTime);
-          }
-        } catch {
-          initialTime = 0;
-        }
-      }
+      const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
+      const audioLanguage =
+        mediaInfo?.audioLanguage ||
+        (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguage : null) ||
+        null;
+      const audioLanguageLabel =
+        mediaInfo?.audioLanguageLabel ||
+        (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguageLabel : '') ||
+        '';
 
       const resp = await chrome.runtime.sendMessage({
-        type: 'START_LOOKAHEAD',
+        type: 'START_MSE_LOOKAHEAD',
         tabId: tab.id,
         tabTitle: tab.title || '',
-        tabUrl: tab.url || '',
-        initialTime,
         mediaKey,
-        isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey)),
-        streamId
+        ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {})
       });
-
       if (!resp?.ok) {
-        throw new Error(resp?.error || 'Failed to start Lookahead mode.');
+        throw new Error(resp?.error || 'Failed to start buffer transcribe.');
       }
       return;
     }
@@ -1007,11 +1144,23 @@ async function handleToggleCapture() {
     // Acquire tabCapture streamId directly inside the user gesture
     const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
 
-    // Inject the floating subtitle overlay into the active tab
+    // Inject the MAIN-world audio probe and floating subtitle overlay into the active tab
+    await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ['content/overlay.js']
     });
+
+    const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
+    const mediaInfo = isAutoSetting ? await probeTabMediaInfo(tab.id) : null;
+    const audioLanguage =
+      mediaInfo?.audioLanguage ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguage : null) ||
+      null;
+    const audioLanguageLabel =
+      mediaInfo?.audioLanguageLabel ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguageLabel : '') ||
+      '';
 
     const resp = await chrome.runtime.sendMessage({
       type: 'START_CAPTURE',
@@ -1019,6 +1168,7 @@ async function handleToggleCapture() {
       tabTitle: tab.title || '',
       tabUrl: tab.url || '',
       isDrm: Boolean(currentState.probedTab?.hasDrm || isDrmUrl(tab.url)),
+      ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {}),
       streamId
     });
 
@@ -1034,7 +1184,7 @@ async function handleToggleCapture() {
   }
 }
 
-async function handleStartBufferSubs() {
+async function handleStartLookahead() {
   const probedOrigin = currentState.probedTab?.originPattern;
   if (probedOrigin && !currentState.probedTab?.hasHostPermission) {
     try {
@@ -1042,7 +1192,7 @@ async function handleStartBufferSubs() {
       if (!granted) {
         els.errorBanner.hidden = false;
         els.errorBanner.textContent =
-          `Site permission for ${probedOrigin} is required to buffer subtitles on this website.`;
+          `Site permission for ${probedOrigin} is required to run Lookahead mode on this website.`;
         return;
       }
       currentState.probedTab.hasHostPermission = true;
@@ -1054,9 +1204,9 @@ async function handleStartBufferSubs() {
   }
 
   els.errorBanner.hidden = true;
-  els.bufferSubsBtn.disabled = true;
+  els.lookaheadBtn.disabled = true;
   els.toggleBtn.disabled = true;
-  els.toggleBtn.textContent = 'Starting Buffer...';
+  els.toggleBtn.textContent = 'Starting Lookahead...';
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -1064,24 +1214,51 @@ async function handleStartBufferSubs() {
       throw new Error('No active browser tab found.');
     }
     if (isInternalPageUrl(tab.url)) {
-      throw new Error('Cannot buffer subtitles on browser internal pages. Open a normal video page.');
+      throw new Error('Cannot capture browser internal pages. Open a normal web page with audio.');
     }
 
     const originPattern = getOriginPattern(tab.url);
     if (!originPattern) {
-      throw new Error('Buffer Subs requires a standard http(s) web page.');
+      throw new Error('Lookahead mode requires a standard http(s) web page.');
     }
     const hasPerm = await chrome.permissions.contains({ origins: [originPattern] });
     if (!hasPerm) {
       currentState.probedTab.originPattern = originPattern;
       currentState.probedTab.hasHostPermission = false;
-      throw new Error(`Click Buffer Subs again to grant site access for ${originPattern}.`);
+      throw new Error(`Click Lookahead again to grant site access for ${originPattern}.`);
     }
+
+    let mediaInfo = await probeTabMediaInfo(tab.id);
+    if (!mediaInfo) {
+      try {
+        await injectAudioLangProbe(tab.id);
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['content/overlay.js']
+        });
+        mediaInfo = await probeTabMediaInfo(tab.id);
+      } catch {
+        mediaInfo = null;
+      }
+    }
+
+    const mediaKey =
+      mediaInfo?.mediaKey ||
+      currentState.probedTab.mediaKey ||
+      deriveMediaKeyFromUrl(tab.url);
+    const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
+    const audioLanguage =
+      mediaInfo?.audioLanguage ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguage : null) ||
+      null;
+    const audioLanguageLabel =
+      mediaInfo?.audioLanguageLabel ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguageLabel : '') ||
+      '';
 
     const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
 
     let initialTime = 0;
-    const mediaInfo = await probeTabMediaInfo(tab.id);
     if (mediaInfo && Number.isFinite(mediaInfo.currentTime)) {
       initialTime = Math.max(0, mediaInfo.currentTime);
     } else {
@@ -1098,25 +1275,20 @@ async function handleStartBufferSubs() {
       }
     }
 
-    const mediaKey =
-      mediaInfo?.mediaKey ||
-      currentState.probedTab.mediaKey ||
-      deriveMediaKeyFromUrl(tab.url);
-    const isDrm = Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey));
-
     const resp = await chrome.runtime.sendMessage({
-      type: 'START_BUFFER_SUBS',
+      type: 'START_LOOKAHEAD',
       tabId: tab.id,
       tabTitle: tab.title || '',
       tabUrl: tab.url || '',
       initialTime,
       mediaKey,
-      isDrm,
+      isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey)),
+      ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {}),
       streamId
     });
 
     if (!resp?.ok) {
-      throw new Error(resp?.error || 'Failed to start subtitle buffering.');
+      throw new Error(resp?.error || 'Failed to start Lookahead mode.');
     }
   } catch (err) {
     els.errorBanner.hidden = false;
@@ -1124,6 +1296,47 @@ async function handleStartBufferSubs() {
   } finally {
     await refreshState();
     await probeActiveTabCache();
+  }
+}
+
+async function handleEnableSiteBuffer() {
+  const probed = currentState.probedTab;
+  const originPattern = probed?.originPattern;
+
+  if (!probed?.hasHostPermission && originPattern) {
+    try {
+      const granted = await chrome.permissions.request({ origins: [originPattern] });
+      if (!granted) {
+        els.errorBanner.hidden = false;
+        els.errorBanner.textContent =
+          `Site permission for ${originPattern} is required to enable Buffer Transcribe on this website.`;
+        return;
+      }
+      currentState.probedTab.hasHostPermission = true;
+      await chrome.runtime.sendMessage({ type: 'SYNC_MSE_CONTENT_SCRIPTS' });
+      renderSession();
+      return;
+    } catch (err) {
+      els.errorBanner.hidden = false;
+      els.errorBanner.textContent = err?.message || String(err);
+      return;
+    }
+  }
+
+  if (probed?.tabId != null && !probed?.mseHookInstalled) {
+    els.errorBanner.hidden = true;
+    els.enableBufferBtn.disabled = true;
+    els.statusBanner.textContent = 'Reloading tab to enable Buffer Transcribe...';
+    try {
+      await chrome.tabs.reload(probed.tabId);
+      setTimeout(() => {
+        probeActiveTabCache();
+      }, 1500);
+    } catch (err) {
+      els.errorBanner.hidden = false;
+      els.errorBanner.textContent = err?.message || String(err);
+      els.enableBufferBtn.disabled = false;
+    }
   }
 }
 
@@ -1162,20 +1375,31 @@ async function handleStartCacheOnly() {
       throw new Error('Cannot play subtitles on browser internal pages. Open a web page with video.');
     }
 
+    await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ['content/overlay.js']
     });
 
     const language = currentState.settings?.language || 'auto';
+    const isAutoSetting = language.toLowerCase() === 'auto';
     const mediaInfo = await probeTabMediaInfo(tab.id);
+    const audioLanguage =
+      mediaInfo?.audioLanguage ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguage : null) ||
+      null;
+    const audioLanguageLabel =
+      mediaInfo?.audioLanguageLabel ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguageLabel : '') ||
+      '';
     let mediaKey = currentState.probedTab.mediaKey || deriveMediaKeyFromUrl(tab.url);
 
     if (mediaInfo?.mediaKey && mediaInfo.mediaKey !== mediaKey) {
       const probeResp = await chrome.runtime.sendMessage({
         type: 'PROBE_TAB_CACHE',
         mediaKey: mediaInfo.mediaKey,
-        language
+        language,
+        ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {})
       });
       if (probeResp?.ok && probeResp.cueCount > 0) {
         mediaKey = mediaInfo.mediaKey;
@@ -1194,7 +1418,8 @@ async function handleStartCacheOnly() {
       tabTitle: tab.title || '',
       tabUrl: tab.url || '',
       mediaKey,
-      isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey))
+      isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey)),
+      ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {})
     });
 
     if (!resp?.ok) {
@@ -1232,10 +1457,22 @@ async function handleImportSrt(file) {
       throw new Error('Could not determine a video key for the active tab.');
     }
 
+    const language = currentState.settings?.language || 'auto';
+    const isAutoSetting = language.toLowerCase() === 'auto';
+    const audioLanguage =
+      mediaInfo?.audioLanguage ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguage : null) ||
+      null;
+    const audioLanguageLabel =
+      mediaInfo?.audioLanguageLabel ||
+      (currentState.probedTab?.tabId === tab.id ? currentState.probedTab.audioLanguageLabel : '') ||
+      '';
+
     const resp = await chrome.runtime.sendMessage({
       type: 'IMPORT_SRT',
       mediaKey,
-      language: currentState.settings?.language || 'auto',
+      language,
+      ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {}),
       title: tab.title || '',
       url: tab.url || '',
       isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey)),
@@ -1617,22 +1854,22 @@ function buildSrtFilename(mediaKey, language) {
 }
 
 function wireEvents() {
+  initTabs();
+
   els.toggleBtn.addEventListener('click', () => {
     handleToggleCapture();
   });
 
-  els.bufferSubsBtn.addEventListener('click', () => {
-    handleStartBufferSubs();
+  els.enableBufferBtn.addEventListener('click', () => {
+    handleEnableSiteBuffer();
+  });
+
+  els.lookaheadBtn.addEventListener('click', () => {
+    handleStartLookahead();
   });
 
   els.resyncLeadBtn.addEventListener('click', () => {
     handleResyncLeadTab();
-  });
-
-  els.lookaheadToggle.addEventListener('change', () => {
-    const enabled = els.lookaheadToggle.checked;
-    els.lookaheadNote.hidden = !enabled;
-    saveSetting({ lookaheadEnabled: enabled });
   });
 
   els.cachePlayBtn.addEventListener('click', () => {
@@ -1647,8 +1884,9 @@ function wireEvents() {
     saveSetting({ mode: els.modeSelect.value });
   });
 
-  els.qualitySelect.addEventListener('change', () => {
-    saveSetting({ qualityMode: els.qualitySelect.value });
+  els.qualitySelect.addEventListener('change', async () => {
+    await saveSetting({ qualityMode: els.qualitySelect.value });
+    syncQualityAvailability();
   });
 
   els.stepSelect.addEventListener('change', () => {
@@ -1663,6 +1901,12 @@ function wireEvents() {
     const size = Number(els.fontRange.value);
     els.fontValue.textContent = `${size} px`;
     saveSetting({ fontSize: size });
+  });
+
+  els.opacityRange.addEventListener('input', () => {
+    const pct = Number(els.opacityRange.value);
+    els.opacityValue.textContent = `${pct}%`;
+    saveSetting({ overlayOpacity: pct / 100 });
   });
 
   els.scriptFilterToggle.addEventListener('change', () => {
@@ -1717,7 +1961,7 @@ function wireEvents() {
     a.href = url;
     a.download = buildSrtFilename(
       currentState.session?.activeMediaKey,
-      currentState.settings?.language
+      currentState.session?.effectiveCacheLanguage || currentState.settings?.language
     );
     a.click();
     URL.revokeObjectURL(url);
@@ -1739,9 +1983,14 @@ function wireEvents() {
   els.clearCacheBtn.addEventListener('click', async () => {
     els.clearCacheBtn.disabled = true;
     const mediaKey = currentState.session?.activeMediaKey || currentState.probedTab.mediaKey || null;
+    const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
+    const audioLanguage = currentState.session?.activeMediaKey
+      ? currentState.session?.detectedAudioLanguage
+      : currentState.probedTab?.audioLanguage;
     await chrome.runtime.sendMessage({
       type: 'CLEAR_TITLE_CACHE',
       mediaKey,
+      ...(isAutoSetting && audioLanguage ? { audioLanguage } : {}),
       isDrm: isCurrentContextDrm()
     });
     await refreshState();
