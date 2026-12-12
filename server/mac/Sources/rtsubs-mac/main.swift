@@ -6,7 +6,7 @@ let cliUsage = """
 rtsubs-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE) with optional Cohere Transcribe 2.0 (2B).
 
 Usage:
-  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--model-2b PATH] [--nano-only] [--preload-2b] [--diarizer-model PATH] [--ort-lib PATH] [--no-diarization] [--verbose|-v]
+  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--model-2b PATH] [--nano-only] [--preload-2b] [--diarizer-model PATH] [--diarizer-seg-model PATH] [--ort-lib PATH] [--no-segmentation] [--no-diarization] [--verbose|-v]
 
 Environment:
   COHERE_METAL_DIR      Nano model bundle directory (default: ~/.cache/cohere-metal/nano)
@@ -18,6 +18,13 @@ Environment:
 func parseArg(_ name: String, in args: [String]) -> String? {
     guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
     return args[idx + 1]
+}
+
+func withOptionalCString<R>(_ string: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+    if let string {
+        return string.withCString { body($0) }
+    }
+    return body(nil)
 }
 
 func stderrPrint(_ message: String) {
@@ -46,7 +53,9 @@ let model2BPath: String? = parseArg("--model-2b", in: args)
 let nanoOnly = args.contains("--nano-only")
 let preload2B = args.contains("--preload-2b")
 let diarizationDisabled = args.contains("--no-diarization")
+let segmentationDisabled = args.contains("--no-segmentation")
 let diarizerModelPath: String? = parseArg("--diarizer-model", in: args).map { ($0 as NSString).expandingTildeInPath }
+let diarizerSegModelPath: String? = parseArg("--diarizer-seg-model", in: args).map { ($0 as NSString).expandingTildeInPath }
 let ortLibPath: String? = parseArg("--ort-lib", in: args).map { ($0 as NSString).expandingTildeInPath }
 let verboseEnabled: Bool = {
     if args.contains("--verbose") || args.contains("-v") { return true }
@@ -89,7 +98,19 @@ if diarizationDisabled {
     diarizerBackend = "disabled"
     stderrPrint("[rtsubs-mac] Speaker diarization disabled (--no-diarization)")
 } else {
-    let d = rtsubs_diarizer_create(diarizerModelPath, ortLibPath)
+    let d = withOptionalCString(diarizerModelPath) { embPtr in
+        withOptionalCString(diarizerSegModelPath) { segPtr in
+            withOptionalCString(ortLibPath) { ortPtr in
+                var cfg = rtsubs_diarizer_config(
+                    embedding_model_path: embPtr,
+                    seg_model_path: segPtr,
+                    ort_lib_path: ortPtr,
+                    disable_segmentation: segmentationDisabled ? 1 : 0
+                )
+                return rtsubs_diarizer_create_ex(&cfg)
+            }
+        }
+    }
     diarizer = d
     if let d, let cStr = rtsubs_diarizer_backend(d) {
         diarizerBackend = String(cString: cStr)

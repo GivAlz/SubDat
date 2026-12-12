@@ -67,6 +67,97 @@
   let drmMode = false;
   let drmKeepalivePort = null;
   let drmKeepaliveTimer = null;
+  let detectedAudioLanguage = null;
+  let detectedAudioLanguageLabel = '';
+  let detectedAudioTrackId = '';
+  let audioLangProbeSeq = 0;
+  const audioLangProbePending = new Map();
+
+  function probeAudioLanguage(timeoutMs = 200) {
+    return new Promise((resolve) => {
+      audioLangProbeSeq += 1;
+      const requestId = audioLangProbeSeq;
+      const timer = setTimeout(() => {
+        audioLangProbePending.delete(requestId);
+        resolve({
+          language: null,
+          label: '',
+          sourceName: '',
+          trackId: ''
+        });
+      }, timeoutMs);
+
+      audioLangProbePending.set(requestId, (status) => {
+        clearTimeout(timer);
+        resolve(status);
+      });
+
+      try {
+        window.postMessage(
+          { source: 'rtsubs-ext', type: 'AUDIO_LANG_PROBE', requestId },
+          '*'
+        );
+      } catch {
+        clearTimeout(timer);
+        audioLangProbePending.delete(requestId);
+        resolve({
+          language: null,
+          label: '',
+          sourceName: '',
+          trackId: ''
+        });
+      }
+    });
+  }
+
+  function refreshAudioLanguageAndSync() {
+    probeAudioLanguage(200).then((res) => {
+      if (restored || !res || !res.language) return;
+      const changed =
+        res.language !== detectedAudioLanguage ||
+        (res.trackId || '') !== detectedAudioTrackId;
+      detectedAudioLanguage = res.language;
+      detectedAudioLanguageLabel = res.label || '';
+      detectedAudioTrackId = res.trackId || '';
+      if (changed && boundVideo && boundVideo.isConnected) {
+        sendLeadSync(boundVideo, true);
+      }
+    });
+  }
+
+  function onWindowAudioLangMessage(event) {
+    if (event.source !== window || !event.data || event.data.source !== 'rtsubs-audio-lang') return;
+    const msg = event.data;
+
+    if (msg.type === 'AUDIO_LANG_STATUS') {
+      const resolver = audioLangProbePending.get(msg.requestId);
+      if (resolver) {
+        audioLangProbePending.delete(msg.requestId);
+        resolver({
+          language: msg.language || null,
+          label: typeof msg.label === 'string' ? msg.label : '',
+          sourceName: typeof msg.sourceName === 'string' ? msg.sourceName : '',
+          trackId: typeof msg.trackId === 'string' ? msg.trackId : ''
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'AUDIO_LANG_CHANGED') {
+      const nextLang = msg.language || null;
+      const nextTrackId = typeof msg.trackId === 'string' ? msg.trackId : '';
+      if (nextLang !== detectedAudioLanguage || nextTrackId !== detectedAudioTrackId) {
+        detectedAudioLanguage = nextLang;
+        detectedAudioLanguageLabel = typeof msg.label === 'string' ? msg.label : '';
+        detectedAudioTrackId = nextTrackId;
+        if (boundVideo && boundVideo.isConnected && !restored) {
+          sendLeadSync(boundVideo, true);
+        }
+      }
+    }
+  }
+
+  window.addEventListener('message', onWindowAudioLangMessage);
 
   function hasDrmVideo(video = boundVideo) {
     return Boolean(video && video.mediaKeys != null);
@@ -684,7 +775,9 @@
       preservesPitch,
       captureSpeed,
       duration,
-      hasDrm
+      hasDrm,
+      audioLanguage: detectedAudioLanguage || null,
+      audioLanguageLabel: detectedAudioLanguageLabel || ''
     });
 
     if (
@@ -822,6 +915,7 @@
     applyLeadPlaybackSettings(video);
     applyPendingControls(video);
     sendLeadSync(video, true);
+    refreshAudioLanguageAndSync();
   }
 
   function checkVideo() {
@@ -902,6 +996,7 @@
     }
 
     chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+    window.removeEventListener('message', onWindowAudioLangMessage);
     window.__rtsubsLeadInstalled = false;
   }
 
