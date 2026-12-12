@@ -1,16 +1,79 @@
 # RTSubs — Real-Time Local Browser Subtitles
 
-Real-time, 100% local subtitles for any browser tab's audio output using **Cohere Transcribe 2.0** and local **WeSpeaker CAM++** speaker diarization:
+Real-time, 100% local subtitles for any browser tab's audio (Netflix, Disney+, Prime Video, YouTube, Twitch, Meet, podcasts, any HTML5 `<video>`), with speaker colors, offline replay and `.srt` export. Speech recognition runs on **Cohere Transcribe 2.0** and speaker diarization on **Pyannote Segmentation 3.0 + WeSpeaker ResNet34-LM**, all on your machine: no cloud API keys, no audio leaves your computer.
 
-- **macOS (Apple Silicon):** powered by [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) (native Swift + hand-written Metal GPU kernels, optional Neural Engine encoder).
-- **Linux / Windows (WSL2) / other systems:** powered by [`antirez/cohere-asr.c`](https://github.com/antirez/cohere-asr.c) (native C11 with OpenBLAS CPU, CUDA, ROCm, or Metal).
-- **Shared C11 Speaker Diarizer:** `server/common/` (`CRtsubsDiarizer`) extracts Kaldi 80-bin Log-Mel features and runs **WeSpeaker CAM++** (`~28 MB`, Apache-2.0 / CC-BY-4.0) via dynamically loaded ONNX Runtime, with an automatic lightweight acoustic-clustering fallback when ONNX Runtime is unavailable.
-
-No cloud API keys, no audio leaves your machine, and the Chrome extension automatically works with whichever local backend is running.
+- **macOS (Apple Silicon):** [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) (Swift + Metal GPU kernels, optional Neural Engine encoder).
+- **Linux / Windows (WSL2) / other systems:** [`antirez/cohere-asr.c`](https://github.com/antirez/cohere-asr.c) (C11 with OpenBLAS CPU, CUDA, ROCm, or Metal).
 
 ---
 
-## Key Features
+# How to use
+
+## 1. Install (one time)
+
+Requirements: macOS 26+ with Xcode 26+ on Apple Silicon, or Linux / WSL2 with a C toolchain (plus CUDA or ROCm if you want GPU acceleration), `git`, `python3`, and a Chromium-based browser (Chrome, Chromium, Brave, Edge).
+
+```bash
+chmod +x setup.sh start-server.sh
+./setup.sh
+```
+
+This builds the local server, downloads the Nano ASR model and the diarization models (~31 MB), and registers the server launcher with your browsers so the extension can start the server by itself.
+
+Optional flags for `./setup.sh`:
+- `./setup.sh --with-2b` — also download the ~4.3 GB Cohere Transcribe 2.0 2B model into `models/cohere-transcribe-2.0` to unlock **Hybrid (Nano live + 2B review)** and **Definitive (2B only)** modes
+- `./setup.sh --skip-model` — build binary only (skip ASR & diarization model downloads)
+- `./setup.sh --backend cuda` / `rocm` / `blas` / `metal` — override auto-detected `cohere-asr.c` backend
+- `./setup.sh --model 2b` — download the full 2B model as the primary model for `cohere-asr.c`
+
+## 2. Load the extension
+
+1. Open `chrome://extensions` (or the Chromium / Brave / Edge equivalent).
+2. Enable **Developer mode** (top right).
+3. Click **Load unpacked** and select the `extension/` folder of this repository.
+
+## 3. Watch with subtitles
+
+1. Open any tab with audio and click the **RTSubs** toolbar icon.
+2. The local server **starts automatically** when the popup opens (the status pill shows *Starting server...* for a few seconds while the model loads, then turns green). You never need a terminal; the server stops by itself after 15 idle minutes without subtitles running, or when the browser quits.
+3. Pick the language and quality, then click **Start Live Subtitles**.
+
+## Popup options
+
+- **Model quality** (switchable live during a session):
+  - **Fast (Nano):** Uses Cohere Transcribe 2.0 Nano for all live and finalized passes for minimum latency and memory footprint.
+  - **Hybrid (Nano live + 2B review):** Uses Nano for instant live edge updates while re-transcribing finalized pause and sliding-window commits with Cohere Transcribe 2.0 2B for higher final accuracy and `.srt` quality (lazy-loads 2B on first switch).
+  - **Definitive (2B only):** Runs Cohere Transcribe 2.0 2B for all passes (falls back gracefully to Nano if 2B weights are not installed).
+- **Filter off-script noise:** Optional toggle (enabled by default) that filters out cross-script hallucination tokens and pure punctuation noise whenever a specific language (other than `auto`) is selected.
+- **Verbose server diagnostics (`--verbose` / `-v`):** Logs per-pass timing, `model=nano|2b`, speaker similarity, script-filter drops, and text previews to `stderr`.
+
+## Offline replay and `.srt` files
+
+- **Offline replay:** Whenever cached subtitles exist for the active video and selected language (Netflix, Disney+, Prime Video, YouTube, or any HTML5 `<video>`), the popup surfaces **Play Cached Subtitles (Offline)**. Clicking it injects the overlay directly in cache-only mode with zero audio capture and no local ASR server required.
+- **`.srt` import & export:** Click **Import .srt** in the Session Transcript card to load an external `.srt` file directly into IndexedDB for the current video and language (supporting multi-speaker `- ` dialogue lines), or **Save .srt** to export your session transcript.
+- **Buffer Subs (3× · 1 tab):** pre-transcribes a whole video in a single muted tab, so you can rewatch it later with **Play Cached Subtitles** and no server running.
+
+## Studio Lookahead (cleaner subtitles)
+
+For maximum subtitle accuracy with zero live-edge jitter, check **Lookahead delay (~10 s buffer, up to 3× capture) — clean long chunks** in the popup before clicking **Start**. On YouTube and other non-DRM sites this works in a single tab; on DRM sites (Netflix, Disney+, Prime Video) RTSubs runs a muted fast-forward service tab alongside the tab you watch. See [Studio Lookahead internals](#studio-lookahead-internals) for details.
+
+## Supported languages
+
+Both backends support `auto` (automatic language detection) plus all 14 Cohere Transcribe 2.0 languages:
+Arabic (`ar`), German (`de`), Greek (`el`), English (`en`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`), Korean (`ko`), Dutch (`nl`), Polish (`pl`), Portuguese (`pt`), Vietnamese (`vi`), and Chinese (`zh`).
+
+## Troubleshooting
+
+- **Popup says "Auto-start unavailable":** the launcher is not registered for this extension ID. Run `scripts/install-native-host.sh` and reload the extension. If you moved the repository folder, or installed the extension under a different ID, run `scripts/install-native-host.sh <EXTENSION_ID>` (the ID is shown in `chrome://extensions`).
+- **Server pill stays on *Starting server...* or goes red:** check the server log at `$TMPDIR/rtsubs-server.log` (`/tmp/rtsubs-server.log` if `TMPDIR` is unset).
+- **Prefer running the server by hand:** run `./start-server.sh` in a terminal; the extension detects and uses it, and never stops a server it did not start.
+- **Windows (native):** auto-start is not supported yet; run the server under WSL2 with `./start-server.sh`.
+
+---
+
+# How it works
+
+## Key features
 
 - **Two-tier streaming ASR + 10 ms word timestamps:** Fast short-chunk tail passes (~300 ms cadence) deliver instant live edge words, while periodic long-context passes (~1200 ms cadence) refine accuracy with LocalAgreement-2 word locking, word-boundary sliding windows, and 10 ms word-level timestamps.
 - **Runtime-switchable Model quality (Nano / Hybrid / 2B):** Switch directly in the extension popup between **Fast (Nano)**, **Hybrid (Nano live + 2B review)**, and **Definitive (2B only)**. The optional 2B model (~4.3 GB) is **lazy-loaded** on first switch to Hybrid or 2B, using zero extra RAM when running Nano.
@@ -20,9 +83,7 @@ No cloud API keys, no audio leaves your machine, and the Chrome extension automa
 - **Video time sync & instant cached replay (hardened ephemeral RAM on DRM sites):** Automatically tracks playback time, speed, pause, and seeks on **Netflix**, **Disney+**, **Prime Video**, **YouTube**, and any **HTML5 `<video>`** element. Non-DRM cues are cached locally in IndexedDB per `(title, language)`. On DRM-protected sites, RTSubs never writes subtitles to disk, encrypts buffered cues in `chrome.storage.session` with a volatile non-extractable AES-256-GCM WebCrypto key, wipes them automatically 5 minutes after closing the tab (allowing accidental-close recovery), delivers only a ±15 s sliding window to a closed non-selectable Shadow DOM overlay, suppresses the popup transcript view and all `.srt`/`.txt`/clipboard exports, and redacts transcript text from `--verbose` local server logs.
 - **Single-tab Buffer Subs (`3×` pre-transcribe) & offline replay:** Click **Buffer Subs (3× · 1 tab)** to pre-transcribe an entire video in a single muted tab (auto-falls back to `2×` if clamped, restores automatically at the end) without triggering concurrent-stream limits, then rewatch natively with **Play Cached Subtitles** — no local ASR server needed during playback. On non-DRM sites you can also import/export `.srt` files.
 - **Optional Studio Lookahead mode (single-tab MSE pre-load on YouTube / non-DRM; dual-tab `3×`/`2×` on DRM):** On unencrypted MSE players like **YouTube**, RTSubs intercepts audio segments directly as the player buffers 15–60 s ahead, decodes them in-tab, and transcribes clean long chunks in a **single tab** with zero warm-up wait. On DRM sites where two streams are allowed, dual-play Studio Lookahead runs a muted `3×`/`2×` service tab (`12×12` video behind a white cover, automatically re-attached if the player reloads) feeding a foreground viewer tab.
-- **Local speaker diarization (WeSpeaker CAM++):** Partitions turns on pauses and sentence boundaries, clusters speakers locally per session (preserving learned speaker centroids across seeks), and renders distinct **speaker colors** and `- ` **dialogue dashes** on rapid speaker turns in both the live overlay and `.srt` export.
-
----
+- **Local speaker diarization (Pyannote Segmentation 3.0 + WeSpeaker ResNet34-LM):** Splits atomic sub-turns using Pyannote speaker switches, sentence boundaries, and dialogue pauses, extracts clean-frame masked speaker embeddings (ignoring overlapping speech), clusters speakers locally per session (preserving learned speaker centroids across seeks), and renders distinct **speaker colors** and `- ` **dialogue dashes** on rapid speaker turns in both the live overlay and `.srt` export.
 
 ## Architecture
 
@@ -40,31 +101,32 @@ Active Browser Tab Audio + Video Player State
               │ live confirmed/live text + 10 ms words + speakerId (JSON)
               │
 Local Native ASR & Diarization Server (http://127.0.0.1:8765/health + ws://127.0.0.1:8765/ws)
-  ├─ Shared:       server/common/ (CRtsubsDiarizer — WeSpeaker CAM++ ONNX / acoustic fallback)
+  ├─ Shared:       server/common/ (CRtsubsDiarizer — Pyannote 3.0 + WeSpeaker ResNet34-LM / CAM++ / acoustic fallback)
   ├─ macOS arm64:  server/mac/    (Swift + CohereMetal GPU/ANE)
   └─ Other OSes:   server/other/  (C11 + libcohere_asr*.a — OpenBLAS / CUDA / ROCm / Metal)
 ```
 
-### Two-Tier Streaming & Diarization Pipeline
+### Two-tier streaming & diarization pipeline
+
 Cohere Transcribe 2.0 is a bidirectional encoder-decoder ASR model designed for full clips (up to 35 s). Because native GPU inference transcribes multi-second windows in tens of milliseconds, both servers run the same streaming pipeline:
 1. **Adaptive noise-floor VAD** estimates background level from a 50-frame rolling 20th percentile so silent sections are skipped cleanly.
 2. **Fast tail tier** transcribes the trailing ~3.5 s window every `stepMs` (default 300 ms) and merges new edge words onto the latest long-context hypothesis for instant display.
 3. **Long-context refinement tier** re-transcribes the full active buffer every `longStepMs` (default 1200 ms) with 10 ms word timestamps, locks agreed prefix words (`confirmedText` vs `liveText`) via LocalAgreement-2, and slides the window cleanly on sentence/word boundaries during continuous speech.
 4. **Natural pause commit** finalizes the active utterance after `silenceCommitMs` (default 650 ms) of silence.
-5. **Turn-level speaker diarization** slices each acoustic turn (pause gap ≥ 0.30 s or sentence-ending punctuation after ≥ 0.55 s) from the 16 kHz buffer, extracts WeSpeaker CAM++ embeddings when ≥ 0.45 s (7200 samples), updates online speaker centroids, and stamps `speakerId` on every word (propagating the last speaker to fast tail words).
+5. **Hybrid sub-turn speaker diarization** runs **Pyannote Segmentation 3.0** (trailing 10 s window in read-only live passes when ≥ 0.45 s / 7200 samples; sliding 10 s windows on finalized commits), partitions words into atomic sub-turns on Pyannote speaker switches, sentence boundaries, and ≥ 80 ms dialogue pauses (merging < 0.25 s fragments), extracts clean-frame masked **WeSpeaker ResNet34-LM** (or `CAM++` / `acoustic-fallback`) embeddings on sub-turns ≥ 0.25 s, updates online speaker clusters only on finalized commits, and stamps `speakerId` on every word (with throttled 400 ms read-only tail prediction for fast words).
 
----
+## Server auto-start (native messaging)
 
-## Quick Start
+`scripts/install-native-host.sh` (run by `./setup.sh`) writes a native messaging host manifest named `com.rtsubs.server` for Chrome, Chrome Beta, Chromium, Brave and Edge, pointing at `scripts/native-host.sh` and allowing the unpacked extension ID (derived from the absolute path of `extension/`, or the IDs you pass as arguments).
 
-### 1. Build the backend & download/export the models
+1. When the popup finds `/health` offline, it sends `ENSURE_SERVER` to the service worker, which calls `chrome.runtime.connectNative('com.rtsubs.server')`.
+2. Chrome launches `scripts/native-host.sh`, which runs `./start-server.sh` from the repository root (output in `$TMPDIR/rtsubs-server.log`), unless a server is already answering on `127.0.0.1:8765`.
+3. The popup polls `/health` for up to 90 s while the model loads.
+4. The open native port keeps the service worker alive. A `rtsubs-server-idle` alarm checks every 15 minutes; with no capture session running, the service worker disconnects the port.
+5. When the port closes (idle timeout, extension reload, browser quit), the host stops the server. If the server dies on its own, the host exits too, so the next popup open relaunches it.
 
-```bash
-chmod +x setup.sh start-server.sh
-./setup.sh
-```
+## What `./setup.sh` installs
 
-What `./setup.sh` does automatically:
 - **On macOS (Apple Silicon, macOS 26+ / Xcode 26+):**
   - Clones `BradleyFarquharson/cohere-metal` into `vendor/cohere-metal` and `antirez/cohere-asr.c` into `vendor/cohere-asr.c`
   - Builds `vendor/cohere-asr.c/libcohere_asr_metal.a` for built-in optional 2B support, then builds `server/mac/.build/release/rtsubs-mac`
@@ -76,15 +138,10 @@ What `./setup.sh` does automatically:
   - Builds `server/other/rtsubs-server*` linked with `CRtsubsDiarizer`
   - Downloads Cohere Transcribe 2.0 Nano weights into `models/cohere-transcribe-2.0-nano`
 - **On all platforms (unless `--skip-model` is passed):**
-  - Downloads the WeSpeaker CAM++ ONNX model (`~28 MB`, Apache-2.0 / CC-BY-4.0) to `~/.cache/rtsubs/wespeaker_campp.onnx` via `scripts/download_diarization.py`
+  - Downloads the **Pyannote Segmentation 3.0 + WeSpeaker ResNet34-LM** ONNX models (`~31 MB`) to `~/.cache/rtsubs/pyannote_segmentation_3_0.onnx` and `~/.cache/rtsubs/wespeaker_resnet34_lm.onnx` via `scripts/download_diarization.py` (with `--embedding campp` / `--with-campp` available for legacy `wespeaker_campp.onnx`, or `acoustic-fallback` when ONNX Runtime is unavailable)
+- **On all platforms:** registers the native messaging host via `scripts/install-native-host.sh`.
 
-Optional flags for `./setup.sh`:
-- `./setup.sh --with-2b` — also download the ~4.3 GB Cohere Transcribe 2.0 2B model into `models/cohere-transcribe-2.0` to unlock **Hybrid (Nano live + 2B review)** and **Definitive (2B only)** modes
-- `./setup.sh --skip-model` — build binary only (skip ASR & diarization model downloads)
-- `./setup.sh --backend cuda` / `rocm` / `blas` / `metal` — override auto-detected `cohere-asr.c` backend
-- `./setup.sh --model 2b` — download the full 2B model as the primary model for `cohere-asr.c`
-
-### 2. Start the local ASR server
+## Running the server manually & server options
 
 ```bash
 ./start-server.sh
@@ -93,33 +150,10 @@ Optional flags for `./setup.sh`:
 If `models/cohere-transcribe-2.0/config.json` is present (installed via `./setup.sh --with-2b`), `./start-server.sh` automatically passes `--model-2b models/cohere-transcribe-2.0` on both macOS and other systems. The 2B model is **lazy-loaded** on first switch to Hybrid or 2B, so it consumes zero extra RAM unless selected.
 
 Server options:
-- **macOS (`rtsubs-mac`):** `--port 8765`, `--host 127.0.0.1`, `--model-dir PATH`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--encoder gpu|ane`, `--no-keep-warm`, `--diarizer-model PATH`, `--ort-lib PATH`, `--no-diarization`, `-v` / `--verbose` (or `RTSUBS_VERBOSE=1`)
-- **Other (`rtsubs-server`):** `-d MODEL_DIR`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--port 8765`, `--host 127.0.0.1`, `-t THREADS`, `--diarizer-model PATH`, `--ort-lib PATH`, `--no-diarization`, `-v` / `--verbose` (or `RTSUBS_VERBOSE=1`)
+- **macOS (`rtsubs-mac`):** `--port 8765`, `--host 127.0.0.1`, `--model-dir PATH`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--encoder gpu|ane`, `--no-keep-warm`, `--diarizer-model PATH`, `--diarizer-seg-model PATH`, `--ort-lib PATH`, `--no-segmentation`, `--no-diarization`, `-v` / `--verbose` (or `RTSUBS_VERBOSE=1`)
+- **Other (`rtsubs-server`):** `-d MODEL_DIR`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--port 8765`, `--host 127.0.0.1`, `-t THREADS`, `--diarizer-model PATH`, `--diarizer-seg-model PATH`, `--ort-lib PATH`, `--no-segmentation`, `--no-diarization`, `-v` / `--verbose` (or `RTSUBS_VERBOSE=1`)
 
-### 3. Load the Chrome Extension
-
-1. Open `chrome://extensions` in Chrome (or Chromium / Brave / Edge).
-2. Enable **Developer mode** (top right).
-3. Click **Load unpacked** and select the `extension/` folder in this repository.
-4. Open any tab with audio (Netflix, YouTube, Twitch, Google Meet, podcast, or any HTML5 `<video>`), click the **RTSubs** toolbar icon, confirm the green backend badge, and click **Start Live Subtitles**.
-
-### Popup Quality & Filtering Options
-
-- **Model quality** (switchable live during a session):
-  - **Fast (Nano):** Uses Cohere Transcribe 2.0 Nano for all live and finalized passes for minimum latency and memory footprint.
-  - **Hybrid (Nano live + 2B review):** Uses Nano for instant live edge updates while re-transcribing finalized pause and sliding-window commits with Cohere Transcribe 2.0 2B for higher final accuracy and `.srt` quality (lazy-loads 2B on first switch).
-  - **Definitive (2B only):** Runs Cohere Transcribe 2.0 2B for all passes (falls back gracefully to Nano if 2B weights are not installed).
-- **Filter off-script noise:** Optional toggle (enabled by default) that filters out cross-script hallucination tokens and pure punctuation noise whenever a specific language (other than `auto`) is selected.
-- **Verbose server diagnostics (`--verbose` / `-v`):** Logs per-pass timing, `model=nano|2b`, speaker similarity, script-filter drops, and text previews to `stderr`.
-
-### Offline Cached Playback & `.srt` Import
-
-- **Offline replay:** Whenever cached subtitles exist for the active video and selected language (Netflix, Disney+, Prime Video, YouTube, or any HTML5 `<video>`), the popup surfaces **Play Cached Subtitles (Offline)**. Clicking it injects the overlay directly in cache-only mode with zero audio capture and no local ASR server required.
-- **`.srt` import & export:** Click **Import .srt** in the Session Transcript card to load an external `.srt` file directly into IndexedDB for the current video and language (supporting multi-speaker `- ` dialogue lines), or **Save .srt** to export your session transcript.
-
-### Optional Studio Lookahead Mode (Single-Tab MSE Pre-Load & DRM `3×`/`2×` Fallback)
-
-For maximum subtitle accuracy with zero live-edge jitter, check **Lookahead delay (~10 s buffer, up to 3× capture) — clean long chunks** in the popup before clicking **Start**:
+## Studio Lookahead internals
 
 - **Non-DRM MSE sites (YouTube, etc.) — Single-Tab Pre-Loading:** RTSubs registers a lightweight `MAIN`-world `document_start` hook (`content/mse-hook.js`) that taps unencrypted `audio/*` MSE segments (`fMP4` / `WebM`) as the player naturally buffers 15–60 s ahead. Whenever no DRM (`video.mediaKeys`, `pssh`/`enca`/`sinf`, or WebM `ContentEncryption`) is present, RTSubs automatically skips opening a second tab and skips `tabCapture`, decoding buffered audio segments in-tab to 16 kHz PCM and streaming them into the local ASR server in **Studio Long-Chunk Mode** (`studioMode: true`). Subtitles land in IndexedDB ahead of the playhead with **zero warm-up delay** and **no second stream**.
 - **DRM sites (Netflix, Disney+, Prime Video) — Muted `3×`/`2×` Service Tab Fallback:**
@@ -128,16 +162,7 @@ For maximum subtitle accuracy with zero live-edge jitter, check **Lookahead dela
   3. **Sync, seeks & language re-sync:** Pausing or drifting throttles the lead tab automatically (`+4 s` / `+12 s` hysteresis); seeking to an already-cached timestamp plays immediately while seeking ahead re-buffers cleanly. If you change the player's audio language after starting, click **Re-sync lead tab (language)** in the popup to reload and re-align the lead tab.
   4. **Trade-offs & permissions:** On DRM sites, adds a ~3.5–5 s warm-up on start and uncached seeks and uses a second concurrent playback stream. Major streaming sites are pre-authorized; other websites request a one-time site permission on click.
 
----
-
-## Supported Languages
-
-Both backends support `auto` (automatic language detection) plus all 14 Cohere Transcribe 2.0 languages:
-Arabic (`ar`), German (`de`), Greek (`el`), English (`en`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`), Korean (`ko`), Dutch (`nl`), Polish (`pl`), Portuguese (`pt`), Vietnamese (`vi`), and Chinese (`zh`).
-
----
-
-## WebSocket / HTTP Protocol
+## WebSocket / HTTP protocol
 
 Both native servers expose the exact same local API on `127.0.0.1:8765`:
 
@@ -152,7 +177,7 @@ Both native servers expose the exact same local API on `127.0.0.1:8765`:
     - `{"type":"reset"}` — reset timeline, audio buffer, and speaker clusters
     - `{"type":"flush"}` — finalize any buffered speech and reply with `{"type":"flushed"}`
   - **Server → Client (Text JSON):**
-    - `{"type":"ready","backend":"...","platform":"...","engine":"...","model":"...","wordTimestamps":true,"diarization":"wespeaker-cam++","qualityMode":"nano","models":{"nano":true,"2bAvailable":true,"2bLoaded":false}}` (sent on connect and updated whenever `qualityMode` changes)
+    - `{"type":"ready","backend":"...","platform":"...","engine":"...","model":"...","wordTimestamps":true,"diarization":"pyannote3+resnet34","qualityMode":"nano","models":{"nano":true,"2bAvailable":true,"2bLoaded":false}}` (sent on connect and updated whenever `qualityMode` changes)
     - `{"type":"subtitle","id":1,"confirmedText":"...","liveText":"...","text":"...","tier":"fast"|"long","modelTier":"nano"|"2b","isFinal":false,"startSec":12.340,"endSec":14.560,"speakerId":0,"latencyMs":16.2,"audioSec":2.22,"words":[{"text":"Hello","start":12.340,"end":12.610,"speakerId":0}]}` (`words` is included on both `tier: "long"` and `isFinal: true` updates)
     - `{"type":"flushed"}`
     - `{"type":"error","message":"..."}`
