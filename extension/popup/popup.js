@@ -640,7 +640,6 @@ function renderSession() {
   const isCacheOnly = isCapturing && session.captureMode === 'cache-only';
   const isLookahead = isCapturing && session.captureMode === 'lookahead';
   const isMsePreload = isCapturing && session.captureMode === 'mse-preload';
-  const isBufferSubs = isCapturing && session.captureMode === 'buffer-subs';
   const isBusy = session.captureState === 'starting' || session.captureState === 'stopping';
   const probed = currentState.probedTab;
   const drmContext = isCurrentContextDrm();
@@ -674,12 +673,10 @@ function renderSession() {
   els.toggleBtn.classList.toggle('is-offline', showServerOff);
   if (session.captureState === 'starting') {
     els.toggleBtn.textContent =
-      session.captureMode === 'buffer-subs'
+      session.captureMode === 'mse-preload'
         ? 'Starting Buffer...'
-        : session.captureMode === 'mse-preload'
-          ? 'Starting Buffer...'
-          : session.captureMode === 'lookahead'
-            ? 'Starting Lookahead...'
+        : session.captureMode === 'lookahead'
+          ? 'Starting Lookahead...'
             : 'Starting...';
     els.toggleBtn.title = '';
   } else if (session.captureState === 'stopping') {
@@ -687,9 +684,6 @@ function renderSession() {
     els.toggleBtn.title = '';
   } else if (isCacheOnly) {
     els.toggleBtn.textContent = 'Stop Cached Subtitles';
-    els.toggleBtn.title = '';
-  } else if (isBufferSubs) {
-    els.toggleBtn.textContent = 'Stop Buffering';
     els.toggleBtn.title = '';
   } else if (isMsePreload) {
     els.toggleBtn.textContent = 'Stop Buffer Transcribe';
@@ -743,16 +737,7 @@ function renderSession() {
   if (isCapturing && !isCacheOnly && !isMsePreload) {
     const pct = Math.min(100, Math.round((session.audioRms || 0) * 650));
     els.meterFill.style.inlineSize = `${pct}%`;
-    if (isBufferSubs) {
-      if (Number.isFinite(session.leadTime) && Number.isFinite(session.activeMediaDuration) && session.activeMediaDuration > 0) {
-        const progressPct = Math.min(100, Math.round((session.leadTime / session.activeMediaDuration) * 100));
-        els.latencyChip.textContent = `${progressPct}%`;
-      } else if (Number.isFinite(session.leadTime)) {
-        els.latencyChip.textContent = formatClock(session.leadTime);
-      } else {
-        els.latencyChip.textContent = '';
-      }
-    } else if (isLookahead) {
+    if (isLookahead) {
       const cushion =
         Number.isFinite(session.leadTime) && Number.isFinite(session.viewerTime)
           ? Math.max(0, Math.round(session.leadTime - session.viewerTime))
@@ -792,12 +777,10 @@ function renderSession() {
       : label;
     els.mediaCacheInfo.textContent = label;
     els.mediaCacheInfo.title = titleLabel;
-    els.cachedReplayPill.hidden = !(isCapturing && (session.usingCache || isBufferSubs));
+    els.cachedReplayPill.hidden = !(isCapturing && session.usingCache);
     els.cachedReplayPill.textContent = isCacheOnly
       ? (drmContext ? 'Session replay' : 'Offline SRT')
-      : isBufferSubs
-        ? 'Buffering 3×'
-        : isMsePreload
+      : isMsePreload
           ? 'Pre-loaded'
           : isLookahead
             ? 'Studio Lookahead'
@@ -827,22 +810,6 @@ function renderSession() {
       els.statusBanner.textContent = drmContext
         ? `Playing buffered subtitles (session only) for${tabLabel}`
         : `Playing cached subtitles (offline) for${tabLabel}`;
-    } else if (isBufferSubs) {
-      const speedLabel =
-        Number.isFinite(session.leadCaptureSpeed) && session.leadCaptureSpeed > 1.05
-          ? ` at ${Number(session.leadCaptureSpeed).toFixed(1)}×`
-          : '';
-      const timePart = Number.isFinite(session.leadTime)
-        ? (Number.isFinite(session.activeMediaDuration) && session.activeMediaDuration > 0
-          ? `${formatClock(session.leadTime)} / ${formatClock(session.activeMediaDuration)}`
-          : formatClock(session.leadTime))
-        : 'starting...';
-      if (session.wsState === 'reconnecting') {
-        els.statusBanner.textContent = 'Reconnecting to local ASR server...';
-      } else {
-        els.statusBanner.textContent =
-          `Buffering subtitles${speedLabel} (${timePart} · ${displayCueCount} cues) — 1 tab`;
-      }
     } else if (isMsePreload) {
       if (session.wsState === 'reconnecting') {
         els.statusBanner.textContent = 'Reconnecting to local ASR server...';
