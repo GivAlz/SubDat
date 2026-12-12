@@ -49,9 +49,7 @@
   let leadDelaySec = 10;
   let targetPlaybackRate = 3.0;
   let didFallbackSpeed = false;
-  let bufferOnlyMode = false;
   let pausedByThrottle = false;
-  let endedNotified = false;
   let rateRetryWindowStart = 0;
   let rateRetryCount = 0;
   let stallTimer = null;
@@ -447,15 +445,11 @@
 
   function updateBannerText() {
     if (coverTitleEl) {
-      coverTitleEl.textContent = bufferOnlyMode
-        ? 'RTSubs — Buffering subtitles'
-        : 'This is a service tab for RTSubs';
+      coverTitleEl.textContent = 'This is a service tab for RTSubs';
     }
     if (coverSubtitleEl) {
       const speedText = formatSpeedLabel(targetPlaybackRate);
-      coverSubtitleEl.textContent = bufferOnlyMode
-        ? `Pre-transcribing audio at ${speedText}× speed for session replay. Leave this tab open — audio is muted here and restores automatically when done.`
-        : `Transcribing audio ahead at ${speedText}× speed for your main viewing tab. Keep this tab open — audio is muted here.`;
+      coverSubtitleEl.textContent = `Transcribing audio ahead at ${speedText}× speed for your main viewing tab. Keep this tab open — audio is muted here.`;
     }
     if (!coverStatusEl) return;
 
@@ -471,10 +465,8 @@
       ? ` / ${formatClockTime(video.duration)} (${Math.min(100, Math.round((video.currentTime / video.duration) * 100))}%)`
       : '';
 
-    if (endedNotified) {
-      coverStatusEl.textContent = `Completed · ${clock}${progressSuffix}`;
-    } else if (video.paused) {
-      coverStatusEl.textContent = pausedByThrottle && !bufferOnlyMode
+    if (video.paused) {
+      coverStatusEl.textContent = pausedByThrottle
         ? `Paused (buffer full) · ${clock}`
         : `Paused · ${clock}${progressSuffix}`;
     } else {
@@ -482,11 +474,7 @@
         Number.isFinite(video.playbackRate) && video.playbackRate > 0
           ? video.playbackRate
           : targetPlaybackRate;
-      const prefix = didFallbackSpeed
-        ? 'Fallback'
-        : bufferOnlyMode
-          ? 'Buffering'
-          : 'Active';
+      const prefix = didFallbackSpeed ? 'Fallback' : 'Active';
       coverStatusEl.textContent = `${prefix} · ${rate.toFixed(1)}× · ${clock}${progressSuffix}`;
     }
   }
@@ -779,39 +767,6 @@
       audioLanguage: detectedAudioLanguage || null,
       audioLanguageLabel: detectedAudioLanguageLabel || ''
     });
-
-    if (
-      bufferOnlyMode &&
-      !endedNotified &&
-      duration !== null &&
-      duration > 10 &&
-      currentTime >= duration - 2.0
-    ) {
-      notifyLeadEnded(video);
-    }
-  }
-
-  function notifyLeadEnded(video) {
-    if (endedNotified || restored) return;
-    endedNotified = true;
-    updateBannerText();
-    if (video && !video.paused) {
-      try {
-        video.pause();
-      } catch {
-        // Ignore
-      }
-    }
-    const mediaKey = deriveMediaKey(window.location.href, true);
-    const currentTime = video && Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
-    const duration = video && Number.isFinite(video.duration) ? video.duration : null;
-    sendRuntimeMessage({
-      type: 'LEAD_MEDIA_ENDED',
-      mediaKey,
-      currentTime,
-      duration,
-      hasDrm: Boolean(video && video.mediaKeys != null)
-    });
   }
 
   function detachVideo() {
@@ -886,11 +841,7 @@
       },
       onEnded: () => {
         if (boundVideo !== video || restored) return;
-        if (bufferOnlyMode) {
-          notifyLeadEnded(video);
-        } else {
-          sendLeadSync(video, true);
-        }
+        sendLeadSync(video, true);
       }
     };
 
@@ -1018,10 +969,6 @@
     if (message.drmMode === true) {
       drmMode = true;
     }
-    if (typeof message.bufferOnly === 'boolean') {
-      bufferOnlyMode = message.bufferOnly;
-      updateBannerText();
-    }
     if (Number.isFinite(Number(message.leadDelaySec))) {
       leadDelaySec = Math.max(5, Math.min(20, Number(message.leadDelaySec)));
       updateBannerText();
@@ -1041,7 +988,6 @@
     }
 
     if (action === 'init') {
-      endedNotified = false;
       pausedByThrottle = false;
       const targetTime = Number(message.initialTime);
       const wantsPlay = message.autoPlay !== false;
@@ -1090,7 +1036,7 @@
 
     if (action === 'pause') {
       pendingPlay = false;
-      pausedByThrottle = !bufferOnlyMode;
+      pausedByThrottle = true;
       if (video && !video.paused) {
         video.pause();
       }
