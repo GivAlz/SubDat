@@ -598,13 +598,38 @@ async function checkServerHealth(serverUrl) {
     currentState.serverStatus = 'offline';
     els.serverPill.textContent = 'Server offline';
     els.serverPill.className = 'pill pill-error';
-    els.backendMeta.textContent = 'Run ./start-server.sh (Mac: cohere-metal · Other: cohere-asr.c)';
+    els.backendMeta.textContent = 'Run ./start-server.sh, or scripts/install-native-host.sh once to auto-start it';
     syncQualityAvailability();
     renderSession();
     return false;
   } finally {
     clearTimeout(timer);
   }
+}
+
+// If the server is down, ask the service worker to launch it through the native
+// host, then wait for /health while the model loads.
+async function ensureServer(serverUrl) {
+  if (await checkServerHealth(serverUrl)) return true;
+  const res = await chrome.runtime.sendMessage({ type: 'ENSURE_SERVER' }).catch((err) => ({ ok: false, error: err.message }));
+  if (!res?.ok) {
+    els.backendMeta.textContent = `Auto-start unavailable (${res?.error || 'unknown error'}). Run scripts/install-native-host.sh once, or ./start-server.sh`;
+    return false;
+  }
+  els.serverPill.textContent = 'Starting server...';
+  els.serverPill.className = 'pill pill-checking';
+  els.backendMeta.textContent = 'Loading model (log: $TMPDIR/rtsubs-server.log)';
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const resp = await fetch(toHealthUrl(serverUrl), { signal: AbortSignal.timeout(1000) });
+      if (resp.ok) break;
+    } catch {
+      // still loading
+    }
+  }
+  return checkServerHealth(serverUrl);
 }
 
 function renderSession() {
@@ -1075,10 +1100,10 @@ async function handleToggleCapture() {
       return;
     }
     els.toggleBtn.disabled = true;
-    const ok = await checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+    const ok = await ensureServer(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
     if (!ok) {
       els.errorBanner.hidden = false;
-      els.errorBanner.textContent = 'Server is off — start it with ./start-server.sh';
+      els.errorBanner.textContent = 'Server is off — see the server status below';
       els.toggleBtn.disabled = false;
       return;
     }
@@ -2034,5 +2059,5 @@ document.addEventListener('DOMContentLoaded', async () => {
   wireEvents();
   await refreshState();
   await probeActiveTabCache();
-  await checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+  await ensureServer(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
 });

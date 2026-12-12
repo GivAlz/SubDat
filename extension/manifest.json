@@ -5,6 +5,7 @@
   "description": "Real-time on-device subtitles for any browser tab using Cohere Transcribe 2.0 (cohere-metal on macOS, cohere-asr.c on other systems).",
   "permissions": [
     "tabCapture",
+    "nativeMessaging",
     "offscreen",
     "scripting",
     "storage",

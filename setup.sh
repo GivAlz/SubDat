@@ -155,8 +155,11 @@ if [[ "${SKIP_MODEL}" -eq 0 ]]; then
   fi
 fi
 
+echo "==> Registering the native messaging host so the extension can start the server itself..."
+"${ROOT_DIR}/scripts/install-native-host.sh" || echo "    (skipped; run scripts/install-native-host.sh after installing Chrome)"
+
 echo ""
 echo "Done! Next steps:"
-echo "  1. Start the local ASR server:  ./start-server.sh"
-echo "  2. In Chrome, open chrome://extensions, enable Developer mode, click 'Load unpacked', and select:"
+echo "  1. In Chrome, open chrome://extensions, enable Developer mode, click 'Load unpacked', and select:"
 echo "     ${ROOT_DIR}/extension"
+echo "  2. Open the RTSubs popup: the server starts automatically (or run ./start-server.sh yourself)."

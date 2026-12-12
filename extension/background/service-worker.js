@@ -31,6 +31,9 @@ import {
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
 const MAX_TRANSCRIPT_ITEMS = 5000;
 const DRM_PURGE_ALARM_NAME = 'rtsubs-drm-purge';
+const NATIVE_HOST_NAME = 'com.rtsubs.server';
+const SERVER_IDLE_ALARM_NAME = 'rtsubs-server-idle';
+const SERVER_IDLE_MINUTES = 15;
 const DRM_TAB_MAP_KEY = 'rtsubsDrmTabMap';
 const DRM_WINDOW_REFRESH_DELTA_SEC = 6;
 const DYNAMIC_MSE_SCRIPT_ID = 'rtsubs-dynamic-mse-hook';
@@ -139,6 +142,38 @@ async function updateBadge(captureState, wsState, captureMode = 'live') {
   } catch {
     // Ignore badge errors
   }
+}
+
+// Chrome launches scripts/native-host.sh on connectNative; the host runs the ASR
+// server and stops it when this port closes. An open native port also keeps the
+// service worker alive, so this variable survives until we disconnect.
+let nativeServerPort = null;
+
+async function ensureNativeServer() {
+  await chrome.alarms.create(SERVER_IDLE_ALARM_NAME, { delayInMinutes: SERVER_IDLE_MINUTES });
+  if (nativeServerPort) return { ok: true };
+  const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+  nativeServerPort = port;
+  // A missing/unregistered host fails asynchronously via onDisconnect.
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ ok: true }), 500);
+    port.onDisconnect.addListener(() => {
+      const error = chrome.runtime.lastError?.message || 'Native host exited';
+      if (nativeServerPort === port) nativeServerPort = null;
+      clearTimeout(timer);
+      resolve({ ok: false, error });
+    });
+  });
+}
+
+async function handleServerIdleAlarm() {
+  const session = await getSession();
+  if (session.captureState !== 'idle') {
+    await chrome.alarms.create(SERVER_IDLE_ALARM_NAME, { delayInMinutes: SERVER_IDLE_MINUTES });
+    return;
+  }
+  nativeServerPort?.disconnect();
+  nativeServerPort = null;
 }
 
 async function hasOffscreenDocument() {
@@ -1916,6 +1951,8 @@ if (chrome.alarms?.onAlarm) {
     if (alarm?.name === DRM_PURGE_ALARM_NAME) {
       await purgeExpiredSessionCaches();
       await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
+    } else if (alarm?.name === SERVER_IDLE_ALARM_NAME) {
+      await handleServerIdleAlarm();
     }
   });
 }
@@ -2242,6 +2279,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             cueCount: record.cues.length,
             coveredRangesCount: record.coveredRanges.length
           });
+          break;
+        }
+
+        case 'ENSURE_SERVER': {
+          sendResponse(await ensureNativeServer());
           break;
         }
 
