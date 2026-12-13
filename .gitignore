@@ -28,3 +28,4 @@ tests/e2e/node_modules/
 AGENTS.md
 GEMINI.md
 opencode.json
+scripts/generate_icons.py
