@@ -1,6 +1,7 @@
 {
   "name": "subdat-e2e",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "test": "node --test --test-concurrency=1 --test-timeout=600000"
