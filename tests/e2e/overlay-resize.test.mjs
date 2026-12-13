@@ -96,7 +96,7 @@ const summary = (m) => ({
 });
 
 for (const [name, cueText] of Object.entries(CUES)) test(`long cached cue (${name}) fills a widened subtitle box`, async () => {
-  const srtPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rtsubs-srt-')), 'long.srt');
+  const srtPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-srt-')), 'long.srt');
   fs.writeFileSync(srtPath, `1\n00:00:00,000 --> 00:01:00,000\n${cueText}\n`);
   assert.ok(cueText.length >= 190, `cue is ${cueText.length} chars`);
 

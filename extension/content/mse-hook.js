@@ -1,5 +1,5 @@
 /**
- * RTSubs Non-DRM MSE Audio Pre-Loader Hook (MAIN world, document_start).
+ * SubDat Non-DRM MSE Audio Pre-Loader Hook (MAIN world, document_start).
  * Transparently observes unencrypted audio/* SourceBuffer appends on MSE players
  * (e.g. YouTube), extracts exact media timestamps from fMP4 (mdhd/tfdt) or WebM
  * (TimecodeScale/Cluster Timecode) headers, retains a bounded idle ring buffer,
@@ -517,8 +517,8 @@
   }
 
   if (typeof window === 'undefined') return;
-  if (window.__rtsubsMseHookInstalled) return;
-  window.__rtsubsMseHookInstalled = true;
+  if (window.__subdatMseHookInstalled) return;
+  window.__subdatMseHookInstalled = true;
 
   // Inside an embedded player iframe (e.g. iene.mediaset.it embeds a mediasetplay
   // player), the overlay lives in the top frame: send segments and status there.
@@ -543,7 +543,7 @@
     mediaSource: null, // the one holding the tracked audio, for live detection
     liveSamples: [] // [{ t, end }] of mediaSource.duration, last 30 s
   };
-  window.__rtsubsMseAudioLang = null;
+  window.__subdatMseAudioLang = null;
 
   function hasDrmVideo() {
     try {
@@ -564,7 +564,7 @@
     state.mimeType = '';
     state.hasPureAudio = false;
     state.audioLanguage = null;
-    window.__rtsubsMseAudioLang = null;
+    window.__subdatMseAudioLang = null;
     state.encrypted = false;
     state.ringBuffer = [];
     state.ringBytes = 0;
@@ -650,7 +650,7 @@
     const initAndMediaBuffer = concatBuffers(seg.initBytes, seg.bytes);
     overlayWindow.postMessage(
       {
-        source: 'rtsubs-mse',
+        source: 'subdat-mse',
         type: 'MSE_SEGMENT',
         initAndMediaBuffer,
         startSec: seg.startSec,
@@ -666,7 +666,7 @@
     if (meta.encrypted || state.encrypted || hasDrmVideo()) {
       state.encrypted = true;
       state.audioLanguage = null;
-      window.__rtsubsMseAudioLang = null;
+      window.__subdatMseAudioLang = null;
       state.ringBuffer = [];
       state.ringBytes = 0;
       return;
@@ -716,7 +716,7 @@
       return;
     }
     const origAddSourceBuffer = MsClass.prototype.addSourceBuffer;
-    MsClass.prototype.addSourceBuffer = function rtsubsAddSourceBuffer(mimeType) {
+    MsClass.prototype.addSourceBuffer = function subdatAddSourceBuffer(mimeType) {
       const sb = origAddSourceBuffer.apply(this, arguments);
       try {
         const trackable = isTrackableMime(mimeType);
@@ -758,7 +758,7 @@
   ) {
     const origAppendBuffer = window.SourceBuffer.prototype.appendBuffer;
 
-    window.SourceBuffer.prototype.appendBuffer = function rtsubsAppendBuffer(data) {
+    window.SourceBuffer.prototype.appendBuffer = function subdatAppendBuffer(data) {
       const meta = trackedBuffers.get(this);
       if (!meta) {
         return origAppendBuffer.call(this, data);
@@ -785,7 +785,7 @@
             meta.encrypted = true;
             state.encrypted = true;
             state.audioLanguage = null;
-            window.__rtsubsMseAudioLang = null;
+            window.__subdatMseAudioLang = null;
             state.ringBuffer = [];
             state.ringBytes = 0;
           } else {
@@ -802,7 +802,7 @@
               meta.encrypted = true;
               state.encrypted = true;
               state.audioLanguage = null;
-              window.__rtsubsMseAudioLang = null;
+              window.__subdatMseAudioLang = null;
               state.ringBuffer = [];
               state.ringBytes = 0;
             } else {
@@ -830,7 +830,7 @@
                     state.mimeType = meta.mimeType;
                     if (info.audioLanguage) {
                       state.audioLanguage = info.audioLanguage;
-                      window.__rtsubsMseAudioLang = state.audioLanguage || null;
+                      window.__subdatMseAudioLang = state.audioLanguage || null;
                     }
                   }
                 }
@@ -850,7 +850,7 @@
               meta.encrypted = true;
               state.encrypted = true;
               state.audioLanguage = null;
-              window.__rtsubsMseAudioLang = null;
+              window.__subdatMseAudioLang = null;
               state.ringBuffer = [];
               state.ringBytes = 0;
             } else {
@@ -921,7 +921,7 @@
   window.addEventListener('yt-navigate-finish', checkUrlChange);
 
   window.addEventListener('message', (event) => {
-    if ((event.source !== window && event.source !== window.top) || !event.data || event.data.source !== 'rtsubs-ext') return;
+    if ((event.source !== window && event.source !== window.top) || !event.data || event.data.source !== 'subdat-ext') return;
 
     const msg = event.data;
     if (msg.type === 'MSE_PROBE') {
@@ -930,14 +930,14 @@
       if (drm) {
         state.encrypted = true;
         state.audioLanguage = null;
-        window.__rtsubsMseAudioLang = null;
+        window.__subdatMseAudioLang = null;
         state.ringBuffer = [];
         state.ringBytes = 0;
       }
       const live = liveNow();
       event.source.postMessage(
         {
-          source: 'rtsubs-mse',
+          source: 'subdat-mse',
           type: 'MSE_STATUS',
           requestId: msg.requestId ?? null,
           hookInstalled: true,
@@ -959,7 +959,7 @@
       if (state.encrypted || hasDrmVideo()) {
         state.encrypted = true;
         state.audioLanguage = null;
-        window.__rtsubsMseAudioLang = null;
+        window.__subdatMseAudioLang = null;
         state.streaming = false;
         state.ringBuffer = [];
         state.ringBytes = 0;
@@ -992,7 +992,7 @@
       if (!v) return;
       overlayWindow.postMessage(
         {
-          source: 'rtsubs-mse',
+          source: 'subdat-mse',
           type: 'REMOTE_VIDEO',
           event,
           currentTime: v.currentTime,

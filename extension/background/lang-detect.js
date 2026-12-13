@@ -1,5 +1,5 @@
 /**
- * RTSubs Audio & Text Language Detection Helpers (ES module, zero dependencies).
+ * SubDat Audio & Text Language Detection Helpers (ES module, zero dependencies).
  * - Normalizes player audio track tags, ISO-639-2 codes, and display names
  *   into canonical 2-letter lowercase ISO-639-1 codes.
  * - Resolves effective cache and ASR languages when settings.language === 'auto'.

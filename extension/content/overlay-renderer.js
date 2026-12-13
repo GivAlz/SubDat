@@ -1,9 +1,9 @@
 /**
- * RTSubs subtitle overlay renderer (content script, isolated world).
+ * SubDat subtitle overlay renderer (content script, isolated world).
  * Display only: draws whatever render model the engine (overlay.js) hands it,
  * and reports user actions back through onAction. Never calls chrome.* APIs.
  *
- *   const renderer = globalThis.__rtsubsCreateRenderer({ onAction, mode: 'windowed' });
+ *   const renderer = globalThis.__subdatCreateRenderer({ onAction, mode: 'windowed' });
  *   renderer.render(model); renderer.destroy();
  *
  * Render model (plain JSON, structured-clone safe):
@@ -11,7 +11,7 @@
  *     visible: boolean,            // false: hide; no other field is read
  *     drm: boolean,                // non-selectable captions
  *     dot: 'ok' | 'warn' | 'error',
- *     statusLabel: string,         // toolbar label, e.g. "RTSubs · Cached"
+ *     statusLabel: string,         // toolbar label, e.g. "SubDat · Cached"
  *     latencyText: string,         // '' hides it
  *     forceToolbar: boolean,       // keep the toolbar shown (error / lookahead buffering)
  *     message: null | { kind: 'error' | 'status', text: string }, // replaces the captions
@@ -28,12 +28,12 @@
  *   { type: 'setCaptionLines', value, persist }    // value lines | null
  *   { type: 'stop' }
  *
- * Pure layout helpers are also exposed as globalThis.__rtsubsOverlayLayout.
+ * Pure layout helpers are also exposed as globalThis.__subdatOverlayLayout.
  */
 (() => {
-  if (globalThis.__rtsubsCreateRenderer) return;
+  if (globalThis.__subdatCreateRenderer) return;
 
-  const HOST_ID = 'rtsubs-overlay-host';
+  const HOST_ID = 'subdat-overlay-host';
 
   const SPEAKER_PALETTE = [
     '#FFFFFF',
@@ -379,7 +379,7 @@
     return { ...cue, text, confirmedText: text, words: words.slice(from, to) };
   }
 
-  globalThis.__rtsubsOverlayLayout = {
+  globalThis.__subdatOverlayLayout = {
     clampMaxLines,
     clampMaxCharsPerLine,
     clampFontSize,
@@ -406,7 +406,7 @@
 
   // mode: 'windowed' (the engine's instance in the top frame) or 'fullscreen' (the
   // instance overlay-frame-host.js creates inside a fullscreen player frame). Informational.
-  globalThis.__rtsubsCreateRenderer = function ({ onAction, mode }) {
+  globalThis.__subdatCreateRenderer = function ({ onAction, mode }) {
     let hostEl = null;
     let shadowRoot = null;
     let containerEl = null;
@@ -451,10 +451,10 @@
               all: initial;
               color-scheme: dark;
               font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-              --rtsubs-font-size: 22px;
-              --rtsubs-bg-alpha: 0.82;
-              --rtsubs-min-lines: 2;
-              --rtsubs-caption-width: min(86vw, 680px);
+              --subdat-font-size: 22px;
+              --subdat-bg-alpha: 0.82;
+              --subdat-min-lines: 2;
+              --subdat-caption-width: min(86vw, 680px);
             }
           }
 
@@ -464,7 +464,7 @@
               inset-block-end: 7vh;
               inset-inline-start: 50%;
               transform: translateX(-50%);
-              inline-size: min(98vw, max(min(92vw, 960px), var(--rtsubs-caption-width)));
+              inline-size: min(98vw, max(min(92vw, 960px), var(--subdat-caption-width)));
               pointer-events: auto;
               display: flex;
               flex-direction: column;
@@ -619,19 +619,19 @@
             .resize-handle[data-edge="bottom-left"] { inset-block-end: -7px; inset-inline-start: -7px; cursor: nesw-resize; }
 
             .caption-box {
-              inline-size: var(--rtsubs-caption-width);
+              inline-size: var(--subdat-caption-width);
               max-inline-size: 100%;
               box-sizing: border-box;
               padding-block: 10px;
               padding-inline: 18px;
               border-radius: 12px;
-              background: rgba(8, 12, 20, var(--rtsubs-bg-alpha));
+              background: rgba(8, 12, 20, var(--subdat-bg-alpha));
               box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
               border: 1px solid rgba(255, 255, 255, 0.12);
               color: #ffffff;
               text-align: start;
               line-height: 1.36;
-              font-size: var(--rtsubs-font-size);
+              font-size: var(--subdat-font-size);
               font-weight: 500;
               text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
               transition: opacity 200ms ease;
@@ -643,7 +643,7 @@
             }
 
             .caption-box.has-captions {
-              min-block-size: calc(var(--rtsubs-font-size) * 1.36 * var(--rtsubs-min-lines, 2) + 24px);
+              min-block-size: calc(var(--subdat-font-size) * 1.36 * var(--subdat-min-lines, 2) + 24px);
             }
 
             .overlay.is-drm .caption-box {
@@ -705,7 +705,7 @@
         <div class="overlay is-hidden show-toolbar" part="overlay">
           <div class="toolbar" part="toolbar" title="Drag to reposition subtitles">
             <span class="dot" aria-hidden="true"></span>
-            <span class="status-text">RTSubs</span>
+            <span class="status-text">SubDat</span>
             <span class="latency"></span>
             <button type="button" class="tool-btn" data-action="smaller" aria-label="Decrease subtitle font size">A-</button>
             <button type="button" class="tool-btn" data-action="larger" aria-label="Increase subtitle font size">A+</button>
@@ -934,16 +934,16 @@
       if (!wasVisible) promoteToTopLayer();
       containerEl.classList.remove('is-hidden');
       containerEl.classList.toggle('is-drm', Boolean(model.drm));
-      hostEl.style.setProperty('--rtsubs-font-size', `${clampFontSize(settings.fontSize)}px`);
+      hostEl.style.setProperty('--subdat-font-size', `${clampFontSize(settings.fontSize)}px`);
       const captionWidth = clampCaptionWidth(settings.captionWidth);
       if (captionWidth) {
-        hostEl.style.setProperty('--rtsubs-caption-width', `${captionWidth}px`);
+        hostEl.style.setProperty('--subdat-caption-width', `${captionWidth}px`);
       } else {
-        hostEl.style.removeProperty('--rtsubs-caption-width');
+        hostEl.style.removeProperty('--subdat-caption-width');
       }
-      hostEl.style.setProperty('--rtsubs-bg-alpha', String(clampOpacity(settings.overlayOpacity)));
+      hostEl.style.setProperty('--subdat-bg-alpha', String(clampOpacity(settings.overlayOpacity)));
       const captionLines = clampCaptionLines(settings.captionLines);
-      hostEl.style.setProperty('--rtsubs-min-lines', String(captionLines ?? Math.min(2, clampMaxLines(settings.maxLines))));
+      hostEl.style.setProperty('--subdat-min-lines', String(captionLines ?? Math.min(2, clampMaxLines(settings.maxLines))));
 
       const dot = shadowRoot.querySelector('.dot');
       dot.classList.remove('is-warn', 'is-error');

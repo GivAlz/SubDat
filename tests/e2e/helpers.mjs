@@ -192,7 +192,7 @@ export async function startMockServer() {
 // Copy of extension/ whose manifest pre-grants `hosts` (stands in for an accepted
 // "Enable Buffer for this site" prompt). The real manifest is never touched.
 export function extensionCopyGranting(hosts) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtsubs-ext-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-ext-'));
   fs.cpSync(EXTENSION_DIR, dir, { recursive: true });
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -295,7 +295,7 @@ export function attachFakeAsr(httpServer) {
   wss.on('connection', (ws) => {
     const s = { total: 0, base: null, baseSample: 0, rate: 1, paused: false, tone: null, quiet: 0, frame: [], id: 0 };
     const send = (o) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(o));
-    // TranscriberSession.swift sampleToTimeSec / rtsubs_server.c session_sample_to_sec
+    // TranscriberSession.swift sampleToTimeSec / subdat_server.c session_sample_to_sec
     const toSec = (sample) =>
       s.base === null ? sample / RATE : Math.max(0, s.base + ((sample - s.baseSample) / RATE) * s.rate);
     const finishTone = () => {

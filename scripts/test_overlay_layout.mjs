@@ -9,8 +9,8 @@ const ctx = { innerWidth: 1280, OffscreenCanvas: class { getContext() { return {
 ctx.globalThis = ctx;
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
-const L = ctx.__rtsubsOverlayLayout;
-assert.ok(L, '__rtsubsOverlayLayout not exposed');
+const L = ctx.__subdatOverlayLayout;
+assert.ok(L, '__subdatOverlayLayout not exposed');
 
 // Fake measurer: glyph width scales with font size, so font/width effects are testable.
 const measure = (t, fs) => t.length * fs * 0.5;

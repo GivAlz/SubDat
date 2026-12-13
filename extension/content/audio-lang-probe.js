@@ -1,13 +1,13 @@
 /**
- * RTSubs Audio Track Language Probe (MAIN world, strictly read-only).
+ * SubDat Audio Track Language Probe (MAIN world, strictly read-only).
  * Reads active audio track metadata from streaming players, HTML5 <video>,
  * or non-DRM MSE init headers and bridges updates to ISOLATED world scripts.
  * Never intercepts or modifies MSE, EME, network requests, or DRM streams.
  */
 (() => {
   if (typeof window === 'undefined') return;
-  if (window.__rtsubsAudioLangProbeInstalled) return;
-  window.__rtsubsAudioLangProbeInstalled = true;
+  if (window.__subdatAudioLangProbeInstalled) return;
+  window.__subdatAudioLangProbeInstalled = true;
 
   const POLL_INTERVAL_MS = 1200;
   const CLICK_DEBOUNCE_MS = 350;
@@ -485,10 +485,10 @@
       }
 
       // Tertiary: non-DRM MSE init segment language
-      if (!hasDrmVideo() && typeof window.__rtsubsMseAudioLang === 'string') {
-        const lang = normalizeAudioLanguage(window.__rtsubsMseAudioLang);
+      if (!hasDrmVideo() && typeof window.__subdatMseAudioLang === 'string') {
+        const lang = normalizeAudioLanguage(window.__subdatMseAudioLang);
         if (lang) {
-          return makeResult(lang, window.__rtsubsMseAudioLang, 'mse-mdhd', lang);
+          return makeResult(lang, window.__subdatMseAudioLang, 'mse-mdhd', lang);
         }
       }
     } catch {
@@ -670,10 +670,10 @@
       }
 
       // 3. Non-DRM MSE audio track language
-      if (!hasDrmVideo() && typeof window.__rtsubsMseAudioLang === 'string') {
-        const lang = normalizeAudioLanguage(window.__rtsubsMseAudioLang);
+      if (!hasDrmVideo() && typeof window.__subdatMseAudioLang === 'string') {
+        const lang = normalizeAudioLanguage(window.__subdatMseAudioLang);
         if (lang) {
-          return makeResult(lang, window.__rtsubsMseAudioLang, 'mse-mdhd', lang);
+          return makeResult(lang, window.__subdatMseAudioLang, 'mse-mdhd', lang);
         }
       }
     } catch {
@@ -703,7 +703,7 @@
       lastEmittedTrackId = nextTrackId;
       window.postMessage(
         {
-          source: 'rtsubs-audio-lang',
+          source: 'subdat-audio-lang',
           type: 'AUDIO_LANG_CHANGED',
           language: nextLang,
           label: res.label || '',
@@ -716,7 +716,7 @@
   }
 
   window.addEventListener('message', (event) => {
-    if (event.source !== window || !event.data || event.data.source !== 'rtsubs-ext') return;
+    if (event.source !== window || !event.data || event.data.source !== 'subdat-ext') return;
     if (event.data.type !== 'AUDIO_LANG_PROBE') return;
 
     const res = detectAudioLanguage();
@@ -724,7 +724,7 @@
     lastEmittedTrackId = res.trackId || '';
     window.postMessage(
       {
-        source: 'rtsubs-audio-lang',
+        source: 'subdat-audio-lang',
         type: 'AUDIO_LANG_STATUS',
         requestId: event.data.requestId ?? null,
         language: res.language || null,

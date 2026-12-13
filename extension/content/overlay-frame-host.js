@@ -1,5 +1,5 @@
 /**
- * RTSubs fullscreen renderer host (content script, isolated world, all frames).
+ * SubDat fullscreen renderer host (content script, isolated world, all frames).
  * Only acts in subframes: when this frame's document goes fullscreen (an embedded
  * player in a cross-origin iframe), it tells the service worker, which then relays
  * the top-frame engine's render models here (RENDER_MODEL) and this frame's renderer
@@ -7,8 +7,8 @@
  * Injected after overlay-renderer.js.
  */
 (() => {
-  if (window.top === window || window.__rtsubsFrameHostInstalled) return;
-  window.__rtsubsFrameHostInstalled = true;
+  if (window.top === window || window.__subdatFrameHostInstalled) return;
+  window.__subdatFrameHostInstalled = true;
 
   let renderer = null;
   let active = false;
@@ -35,7 +35,7 @@
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message?.type !== 'RENDER_MODEL' || !active || !message.model) return;
-    renderer ??= globalThis.__rtsubsCreateRenderer({
+    renderer ??= globalThis.__subdatCreateRenderer({
       onAction: (action) => send({ type: 'FRAME_RENDERER_ACTION', action }),
       mode: 'fullscreen'
     });

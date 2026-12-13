@@ -324,7 +324,7 @@ export function loadModel(onProgress = null) {
       dtype,
       progress_callback: (p) => onProgress?.(p)
     });
-    console.info(`[rtsubs] browser ASR ready: ${MODEL_ID} (${dtype}) on ${device}`);
+    console.info(`[subdat] browser ASR ready: ${MODEL_ID} (${dtype}) on ${device}`);
     return { asr, device, dtype };
   })().catch((err) => {
     modelPromise = null;
@@ -409,7 +409,7 @@ export class BrowserEngine {
     try {
       const { device } = await loading;
       if (this.readyState !== BrowserEngine.CONNECTING) return;
-      console.info(`[rtsubs] browser engine using ${device}`);
+      console.info(`[subdat] browser engine using ${device}`);
       this.readyState = BrowserEngine.OPEN;
       this.onopen?.({});
       this.emit({
@@ -426,7 +426,7 @@ export class BrowserEngine {
     } catch (err) {
       if (this.readyState === BrowserEngine.CLOSED) return;
       this.lastError = `Browser model failed to load: ${err?.message || err}`;
-      console.error('[rtsubs]', this.lastError);
+      console.error('[subdat]', this.lastError);
       this.onerror?.({});
       this.close();
     }

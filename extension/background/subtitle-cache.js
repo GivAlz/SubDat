@@ -1,13 +1,13 @@
 /**
- * RTSubs IndexedDB Per-Title Per-Language Subtitle Cache.
+ * SubDat IndexedDB Per-Title Per-Language Subtitle Cache.
  * Stores finalized timestamped subtitle cues and merged covered playback ranges
  * keyed by `${mediaKey}::${language}` so rewatching or seeking replays instantly.
  */
 
-export const DB_NAME = 'rtsubs-cache-v1';
+export const DB_NAME = 'subdat-cache-v1';
 export const DB_VERSION = 1;
 export const STORE_NAME = 'titles';
-export const SESSION_CACHE_STORAGE_KEY = 'rtsubsSessionCaches';
+export const SESSION_CACHE_STORAGE_KEY = 'subdatSessionCaches';
 export const MAX_SESSION_CACHE_TITLES = 6;
 export const DRM_GRACE_TTL_MS = 5 * 60 * 1000;
 export const DRM_WINDOW_RADIUS_SEC = 15;
