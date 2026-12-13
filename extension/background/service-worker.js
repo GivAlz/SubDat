@@ -64,8 +64,7 @@ const DEFAULT_SETTINGS = {
   overlayOpacity: 0.82,
   // Fullscreen sizes, kept apart from the windowed ones (null: auto / use fontSize).
   fullscreenFontSize: null,
-  fullscreenCaptionWidth: null,
-  fullscreenCaptionLines: null
+  fullscreenCaptionWidth: null
 };
 
 // A live stream watched at least this far behind its edge gets Buffer Transcribe (popup.js has the same).

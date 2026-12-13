@@ -56,11 +56,9 @@
       maxCharsPerLine: 42,
       overlayOpacity: 0.82,
       captionWidth: null, // px once the user drags a side edge of the caption box
-      captionLines: null, // line count once the user drags the top/bottom edge
       // Fullscreen keeps its own sizes (null: auto; font size null: use fontSize).
       fullscreenFontSize: null,
-      fullscreenCaptionWidth: null,
-      fullscreenCaptionLines: null
+      fullscreenCaptionWidth: null
     },
     rafPending: false,
     autoClearTimer: null,
@@ -96,7 +94,6 @@
     clampMaxCharsPerLine,
     clampFontSize,
     clampOpacity,
-    clampCaptionLines,
     normalizeSpeakerId,
     cleanText,
     tokenizeText,
@@ -1415,17 +1412,11 @@
     if (incoming.captionWidth !== undefined) {
       state.settings.captionWidth = normalizeCaptionWidth(incoming.captionWidth);
     }
-    if (incoming.captionLines !== undefined) {
-      state.settings.captionLines = clampCaptionLines(incoming.captionLines);
-    }
     if (incoming.fullscreenFontSize !== undefined) {
       state.settings.fullscreenFontSize = incoming.fullscreenFontSize == null ? null : clampFontSize(incoming.fullscreenFontSize);
     }
     if (incoming.fullscreenCaptionWidth !== undefined) {
       state.settings.fullscreenCaptionWidth = normalizeCaptionWidth(incoming.fullscreenCaptionWidth);
-    }
-    if (incoming.fullscreenCaptionLines !== undefined) {
-      state.settings.fullscreenCaptionLines = clampCaptionLines(incoming.fullscreenCaptionLines);
     }
   }
 
@@ -1444,8 +1435,8 @@
   function sizeSettings() {
     const s = state.settings;
     return isFullscreenMode()
-      ? { fontSize: s.fullscreenFontSize ?? s.fontSize, captionWidth: s.fullscreenCaptionWidth, captionLines: s.fullscreenCaptionLines }
-      : { fontSize: s.fontSize, captionWidth: s.captionWidth, captionLines: s.captionLines };
+      ? { fontSize: s.fullscreenFontSize ?? s.fontSize, captionWidth: s.fullscreenCaptionWidth }
+      : { fontSize: s.fontSize, captionWidth: s.captionWidth };
   }
 
   function normalizeSegment(sub) {
@@ -1771,12 +1762,11 @@
       state.settings[settingKey] = clampFontSize(action.value);
       persistSettings({ [settingKey]: state.settings[settingKey] });
       scheduleRender();
-    } else if (action.type === 'setCaptionWidth' || action.type === 'setCaptionLines') {
+    } else if (action.type === 'setCaptionWidth' || action.type === 'setMaxLines') {
+      // Line count is one setting (the popup slider), the same windowed and fullscreen.
       const isWidth = action.type === 'setCaptionWidth';
-      const settingKey = isWidth
-        ? (fs ? 'fullscreenCaptionWidth' : 'captionWidth')
-        : (fs ? 'fullscreenCaptionLines' : 'captionLines');
-      state.settings[settingKey] = isWidth ? normalizeCaptionWidth(action.value) : clampCaptionLines(action.value);
+      const settingKey = isWidth ? (fs ? 'fullscreenCaptionWidth' : 'captionWidth') : 'maxLines';
+      state.settings[settingKey] = isWidth ? normalizeCaptionWidth(action.value) : clampMaxLines(action.value);
       scheduleRender();
       if (action.persist) {
         persistSettings({ [settingKey]: state.settings[settingKey] });

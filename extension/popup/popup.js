@@ -52,7 +52,8 @@ const els = {
   qualitySelect: document.getElementById('quality-select'),
   qualityHint: document.getElementById('quality-hint'),
   stepSelect: document.getElementById('step-select'),
-  linesSelect: document.getElementById('lines-select'),
+  linesRange: document.getElementById('lines-range'),
+  linesValue: document.getElementById('lines-value'),
   fontRange: document.getElementById('font-range'),
   fontValue: document.getElementById('font-value'),
   opacityRange: document.getElementById('opacity-range'),
@@ -1157,6 +1158,13 @@ function renderTranscript() {
   els.transcriptBox.scrollTop = els.transcriptBox.scrollHeight;
 }
 
+// 2-5, as the overlay clamps it; also set by dragging the subtitle box's top/bottom edge.
+function showMaxLines(value) {
+  const lines = Math.max(2, Math.min(5, Math.round(Number(value)) || 2));
+  els.linesRange.value = String(lines);
+  els.linesValue.textContent = String(lines);
+}
+
 function applySettingsToForm(settings) {
   if (!settings) return;
   els.languageSelect.value = settings.language || 'auto';
@@ -1171,7 +1179,7 @@ function applySettingsToForm(settings) {
     : (stepMs <= 325 ? 250 : stepMs <= 575 ? 400 : 750);
   els.stepSelect.value = String(matchedStep);
 
-  els.linesSelect.value = String(Number(settings.maxLines) === 3 ? 3 : 2);
+  showMaxLines(settings.maxLines);
   els.fontRange.value = String(settings.fontSize || 22);
   els.fontValue.textContent = `${settings.fontSize || 22} px`;
   const opacityPct = Math.max(30, Math.min(100, Math.round((settings.overlayOpacity ?? 0.82) * 100)));
@@ -2065,8 +2073,9 @@ function wireEvents() {
     saveSetting({ stepMs: Number(els.stepSelect.value) });
   });
 
-  els.linesSelect.addEventListener('change', () => {
-    saveSetting({ maxLines: Number(els.linesSelect.value) });
+  els.linesRange.addEventListener('input', () => {
+    showMaxLines(els.linesRange.value);
+    saveSetting({ maxLines: Number(els.linesRange.value) });
   });
 
   els.fontRange.addEventListener('input', () => {
@@ -2356,6 +2365,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   chrome.storage.onChanged.addListener((changes) => {
     if (changes.speedStats || changes.speedHistory) renderStats();
     if (changes.activeEngine) renderEngineChip();
+    if (changes.settings?.newValue) showMaxLines(changes.settings.newValue.maxLines); // box edge dragged
     if (changes.browserModel && currentState.serverStatus !== 'online') checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
     if (changes.transcribedSec || changes.activeMediaDuration) refreshState(); // "x% transcribed"
   });

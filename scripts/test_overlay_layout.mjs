@@ -14,7 +14,7 @@ assert.ok(L, '__subdatOverlayLayout not exposed');
 
 // Fake measurer: glyph width scales with font size, so font/width effects are testable.
 const measure = (t, fs) => t.length * fs * 0.5;
-const base = { fontSize: 22, maxLines: 2, maxCharsPerLine: 30, overlayOpacity: 0.8, captionWidth: null, captionLines: null };
+const base = { fontSize: 22, maxLines: 2, maxCharsPerLine: 30, overlayOpacity: 0.8, captionWidth: null };
 const text = 'The quick brown fox jumps over the lazy dog and keeps running through the forest until night falls. '.repeat(3).trim();
 const seg = (id, speakerId, t) => ({ id, speakerId, confirmedText: t, liveText: '', words: null, isFinal: true });
 const lay = (segs, s) => L.computeDisplayLines(segs, { ...base, ...s }, null, measure);
@@ -26,16 +26,25 @@ const checks = {
     assert.ok(maxChars(r) <= 30, `got ${maxChars(r)}`);
   },
   'only last maxLines kept'() {
-    const all = lay([seg('a', 0, text)], { maxLines: 4, captionLines: 12 });
+    const all = lay([seg('a', 0, text)], { maxLines: 5 });
     assert.ok(all.visibleLines.length > 2, 'text should wrap to >2 lines');
     const r = lay([seg('a', 0, text)], { maxLines: 2 });
     assert.equal(r.visibleLines.length, 2);
     const tail = all.visibleLines.slice(-2).map((l) => l.charCount);
     assert.deepEqual(r.visibleLines.map((l) => l.charCount), tail);
   },
-  'captionLines overrides maxLines'() {
-    assert.equal(L.effectiveMaxLines({ maxLines: 2, captionLines: 3 }), 3);
-    assert.equal(lay([seg('a', 0, text)], { maxLines: 1, captionLines: 3 }).visibleLines.length, 3);
+  'line count is exactly maxLines (2-5), live and balanced'() {
+    const long = text.repeat(2);
+    for (const n of [2, 3, 4, 5]) {
+      assert.equal(lay([seg('a', 0, long)], { maxLines: n }).visibleLines.length, n);
+      assert.equal(lay([seg('a', 0, long)], { maxLines: n, balanced: true }).visibleLines.length, n);
+    }
+    assert.equal(lay([seg('a', 0, long)], { maxLines: 9 }).visibleLines.length, 5);
+  },
+  'default box: big fonts get fewer chars per line, so lines never wrap in the browser'() {
+    const at = (fontSize) => L.effectiveMaxCharsPerLine({ ...base, maxCharsPerLine: 42, fontSize }, measure);
+    assert.equal(at(22), 42, 'default size keeps the 42-char setting');
+    assert.ok(at(40) < 42 && at(40) * 40 * 0.5 <= 680 - 36, `40 px: ${at(40)} chars overflow the 680 px box`);
   },
   'dialogue dash with two speakers'() {
     const r = lay([seg('a', 0, 'Hello there my friend.'), seg('b', 1, 'Hi, how are you?')], {});
@@ -43,21 +52,20 @@ const checks = {
     assert.equal(lay([seg('a', 0, 'Hello there my friend.')], {}).showDialogueDashes, false);
   },
   'wider caption box -> more chars per line'() {
-    const n = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 400 }, text, measure);
-    const w = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 900 }, text, measure);
+    const n = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 400 }, measure);
+    const w = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 900 }, measure);
     assert.ok(w > n, `${w} !> ${n}`);
   },
   'bigger font -> fewer chars per line'() {
-    const s = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 700, fontSize: 18 }, text, measure);
-    const b = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 700, fontSize: 36 }, text, measure);
+    const s = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 700, fontSize: 18 }, measure);
+    const b = L.effectiveMaxCharsPerLine({ ...base, captionWidth: 700, fontSize: 36 }, measure);
     assert.ok(b < s, `${b} !< ${s}`);
   },
   'clamps bound inputs'() {
-    assert.deepEqual([L.clampMaxLines(99), L.clampMaxLines(-5), L.clampMaxLines('x')], [4, 1, 2]);
+    assert.deepEqual([L.clampMaxLines(99), L.clampMaxLines(-5), L.clampMaxLines('x'), L.clampMaxLines(null)], [5, 2, 2, 2]);
     assert.deepEqual([L.clampMaxCharsPerLine(999), L.clampMaxCharsPerLine(1), L.clampMaxCharsPerLine(NaN)], [120, 16, 42]);
     assert.deepEqual([L.clampFontSize(99), L.clampFontSize(1)], [44, 14]);
     assert.deepEqual([L.clampOpacity(5), L.clampOpacity(0)], [1, 0.1]);
-    assert.deepEqual([L.clampCaptionLines(99), L.clampCaptionLines(0), L.clampCaptionLines(null)], [12, 1, null]);
     assert.deepEqual([L.clampCaptionWidth(10), L.clampCaptionWidth(9999), L.clampCaptionWidth(null)], [240, Math.round(1280 * 0.98), null]);
   },
   'long cached cue: every word is on screen at some time'() {
@@ -98,9 +106,6 @@ const checks = {
   'balanced layout: a cue never shares a line with the one before it'() {
     const r = lay([seg('a', 0, 'Short one.'), seg('b', 0, 'Next cue here.')], { balanced: true, maxCharsPerLine: 60 });
     assert.deepEqual(Array.from(r.visibleLines, (l) => l.confirmedPart), ['Short one.', 'Next cue here.']);
-    // A page that measures wider than the pager allowed keeps every line instead of losing its start.
-    const long = lay([seg('a', 0, text)], { balanced: true, maxLines: 2 });
-    assert.equal(long.visibleLines.map((l) => l.confirmedPart).join(' '), text);
   },
   'cue pages: end at sentences, and stay up long enough to read'() {
     const sentences = ['This is the first sentence here.', 'And here comes a second one.', 'Then a third sentence follows.', 'Finally the fourth one ends it.'];
@@ -131,14 +136,14 @@ const checks = {
     // Glyph widths vary, so maxChars depends on the text measured (as with the real canvas).
     const W = (c) => ("iljtf.,;:!' ".includes(c) ? 0.28 : 'mwMW'.includes(c) ? 0.85 : c >= 'A' && c <= 'Z' ? 0.68 : 0.52);
     const glyphs = (t, fs) => [...t].reduce((a, c) => a + W(c), 0) * fs;
-    for (const captionWidth of [500, 700, 1000]) {
-      const S = { ...base, maxCharsPerLine: 42, captionWidth, balanced: true };
+    for (const [captionWidth, maxLines] of [[null, 2], [500, 2], [700, 3], [1000, 4], [600, 5], [null, 5]]) {
+      const S = { ...base, maxCharsPerLine: 42, captionWidth, maxLines, balanced: true };
       const picker = new Function('L', 'S', 'measure', `
         ${src.match(/const (CUE_|MIN_|RESIZED_HISTORY)[A-Z_]+ = [\d.]+;/g).join('\n')}
         const { cleanText } = L;
         const cuePageAt = (c, t, s) => L.cuePageAt(c, t, s, measure);
         const state = { cachedCueTimings: [], visibleCueSince: new Map(), settings: S };
-        const sizeSettings = () => ({ fontSize: S.fontSize, captionWidth: S.captionWidth, captionLines: S.captionLines });
+        const sizeSettings = () => ({ fontSize: S.fontSize, captionWidth: S.captionWidth });
         ${grab('computeCachedCueTimings')}
         ${grab('findActiveCachedCues')}
         return { state, computeCachedCueTimings, findActiveCachedCues };`)(L, S, glyphs);
@@ -163,10 +168,14 @@ const checks = {
       const seen = new Set();
       for (let now = 0; now < t + 3; now += 0.04) {
         const segs = picker.findActiveCachedCues(now).map((c) => seg(c.id, 0, c.text));
-        for (const l of L.computeDisplayLines(segs, S, null, glyphs).visibleLines) l.confirmedPart.split(' ').forEach((w) => seen.add(w));
+        const lines = L.computeDisplayLines(segs, S, null, glyphs).visibleLines;
+        assert.ok(lines.length <= maxLines, `${lines.length} lines in a ${maxLines}-line box`);
+        // The page on screen is shown whole: the pager and the layout agree on its lines.
+        if (segs.length === 1) assert.equal(lines.map((l) => l.confirmedPart).join(' '), segs[0].confirmedText);
+        lines.forEach((l) => l.confirmedPart.split(' ').forEach((w) => seen.add(w)));
       }
       const never = cues.flatMap((c) => c.words.map((w) => w.text)).filter((w) => !seen.has(w));
-      assert.equal(never.length, 0, `width ${captionWidth}: never shown: ${never.slice(0, 6).join(' ')}`);
+      assert.equal(never.length, 0, `width ${captionWidth}, ${maxLines} lines: never shown: ${never.slice(0, 6).join(' ')}`);
     }
   },
 };
