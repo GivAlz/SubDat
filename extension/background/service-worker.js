@@ -9,6 +9,7 @@ import {
   resolveEffectiveLanguages,
   detectTextLanguage
 } from './lang-detect.js';
+import { mediaPageChanged } from './media-nav.js';
 
 import {
   getTitleCache,
@@ -71,6 +72,7 @@ const DEFAULT_SESSION = {
   captureMode: 'live', // 'live' | 'cache-only' | 'lookahead' | 'mse-preload'
   activeTabId: null,
   activeTabTitle: '',
+  activeTabUrl: '', // page the session started on: navigating away from it stops the session
   activeMediaKey: null,
   activeMediaTime: null,
   activeMediaDuration: null,
@@ -789,6 +791,7 @@ async function startCapture({
     captureMode: 'live',
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
+    activeTabUrl: tabUrl || '',
     activeMediaKey: null,
     activeMediaTime: null,
     activeMediaDuration: null,
@@ -994,6 +997,7 @@ async function startLookahead({
     await chrome.storage.session.set({
       activeTabId: createdViewerTabId,
       viewerTabId: createdViewerTabId,
+      activeTabUrl: targetUrl,
       lookaheadUrl: targetUrl
     });
 
@@ -1388,6 +1392,7 @@ async function startCacheOnly({
     captureMode: 'cache-only',
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
+    activeTabUrl: tabUrl,
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: null,
     activeMediaDuration: null,
@@ -1452,6 +1457,7 @@ async function startMseLookahead({
     captureMode: 'mse-preload',
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
+    activeTabUrl: (await chrome.tabs.get(tabId).catch(() => null))?.url || '',
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: null,
     activeMediaDuration: null,
@@ -1618,6 +1624,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       captureMode: 'live',
       activeTabId: null,
       activeTabTitle: '',
+      activeTabUrl: '',
       // The stopped page's media must not linger: the popup falls back to the active tab's.
       activeMediaKey: null,
       activeMediaTime: null,
@@ -1923,6 +1930,18 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading') await forgetFullscreenFrame(updatedTabId);
+  if (changeInfo.url) {
+    // The captured tab went to another page or video (also YouTube SPA navigation): the
+    // overlay, MSE hook and media timeline of the old page are gone, so end the session.
+    const session = await getSession();
+    if (session.captureState === 'capturing' && updatedTabId === session.activeTabId) {
+      if (mediaPageChanged(session.activeTabUrl, changeInfo.url)) {
+        await stopCapture();
+        return;
+      }
+      await chrome.storage.session.set({ activeTabUrl: changeInfo.url });
+    }
+  }
   if (changeInfo.status !== 'complete') return;
   const session = await getSession();
   if (session.captureState !== 'capturing') return;
