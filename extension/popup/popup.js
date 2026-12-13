@@ -693,9 +693,19 @@ async function ensureServer(serverUrl) {
   return checkServerHealth(serverUrl);
 }
 
+// Optional buttons: hidden unless the user enabled their group in Options.
+// A missing/partial settings.visibleButtons falls back to all-off.
+// Contextual applicability wins; the user preference only narrows it.
+function setVisible(el, group, applicable) {
+  el.hidden = !(applicable && currentState.settings?.visibleButtons?.[group] === true);
+}
+
 function renderSession() {
   const session = currentState.session;
   if (!session) return;
+  for (const box of document.querySelectorAll('[data-btn-group]')) {
+    box.checked = currentState.settings?.visibleButtons?.[box.dataset.btnGroup] === true;
+  }
 
   const isCapturing = session.captureState === 'capturing';
   const isCacheOnly = isCapturing && session.captureMode === 'cache-only';
@@ -766,7 +776,7 @@ function renderSession() {
     els.toggleBtn.title = '';
   }
 
-  els.lookaheadBtn.hidden = !canShowDrmLookahead;
+  setVisible(els.lookaheadBtn, 'lookahead', canShowDrmLookahead);
   els.lookaheadBtn.disabled = isBusy;
 
   els.enableBufferBtn.hidden = !(needsSiteBufferGrant || needsSiteBufferReload);
@@ -781,12 +791,12 @@ function renderSession() {
     els.enableBufferBtn.title = '';
   }
 
-  els.resyncLeadBtn.hidden = !isLookahead;
+  setVisible(els.resyncLeadBtn, 'lookahead', isLookahead);
   els.resyncLeadBtn.disabled = isBusy;
 
   const canPlayCachedOffline =
     !isCapturing && !isBusy && !showOfflinePlayPrimary && Boolean(probed.mediaKey) && probed.cachedCueCount > 0;
-  els.cachePlayBtn.hidden = !canPlayCachedOffline;
+  setVisible(els.cachePlayBtn, 'cachePlay', canPlayCachedOffline);
   els.cachePlayBtn.disabled = isBusy;
   if (canPlayCachedOffline) {
     const cueLabel = probed.cachedCueCount === 1 ? 'cue' : 'cues';
@@ -854,16 +864,19 @@ function renderSession() {
   }
 
   // Block subtitle export (SRT/TXT download and clipboard copy) on DRM-protected websites
-  els.downloadSrtBtn.hidden = drmContext;
+  setVisible(els.downloadSrtBtn, 'export', !drmContext);
   els.downloadSrtBtn.disabled = drmContext;
-  els.downloadBtn.hidden = drmContext;
+  setVisible(els.downloadBtn, 'export', !drmContext);
   els.downloadBtn.disabled = drmContext;
-  els.copyBtn.hidden = drmContext;
+  setVisible(els.copyBtn, 'export', !drmContext);
+  setVisible(els.importSrtBtn, 'manage', true);
+  setVisible(els.clearBtn, 'manage', true);
+  setVisible(els.recheckBtn, 'recheck', true);
   els.copyBtn.disabled = drmContext;
   els.drmExportNote.hidden = !drmContext;
 
   const canClearCache = Boolean(displayMediaKey && displayCueCount > 0);
-  els.clearCacheBtn.hidden = !canClearCache;
+  setVisible(els.clearCacheBtn, 'manage', canClearCache);
   els.clearCacheBtn.disabled = !canClearCache;
 
   if (isCapturing) {
@@ -1939,6 +1952,14 @@ function wireEvents() {
   els.cachePlayBtn.addEventListener('click', () => {
     handleStartCacheOnly();
   });
+
+  for (const box of document.querySelectorAll('[data-btn-group]')) {
+    box.addEventListener('change', () => {
+      saveSetting({
+        visibleButtons: { ...currentState.settings?.visibleButtons, [box.dataset.btnGroup]: box.checked }
+      });
+    });
+  }
 
   els.languageSelect.addEventListener('change', () => {
     saveSetting({ language: els.languageSelect.value });
