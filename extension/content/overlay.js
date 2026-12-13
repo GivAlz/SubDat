@@ -1,5 +1,5 @@
 /**
- * RTSubs floating real-time subtitle overlay (content script) — the engine.
+ * SubDat floating real-time subtitle overlay (content script) — the engine.
  * Owns state, video sync, cached cues and MSE decoding, picks the segments on
  * screen, and once per animation frame hands a render model to the renderer
  * (overlay-renderer.js, injected first), which draws it in a closed Shadow DOM
@@ -15,10 +15,10 @@
  *   affecting the saved session transcript.
  */
 (() => {
-  if (window.__rtsubsOverlayInstalled) return;
-  window.__rtsubsOverlayInstalled = true;
+  if (window.__subdatOverlayInstalled) return;
+  window.__subdatOverlayInstalled = true;
 
-  const HOST_ID = 'rtsubs-overlay-host';
+  const HOST_ID = 'subdat-overlay-host';
   const MAX_FINAL_ITEMS = 4;
   const FINAL_MAX_AGE_MS = 10000;
   const RESIZED_HISTORY_SEC = 30; // history kept on screen once the user enlarges the box
@@ -104,8 +104,8 @@
     tokenizeText,
     segmentFullText,
     cuePageAt
-  } = globalThis.__rtsubsOverlayLayout;
-  const renderer = globalThis.__rtsubsCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
+  } = globalThis.__subdatOverlayLayout;
+  const renderer = globalThis.__subdatCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
 
   // True while a renderer inside the fullscreen player frame (overlay-frame-host.js)
   // draws the captions; the engine then relays its render models through the service worker.
@@ -219,7 +219,7 @@
     if (drmKeepalivePort) return;
     if (!state.visible || !(state.drmMode || hasDrmOnPage())) return;
     try {
-      const port = chrome.runtime.connect({ name: 'rtsubs-drm-keepalive' });
+      const port = chrome.runtime.connect({ name: 'subdat-drm-keepalive' });
       drmKeepalivePort = port;
       port.onDisconnect.addListener(() => {
         if (drmKeepalivePort === port) {
@@ -295,7 +295,7 @@
       });
 
       try {
-        postToMseHooks({ source: 'rtsubs-ext', type: 'MSE_PROBE', requestId });
+        postToMseHooks({ source: 'subdat-ext', type: 'MSE_PROBE', requestId });
       } catch {
         clearTimeout(timer);
         mseProbePending.delete(requestId);
@@ -331,7 +331,7 @@
 
       try {
         window.postMessage(
-          { source: 'rtsubs-ext', type: 'AUDIO_LANG_PROBE', requestId },
+          { source: 'subdat-ext', type: 'AUDIO_LANG_PROBE', requestId },
           '*'
         );
       } catch {
@@ -380,7 +380,7 @@
     }
     const safeFrom = Number.isFinite(Number(fromTime)) ? Math.max(0, Number(fromTime)) : 0;
     try {
-      postToMseHooks({ source: 'rtsubs-ext', type: 'MSE_START', fromTime: safeFrom });
+      postToMseHooks({ source: 'subdat-ext', type: 'MSE_START', fromTime: safeFrom });
     } catch {
       // Ignore postMessage failures
     }
@@ -389,7 +389,7 @@
   async function stopMseStream() {
     mseProcessedKeys.clear();
     try {
-      postToMseHooks({ source: 'rtsubs-ext', type: 'MSE_STOP' });
+      postToMseHooks({ source: 'subdat-ext', type: 'MSE_STOP' });
     } catch {
       // Ignore postMessage failures
     }
@@ -518,11 +518,11 @@
   window.addEventListener('message', (event) => {
     if (!event.data) return;
     const fromPlayerFrame =
-      event.source !== window && event.data.source === 'rtsubs-mse' && isPageFrame(event.source);
+      event.source !== window && event.data.source === 'subdat-mse' && isPageFrame(event.source);
     if (event.source !== window && !fromPlayerFrame) return;
     const msg = event.data;
 
-    if (msg.source === 'rtsubs-audio-lang') {
+    if (msg.source === 'subdat-audio-lang') {
       if (msg.type === 'AUDIO_LANG_STATUS') {
         const resolver = audioLangProbePending.get(msg.requestId);
         if (resolver) {
@@ -558,7 +558,7 @@
       return;
     }
 
-    if (msg.source !== 'rtsubs-mse') return;
+    if (msg.source !== 'subdat-mse') return;
 
     if (msg.type === 'REMOTE_VIDEO') {
       if (fromPlayerFrame) remoteVideo.update(msg, event.source);
@@ -1679,7 +1679,7 @@
       dot = 'warn';
     }
 
-    const labelParts = ['RTSubs'];
+    const labelParts = ['SubDat'];
     if (state.msePreload) {
       labelParts.push('Pre-loaded');
     } else if (state.lookaheadViewer) {

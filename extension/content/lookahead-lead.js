@@ -1,22 +1,22 @@
 /**
- * RTSubs Lookahead Lead-Tab Controller (content script).
+ * SubDat Lookahead Lead-Tab Controller (content script).
  * Runs inside the muted lead tab during Lookahead (Studio Delay) mode:
  * - Shrinks <video> elements to 12x12 (opacity: 0.01, never display: none) so
  *   ABR streaming players drop to the lowest video bitrate while keeping audio.
  * - Runs playback at 2x speed with preservesPitch = false so the AudioWorklet
  *   can resample cleanly back to 1x 16 kHz PCM and build the buffer in ~5 s.
  * - Renders a full-page white Shadow DOM service cover so the tab is clearly
- *   identified as an RTSubs service tab.
+ *   identified as an SubDat service tab.
  * - Streams LEAD_MEDIA_SYNC updates (~500 ms + playback events) to align ASR
  *   timestamps cleanly to the lead tab's video.currentTime.
  * - Executes LEAD_CONTROL commands (init, seek, pause, play, restore).
  */
 (() => {
-  if (window.__rtsubsLeadInstalled) return;
-  window.__rtsubsLeadInstalled = true;
+  if (window.__subdatLeadInstalled) return;
+  window.__subdatLeadInstalled = true;
 
-  const STYLE_ID = 'rtsubs-lead-style';
-  const BANNER_HOST_ID = 'rtsubs-lead-banner-host';
+  const STYLE_ID = 'subdat-lead-style';
+  const BANNER_HOST_ID = 'subdat-lead-banner-host';
   const SYNC_THROTTLE_MS = 500;
   const WATCHDOG_MS = 500;
   const MUTATION_DEBOUNCE_MS = 250;
@@ -92,7 +92,7 @@
 
       try {
         window.postMessage(
-          { source: 'rtsubs-ext', type: 'AUDIO_LANG_PROBE', requestId },
+          { source: 'subdat-ext', type: 'AUDIO_LANG_PROBE', requestId },
           '*'
         );
       } catch {
@@ -124,7 +124,7 @@
   }
 
   function onWindowAudioLangMessage(event) {
-    if (event.source !== window || !event.data || event.data.source !== 'rtsubs-audio-lang') return;
+    if (event.source !== window || !event.data || event.data.source !== 'subdat-audio-lang') return;
     const msg = event.data;
 
     if (msg.type === 'AUDIO_LANG_STATUS') {
@@ -165,7 +165,7 @@
     if (restored || drmKeepalivePort) return;
     if (!drmMode && !hasDrmVideo()) return;
     try {
-      const port = chrome.runtime.connect({ name: 'rtsubs-drm-keepalive' });
+      const port = chrome.runtime.connect({ name: 'subdat-drm-keepalive' });
       drmKeepalivePort = port;
       port.onDisconnect.addListener(() => {
         if (drmKeepalivePort === port) {
@@ -429,7 +429,7 @@
         }
       </style>
       <div class="cover" role="status" aria-live="polite">
-        <h1 class="title">This is a service tab for RTSubs</h1>
+        <h1 class="title">This is a service tab for SubDat</h1>
         <p class="subtitle"></p>
         <p class="status-line"></p>
       </div>
@@ -445,7 +445,7 @@
 
   function updateBannerText() {
     if (coverTitleEl) {
-      coverTitleEl.textContent = 'This is a service tab for RTSubs';
+      coverTitleEl.textContent = 'This is a service tab for SubDat';
     }
     if (coverSubtitleEl) {
       const speedText = formatSpeedLabel(targetPlaybackRate);
@@ -503,7 +503,7 @@
       const elements = root.querySelectorAll('*');
       for (let i = 0; i < elements.length; i += 1) {
         const el = elements[i];
-        if (!el || el.id === BANNER_HOST_ID || el.id === 'rtsubs-overlay-host') continue;
+        if (!el || el.id === BANNER_HOST_ID || el.id === 'subdat-overlay-host') continue;
         if (el.shadowRoot) {
           collectVideos(el.shadowRoot, results, depth + 1);
         }
@@ -948,7 +948,7 @@
 
     chrome.runtime.onMessage.removeListener(onRuntimeMessage);
     window.removeEventListener('message', onWindowAudioLangMessage);
-    window.__rtsubsLeadInstalled = false;
+    window.__subdatLeadInstalled = false;
   }
 
   function onRuntimeMessage(message, _sender, sendResponse) {

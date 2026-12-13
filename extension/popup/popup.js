@@ -1,5 +1,5 @@
 /**
- * RTSubs Popup UI controller.
+ * SubDat Popup UI controller.
  * All event handlers are registered cleanly via addEventListener (MV3 CSP).
  * Initiates tabCapture and overlay injection directly inside the button click
  * gesture so activeTab permissions apply cleanly.
@@ -741,7 +741,7 @@ async function ensureServer(serverUrl) {
   }
   els.serverPill.textContent = 'Starting server...';
   els.serverPill.className = 'pill pill-checking';
-  els.backendMeta.textContent = 'Loading model (log: $TMPDIR/rtsubs-server.log)';
+  els.backendMeta.textContent = 'Loading model (log: $TMPDIR/subdat-server.log)';
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1000));
@@ -846,7 +846,7 @@ function renderSession() {
   els.enableBufferBtn.disabled = isBusy;
   if (needsSiteBufferGrant) {
     els.enableBufferBtn.textContent = 'Enable Buffer for this site';
-    els.enableBufferBtn.title = 'Grant site access so RTSubs can pre-load unencrypted audio in 1 tab';
+    els.enableBufferBtn.title = 'Grant site access so SubDat can pre-load unencrypted audio in 1 tab';
   } else if (needsSiteBufferReload) {
     els.enableBufferBtn.textContent = 'Reload tab for Buffer Transcribe';
     els.enableBufferBtn.title = 'Reload this tab once so the single-tab audio buffer hook attaches before playback';
@@ -2007,10 +2007,10 @@ function buildSrtFilename(mediaKey, language) {
       .replace(/[^a-z0-9_-]+/g, '-')
       .replace(/^-|-$/g, '') || 'auto';
     if (safeKey) {
-      return `rtsubs-${safeKey}-${safeLang}.srt`;
+      return `subdat-${safeKey}-${safeLang}.srt`;
     }
   }
-  return `rtsubs-${new Date().toISOString().replace(/[:.]/g, '-')}.srt`;
+  return `subdat-${new Date().toISOString().replace(/[:.]/g, '-')}.srt`;
 }
 
 function wireEvents() {
@@ -2147,7 +2147,7 @@ function wireEvents() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `rtsubs-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+    a.download = `subdat-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
     a.click();
     URL.revokeObjectURL(url);
   });

@@ -11,7 +11,7 @@ const [wavPath, modelDir] = process.argv.slice(2);
 if (!wavPath) throw new Error('usage: node scripts/smoke_browser_model.mjs <clip.wav> [modelDir]');
 
 // Take the bundle's web path: in Node it would pick onnxruntime-node, which is not vendored.
-Object.defineProperty(process, 'release', { value: { ...process.release, name: 'rtsubs-smoke' } });
+Object.defineProperty(process, 'release', { value: { ...process.release, name: 'subdat-smoke' } });
 const tf = await import('../extension/vendor/transformers/transformers.js');
 const { MODEL_ID } = await import('../extension/offscreen/browser-engine.js');
 const ort = new URL('../extension/vendor/ort/', import.meta.url);

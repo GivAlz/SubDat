@@ -1,5 +1,5 @@
 /**
- * RTSubs Manifest V3 Service Worker.
+ * SubDat Manifest V3 Service Worker.
  * Stateless across restarts: all ephemeral session state is stored in
  * chrome.storage.session and user preferences in chrome.storage.local.
  */
@@ -31,15 +31,15 @@ import {
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
 const MAX_TRANSCRIPT_ITEMS = 5000;
-const DRM_PURGE_ALARM_NAME = 'rtsubs-drm-purge';
-const NATIVE_HOST_NAME = 'com.rtsubs.server';
-const SERVER_IDLE_ALARM_NAME = 'rtsubs-server-idle';
+const DRM_PURGE_ALARM_NAME = 'subdat-drm-purge';
+const NATIVE_HOST_NAME = 'com.subdat.server';
+const SERVER_IDLE_ALARM_NAME = 'subdat-server-idle';
 const SERVER_IDLE_MINUTES = 5;
-const DRM_TAB_MAP_KEY = 'rtsubsDrmTabMap';
+const DRM_TAB_MAP_KEY = 'subdatDrmTabMap';
 const DRM_WINDOW_REFRESH_DELTA_SEC = 6;
-const DYNAMIC_MSE_SCRIPT_ID = 'rtsubs-dynamic-mse-hook';
-const DYNAMIC_FRAME_RENDERER_ID = 'rtsubs-frame-renderer';
-const FULLSCREEN_FRAMES_KEY = 'rtsubsFullscreenFrames'; // { [tabId]: frameId } of a fullscreen frame renderer
+const DYNAMIC_MSE_SCRIPT_ID = 'subdat-dynamic-mse-hook';
+const DYNAMIC_FRAME_RENDERER_ID = 'subdat-frame-renderer';
+const FULLSCREEN_FRAMES_KEY = 'subdatFullscreenFrames'; // { [tabId]: frameId } of a fullscreen frame renderer
 
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:8765',
@@ -1783,7 +1783,7 @@ async function handleAsrEvent(tabId, payload) {
     // Buffer mode diagnostics (DevTools "Verbose" level): leadSec < 0 means the server is
     // committing audio the viewer already watched, i.e. transcription fell behind playback.
     if (isMsePreload && isFinal && endSec !== null && Number.isFinite(session.activeMediaTime)) {
-      console.debug('[rtsubs] buffer final', {
+      console.debug('[subdat] buffer final', {
         endSec, playheadSec: session.activeMediaTime, leadSec: +(endSec - session.activeMediaTime).toFixed(1),
         model: payload.modelTier, chunkSec: payload.audioSec, wallMs: payload.latencyMs
       });
@@ -1954,7 +1954,7 @@ if (chrome.permissions?.onRemoved) {
 }
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port?.name === 'rtsubs-drm-keepalive') {
+  if (port?.name === 'subdat-drm-keepalive') {
     port.onMessage.addListener(() => {
       // Lightweight heartbeat keeps volatile in-RAM DRM key alive while tab is open
     });
