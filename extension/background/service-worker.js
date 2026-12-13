@@ -1753,6 +1753,14 @@ async function handleAsrEvent(tabId, payload) {
         at: Date.now()
       });
     }
+    // Buffer mode diagnostics (DevTools "Verbose" level): leadSec < 0 means the server is
+    // committing audio the viewer already watched, i.e. transcription fell behind playback.
+    if (isMsePreload && isFinal && endSec !== null && Number.isFinite(session.activeMediaTime)) {
+      console.debug('[rtsubs] buffer final', {
+        endSec, playheadSec: session.activeMediaTime, leadSec: +(endSec - session.activeMediaTime).toFixed(1),
+        model: payload.modelTier, chunkSec: payload.audioSec, wallMs: payload.latencyMs
+      });
+    }
 
     const isDrm = resolveIsDrm(session);
     const nextState = isDrm
