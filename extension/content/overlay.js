@@ -571,7 +571,8 @@
           available: Boolean(msg.available) && !msg.encrypted && !hasDrmOnPage(),
           encrypted: Boolean(msg.encrypted) || hasDrmOnPage(),
           bufferedCount: Number.isFinite(Number(msg.bufferedCount)) ? Number(msg.bufferedCount) : 0,
-          mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : ''
+          mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : '',
+          live: Boolean(msg.live)
         });
       }
       return;
@@ -1836,6 +1837,7 @@
           mseHookInstalled: Boolean(mseStatus.hookInstalled),
           mseAvailable: Boolean(mseStatus.available) && !hasDrm,
           mseBufferedCount: mseStatus.bufferedCount || 0,
+          isLive: Boolean(mseStatus.live),
           audioLanguage,
           audioLanguageLabel
         });

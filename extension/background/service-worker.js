@@ -1456,6 +1456,13 @@ async function startMseLookahead({
     return { ok: false, error: 'Capture transition already in progress.' };
   }
 
+  // The popup offers Live Transcribe on live streams; this catches a stream recognised as live
+  // only after the popup rendered (detection needs a few seconds of playback).
+  const probe = await chrome.tabs.sendMessage(tabId, { type: 'PROBE_MEDIA_INFO' }).catch(() => null);
+  if (probe?.isLive) {
+    return { ok: false, error: 'Live stream: nothing is buffered ahead, use Live Transcribe.' };
+  }
+
   if (session.captureState === 'capturing') {
     await stopCapture();
   }

@@ -469,6 +469,28 @@
     return null;
   }
 
+  // Live stream: the player only ever has a few seconds ahead of the playhead, so Buffer
+  // Transcribe cannot run ahead. samples: [{ t (ms), end (s) }] of the MediaSource duration (=
+  // seekable end) over the last 30 s. Live if the duration is Infinity, or it keeps growing at
+  // about real time (ardmediathek.de, hls.js: +2 s per 2 s segment). A VOD declares its duration
+  // upfront; one correction or a fast initial burst (much faster than real time) is not live.
+  function isLiveStream({ duration, samples = [], bufferedAhead = null }) {
+    if (duration === Infinity) return true;
+    if (bufferedAhead > 30) return false;
+    let steps = 0;
+    let lastGrowT = 0;
+    for (let i = 1; i < samples.length; i += 1) {
+      if (samples[i].end > samples[i - 1].end + 0.05) {
+        steps += 1;
+        lastGrowT = samples[i].t;
+      }
+    }
+    if (steps < 2) return false;
+    const grown = samples[samples.length - 1].end - samples[0].end;
+    const spanSec = (lastGrowT - samples[0].t) / 1000;
+    return spanSec >= 2 && grown >= 1 && grown <= 2 * spanSec + 4;
+  }
+
   // Export pure parsers for Node unit tests without touching browser globals
   if (typeof window === 'undefined' && typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -484,7 +506,8 @@
       isWebmCluster,
       parseWebmInit,
       parseWebmCluster,
-      diffBufferedStart
+      diffBufferedStart,
+      isLiveStream
     };
     return;
   }
@@ -512,7 +535,9 @@
     streaming: false,
     seq: 0,
     ringBuffer: [], // [{ startSec, bytes, initBytes, mimeType, seq }]
-    ringBytes: 0
+    ringBytes: 0,
+    mediaSource: null, // the one holding the tracked audio, for live detection
+    liveSamples: [] // [{ t, end }] of mediaSource.duration, last 30 s
   };
   window.__rtsubsMseAudioLang = null;
 
@@ -539,6 +564,35 @@
     state.encrypted = false;
     state.ringBuffer = [];
     state.ringBytes = 0;
+    state.liveSamples = [];
+  }
+
+  // Sampled on every tracked append (live players append in real time) and on each probe.
+  function sampleLiveDuration(ms) {
+    if (ms !== state.mediaSource) {
+      state.mediaSource = ms;
+      state.liveSamples = [];
+    }
+    const end = ms.duration;
+    if (!Number.isFinite(end)) return;
+    const t = performance.now();
+    const samples = state.liveSamples;
+    samples.push({ t, end });
+    while (samples.length > 1 && t - samples[0].t > 30000) samples.shift();
+  }
+
+  function isLiveNow() {
+    const ms = state.mediaSource;
+    if (!ms || ms.readyState === 'closed') return false;
+    sampleLiveDuration(ms);
+    let bufferedAhead = null;
+    for (const v of document.querySelectorAll('video')) {
+      const b = v.buffered;
+      for (let i = 0; i < b.length; i += 1) {
+        if (b.start(i) <= v.currentTime + 0.5 && b.end(i) >= v.currentTime) bufferedAhead = b.end(i) - v.currentTime;
+      }
+    }
+    return isLiveStream({ duration: ms.duration, samples: state.liveSamples, bufferedAhead });
   }
 
   function checkUrlChange() {
@@ -670,7 +724,8 @@
             timescalesByTrackId: {},
             timecodeScale: DEFAULT_WEBM_TIMESCALE,
             initSegment: null,
-            encrypted: false
+            encrypted: false,
+            mediaSource: this
           });
         }
       } catch {
@@ -698,6 +753,12 @@
       const meta = trackedBuffers.get(this);
       if (!meta) {
         return origAppendBuffer.call(this, data);
+      }
+
+      try {
+        sampleLiveDuration(meta.mediaSource);
+      } catch {
+        // Never disrupt media playback
       }
 
       let copy = null;
@@ -874,7 +935,8 @@
           encrypted: drm,
           bufferedCount: drm ? 0 : state.ringBuffer.length,
           mimeType: state.mimeType || '',
-          audioLanguage: drm ? null : (state.audioLanguage || null)
+          audioLanguage: drm ? null : (state.audioLanguage || null),
+          live: isLiveNow()
         },
         '*'
       );
