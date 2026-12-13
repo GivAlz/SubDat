@@ -1,5 +1,7 @@
 // Bug 2: after widening the subtitle box (drag its right edge), a long subtitle must use
-// the box's width instead of staying in a narrow column.
+// the box's width instead of staying in a narrow column. Cached cues are laid out in even
+// lines (not filled to the edge), so "uses the width" means: more characters per line,
+// more of the cue on screen, and no line wrapping or overflowing inside the box.
 // Real path: popup "Import .srt" -> "Play Cached Subtitles" (cache-only, no ASR server).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -146,11 +148,10 @@ for (const [name, cueText] of Object.entries(CUES)) test(`long cached cue (${nam
     console.log('widened box:', JSON.stringify(widened));
 
     assert.ok(widened.boxWidth > control.boxWidth + 200, `box did not widen: ${control.boxWidth} -> ${widened.boxWidth}`);
-    assert.ok(
-      widened.fill >= 0.8,
-      `widened box: longest text line is ${widened.longestLine}px of ${widened.innerWidth}px inner width ` +
-        `(${Math.round(widened.fill * 100)}%, want >= 80%). default: ${JSON.stringify(control)} widened: ${JSON.stringify(widened)}`
-    );
+    for (const m of [control, widened]) {
+      assert.equal(m.visualLines, m.lines.length, `a caption line wrapped inside the box: ${JSON.stringify(m)}`);
+      assert.ok(m.fill <= 1, `a caption line overflows the box: ${JSON.stringify(m)}`);
+    }
     assert.ok(
       widened.longestChars > control.longestChars,
       `characters per line did not grow: ${control.longestChars} -> ${widened.longestChars}`

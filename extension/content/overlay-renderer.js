@@ -19,7 +19,8 @@
  *     segments: [{ id, speakerId, confirmedText, liveText, words: null | [{ text, speakerId, isLive }], isFinal }],
  *     announcements: [string],     // aria-live text, each delivered once
  *     speakerEpoch: number,        // bumped by the engine to reset dialogue-dash speaker memory
- *     settings: { fontSize, maxLines, maxCharsPerLine, overlayOpacity, captionWidth, captionLines }
+ *     settings: { fontSize, maxLines, maxCharsPerLine, overlayOpacity, captionWidth, captionLines,
+ *                 balanced }        // balanced: cached cues, laid out in even, centered lines
  *   }
  *
  * onAction(action), action is one of:
@@ -281,20 +282,126 @@
     return lines;
   }
 
-  function layoutCaptionLines(runs, maxLines, maxCharsPerLine, reserveDashOnFirstLine, lastRenderedSpeakerId = null) {
+  // Buffered (cached) cues are known whole, so their lines are balanced instead of
+  // filled: as few lines as greedy wrapping needs, as even as possible, breaking after
+  // sentence / clause punctuation when that keeps them close to even.
+  function balanceTokens(tokens, maxChars) {
+    const n = tokens.length;
+    if (n === 0) return [];
+    const pre = [0];
+    for (const tok of tokens) pre.push(pre[pre.length - 1] + tok.text.length + 1);
+    const width = (i, j) => pre[j] - pre[i] - 1;
+    const fits = (i, j) => j - i === 1 || width(i, j) <= maxChars;
+
+    let lineCount = 1;
+    for (let i = 0, start = 0; i < n; i += 1) {
+      if (!fits(start, i + 1)) { lineCount += 1; start = i; }
+    }
+
+    const breakBonus = (j) => {
+      if (j >= n) return 0;
+      const text = tokens[j - 1].text;
+      if (isSentenceEnd(text)) return 0.3 * maxChars * maxChars;
+      return /[,;:]["')\]]*$/.test(text) ? 0.15 * maxChars * maxChars : 0;
+    };
+    // cost[k][j]: best split of tokens[0, j) into k lines (sum of squared widths, which is
+    // smallest when the widths are even, minus the break bonuses).
+    let cost = [0, ...Array(n).fill(Infinity)];
+    const from = [];
+    for (let k = 1; k <= lineCount; k += 1) {
+      const next = Array(n + 1).fill(Infinity);
+      const back = Array(n + 1).fill(-1);
+      for (let j = 1; j <= n; j += 1) {
+        for (let i = j - 1; i >= 0 && fits(i, j); i -= 1) {
+          if (cost[i] === Infinity) continue;
+          const c = cost[i] + width(i, j) ** 2 - breakBonus(j);
+          if (c < next[j]) { next[j] = c; back[j] = i; }
+        }
+      }
+      from.push(back);
+      cost = next;
+    }
+    const lines = [];
+    for (let k = lineCount - 1, j = n; k >= 0; k -= 1) {
+      const i = from[k][j];
+      lines.unshift(tokens.slice(i, j));
+      j = i;
+    }
+    return lines;
+  }
+
+  function splitSentences(tokens) {
+    const groups = [];
+    let current = [];
+    for (const tok of tokens) {
+      current.push(tok);
+      if (isSentenceEnd(tok.text)) { groups.push(current); current = []; }
+    }
+    if (current.length > 0) groups.push(current);
+    return groups;
+  }
+
+  // Each sentence starts a new line while the lines fit lineBudget; past it the shortest
+  // neighbouring sentences share lines first.
+  function balancedLines(tokens, maxChars, lineBudget) {
+    const groups = splitSentences(tokens);
+    const wrapped = groups.map((g) => balanceTokens(g, maxChars));
+    const total = () => wrapped.reduce((a, w) => a + w.length, 0);
+    const chars = (g) => g.reduce((a, tok) => a + tok.text.length + 1, 0);
+    while (groups.length > 1 && total() > lineBudget) {
+      let best = 0;
+      for (let i = 1; i < groups.length - 1; i += 1) {
+        if (chars(groups[i]) + chars(groups[i + 1]) < chars(groups[best]) + chars(groups[best + 1])) best = i;
+      }
+      groups.splice(best, 2, [...groups[best], ...groups[best + 1]]);
+      wrapped.splice(best, 2, balanceTokens(groups[best], maxChars));
+    }
+    return wrapped.flat();
+  }
+
+  // Splits a cue's tokens into pages of at most maxLines balanced lines, ending pages at
+  // sentence ends where it can. Returns [from, to) token index ranges.
+  function pageRanges(tokens, maxChars, maxLines) {
+    const items = []; // [from, to): sentences, long ones cut into maxLines-line pieces
+    let at = 0;
+    for (const sentence of splitSentences(tokens)) {
+      const lines = balanceTokens(sentence, maxChars);
+      for (let i = 0; i < lines.length; i += maxLines) {
+        const count = lines.slice(i, i + maxLines).reduce((a, l) => a + l.length, 0);
+        items.push([at, at + count]);
+        at += count;
+      }
+    }
+    const pages = [];
+    for (const [a, b] of items) {
+      const page = pages[pages.length - 1];
+      if (page && balancedLines(tokens.slice(page[0], b), maxChars, maxLines).length <= maxLines) page[1] = b;
+      else pages.push([a, b]);
+    }
+    return pages;
+  }
+
+  function layoutCaptionLines(runs, maxLines, maxCharsPerLine, reserveDashOnFirstLine, lastRenderedSpeakerId = null, balanced = false) {
     const firstBudget = reserveDashOnFirstLine
       ? Math.max(12, maxCharsPerLine - 2)
       : maxCharsPerLine;
 
     const allLines = [];
     for (let i = 0; i < runs.length; i += 1) {
-      const wrapped = wrapSpeakerRun(runs[i], i, maxCharsPerLine, firstBudget);
+      const wrapped = balanced
+        ? balancedLines(runs[i].tokens, firstBudget, maxLines).map((toks, li) =>
+            ({ ...tokensToLineObject(toks, runs[i].speakerId, i, li === 0), segIndex: runs[i].segIndex }))
+        : wrapSpeakerRun(runs[i], i, maxCharsPerLine, firstBudget);
       for (const line of wrapped) {
         allLines.push(line);
       }
     }
 
-    const visibleLines = allLines.slice(-maxLines);
+    // Balanced (cached) pages are sized to fit maxLines; should the box measure a little
+    // narrower than the pager did, show an extra line rather than drop the page's first words.
+    const lastSeg = allLines.length > 0 ? allLines[allLines.length - 1].segIndex : undefined;
+    const lastSegLines = lastSeg === undefined ? 0 : allLines.filter((l) => l.segIndex === lastSeg).length;
+    const visibleLines = allLines.slice(-Math.max(maxLines, lastSegLines));
     if (visibleLines.length === 0) {
       return { visibleLines: [], showDialogueDashes: false };
     }
@@ -328,7 +435,12 @@
       return { visibleLines: [], showDialogueDashes: false };
     }
 
-    const runs = buildSpeakerRuns(segments);
+    // Balanced (cached cues): every segment starts on a fresh line, so a cue page never
+    // shares a line with the cue before it.
+    const balanced = Boolean(settings.balanced);
+    const runs = balanced
+      ? segments.flatMap((seg, segIndex) => buildSpeakerRuns([seg]).map((run) => ({ ...run, segIndex })))
+      : buildSpeakerRuns(segments);
     if (runs.length === 0) {
       return { visibleLines: [], showDialogueDashes: false };
     }
@@ -336,23 +448,29 @@
     const maxLines = effectiveMaxLines(settings);
     const maxCharsPerLine = effectiveMaxCharsPerLine(settings, segments.map(segmentFullText).join(' '), measure);
 
-    let result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, false, lastRenderedSpeakerId);
+    let result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, false, lastRenderedSpeakerId, balanced);
 
     // If dialogue dashes push any visible dashed line past maxCharsPerLine, re-wrap with 2-char dash budget
     if (
       result.showDialogueDashes &&
       result.visibleLines.some((l) => l.showDash && l.charCount + 2 > maxCharsPerLine)
     ) {
-      result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, true, lastRenderedSpeakerId);
+      result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, true, lastRenderedSpeakerId, balanced);
     }
 
     return result;
   }
 
-  // A cached cue is shown whole, and layout keeps only its last maxLines lines, so the
-  // opening words of a long cue would never be on screen. Returns the page (maxLines
-  // wrapped lines) being spoken at media time t, from the cue's word timestamps; the
-  // cue itself when it fits or has no usable timings.
+  const PAGE_MIN_SEC = 1.0; // shortest time a page of a long cue stays up
+  const PAGE_READ_CPS = 20; // reading speed that sets how long a page needs
+  const PAGE_MAX_LAG_SEC = 1.0; // how far a page may trail its speech to leave the one before it up
+
+  // A long cached cue is shown a page (at most maxLines balanced lines, ending at a sentence
+  // end where it can) at a time. Returns the page on screen at media time t, from the cue's
+  // word timestamps; the cue itself when it fits or has no usable timings. A page comes up
+  // when its first word is spoken, or later while the page before has not been up long
+  // enough to be read: by at most PAGE_MAX_LAG_SEC, and only while the page itself keeps
+  // its own reading time before the next page's first word (the last page: the cue's end).
   function cuePageAt(cue, t, settings, measure = measureTextWidth) {
     const tokens = tokenizeText(cue.text);
     const words = cue.words;
@@ -362,19 +480,26 @@
     const maxLines = effectiveMaxLines(settings);
     // 2 chars of slack: the renderer measures on the page text and may add dialogue dashes.
     const maxChars = Math.max(16, effectiveMaxCharsPerLine(settings, cue.text, measure) - 2);
-    const run = { speakerId: 0, tokens: tokens.map((text) => ({ text, isLive: false })) };
-    const lineCounts = wrapSpeakerRun(run, 0, maxChars, maxChars).map((l) => tokenizeText(l.confirmedPart).length);
-    if (lineCounts.length <= maxLines || lineCounts.reduce((a, b) => a + b, 0) !== tokens.length) return cue;
+    const pages = pageRanges(tokens.map((text) => ({ text, isLive: false })), maxChars, maxLines);
+    if (pages.length <= 1) return cue;
 
-    let from = 0;
-    let to = 0;
-    for (let i = 0, next = 0; i < lineCounts.length; i += maxLines) {
-      const pageStart = next;
-      next += lineCounts.slice(i, i + maxLines).reduce((a, b) => a + b, 0);
-      if (pageStart > 0 && words[pageStart].start > t) break;
-      from = pageStart;
-      to = next;
+    const readSec = ([a, b]) => Math.max(PAGE_MIN_SEC, tokens.slice(a, b).join(' ').length / PAGE_READ_CPS);
+    const cueEnd = Number.isFinite(words[words.length - 1].end) ? words[words.length - 1].end : words[words.length - 1].start;
+    let current = pages[0];
+    let shownAt = words[0].start;
+    for (let p = 1; p < pages.length; p += 1) {
+      const start = words[pages[p][0]].start;
+      const nextStart = p + 1 < pages.length ? words[pages[p + 1][0]].start : cueEnd;
+      const showAt = Math.max(start, Math.min(
+        shownAt + readSec(pages[p - 1]),
+        start + PAGE_MAX_LAG_SEC,
+        nextStart - readSec(pages[p])
+      ));
+      if (showAt > t) break;
+      current = pages[p];
+      shownAt = showAt;
     }
+    const [from, to] = current;
     const text = tokens.slice(from, to).join(' ');
     return { ...cue, text, confirmedText: text, words: words.slice(from, to) };
   }
@@ -399,6 +524,9 @@
     splitOversizedTokens,
     tokensToLineObject,
     wrapSpeakerRun,
+    balanceTokens,
+    balancedLines,
+    pageRanges,
     layoutCaptionLines,
     computeDisplayLines,
     cuePageAt
@@ -640,6 +768,10 @@
               flex-direction: column;
               align-items: stretch;
               gap: 2px;
+            }
+
+            .caption-box.is-centered {
+              text-align: center;
             }
 
             .caption-box.has-captions {
@@ -966,6 +1098,8 @@
 
       linesEl.textContent = '';
       linesEl.classList.toggle('has-captions', hasSubtitles && !model.message);
+      // Cached cues never change under the reader, so they sit centered; live text grows.
+      linesEl.classList.toggle('is-centered', Boolean(settings.balanced));
 
       if (model.message) {
         const span = document.createElement('span');

@@ -52,7 +52,7 @@ The **Engine** setting picks `Auto` (native when it is running, otherwise the br
 3. Pick the language and click the big button on the **Transcribe** tab:
    - **Buffer Transcribe** (offered on non-DRM sites while the video plays): transcribes ahead of the playhead from the player's own buffer. Best quality, no lag. While it runs, the Transcribe tab shows only the Stop button, a *Transcribed* bar (percentage of the video done, *Done* at the end; the transcribed time on a live stream of unknown length; *N min behind live* in delayed live) and the title of what is playing. Buffer Transcribe (2nd tab) on DRM sites shows the same.
    - **Live Transcribe**: transcribes the tab audio as you hear it, with a short delay. Used on DRM sites, at the live edge of a live stream, and anywhere Buffer is not available.
-4. Hover the subtitles to show their toolbar: drag to move, **A- / A+** for font size, drag the left/right edge for longer lines, the top/bottom edge for more lines, a corner for both. A bigger box keeps the last ~30 s of subtitles on screen; double-click an edge to reset it. Windowed and fullscreen sizes are remembered separately.
+4. Hover the subtitles to show their toolbar: drag to move, **A- / A+** for font size, drag the left/right edge for longer lines, the top/bottom edge for more lines, a corner for both. A bigger box shows longer lines and more of each subtitle (finished live lines leave the screen ~4 s after they land); double-click an edge to reset it. Windowed and fullscreen sizes are remembered separately.
 
 **Live streams.** At the live edge only Live Transcribe is offered (the popup suggests going back 5–10 min). Go back 5–10 minutes in the player (60 s or more, if the site allows rewinding) and the popup switches to **Buffer Transcribe** in *delayed live*: it shows *N min behind live* and keeps transcribing as the stream goes on. If you return to the live edge it keeps running, but subtitles may lag there; Live Transcribe keeps up better.
 
@@ -123,7 +123,7 @@ At a glance:
 - **Runtime-switchable quality** (`qualityMode`: `nano` = Fast, `hybrid` = Balanced, `2b` = Max Live): Hybrid re-transcribes finalized pause and sliding-window commits with 2B for better final and `.srt` text. The 2B model (~4.3 GB) is **lazy-loaded** on first switch, so it costs no RAM while running Nano; without 2B weights both 2B modes fall back to Nano.
 - **Optional off-script filtering** (`scriptFilter`): drops cross-script hallucination tokens and pure punctuation when a specific language is selected.
 - **Adaptive noise-floor VAD:** a 50-frame rolling 20th-percentile energy tracker adapts to music, dialogue and ambient noise without clipping quiet speech.
-- **Broadcast 2-line × 42-char rolling subtitles** in a fullscreen-safe Shadow DOM overlay, exported as clean `.srt` (and `.txt`).
+- **Broadcast 2-line × 42-char rolling subtitles** in a fullscreen-safe Shadow DOM overlay, exported as clean `.srt` (and `.txt`). Buffered and cached subtitles, known whole in advance, are shown centered in even lines, each sentence on its own line while the box has room, a page at a time that stays up long enough to read.
 - **Video time sync and cached replay:** tracks playback time, speed, pause and seeks on Netflix, Disney+, Prime Video, YouTube and any HTML5 `<video>`. Non-DRM cues are cached in IndexedDB per `(title, language)`; cached replay injects the overlay in cache-only mode (no capture, no server).
 
 ### Browser engine
@@ -234,7 +234,7 @@ Both native servers expose the same local API on `127.0.0.1:8765` (the in-browse
 
 ## Tests
 
-- `for t in scripts/test_*.mjs; do node $t; done`: self-checks (overlay layout, browser engine segmenter, MSE stream, live-stream detection, media navigation, usual speeds).
+- `for t in scripts/test_*.mjs; do node $t; done`: self-checks (overlay layout, subtitle cache, browser engine segmenter, MSE stream, live-stream detection, media navigation, usual speeds).
 - `cd tests/e2e && npm install && npm test`: end-to-end tests in Chrome for Testing (Puppeteer, headless): the popup offers Buffer Transcribe on mock non-DRM MSE pages (top page, cross-origin iframe, click-to-play like ardmediathek.de, not-granted sites), Live Transcribe at the edge of mock live streams (growing or infinite duration) and Buffer Transcribe 5 min behind it, a delayed-live session that keeps subtitling the audio that keeps arriving (fake ASR on the beeps fixture), subtitle timing in Buffer Transcribe, and a long cached cue filling a widened subtitle box. No ASR server needed.
 - Diarizer C tests: `server/common/tests/test_diarizer.c` and `diarizer_cli.c` (real-model checks use the models in `~/.cache/subdat`).
 
