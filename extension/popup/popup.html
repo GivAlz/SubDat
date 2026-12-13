@@ -13,7 +13,10 @@
       <img src="../icons/icon-48.png" alt="" width="24" height="24">
       <h1>RTSubs</h1>
     </div>
-    <span id="server-pill" class="pill pill-checking" role="status" aria-live="polite">Checking...</span>
+    <div class="header-status">
+      <span id="engine-chip" class="pill pill-cache" hidden></span>
+      <span id="server-pill" class="pill pill-checking" role="status" aria-live="polite">Checking...</span>
+    </div>
   </header>
 
   <nav class="tab-bar" role="tablist" aria-label="Popup sections">
@@ -131,6 +134,16 @@
         <h2 id="model-heading" class="section-title">Model &amp; Timing</h2>
 
         <div class="field field-full">
+          <label for="engine-select">Engine</label>
+          <select id="engine-select" aria-describedby="engine-hint">
+            <option value="auto">Auto — native if running, else browser</option>
+            <option value="native">Native only (fast server)</option>
+            <option value="browser">Browser only (WebGPU)</option>
+          </select>
+          <span id="engine-hint" class="field-hint"><a class="setup-link" href="../welcome/welcome.html" target="_blank">Setup / engines</a></span>
+        </div>
+
+        <div class="field field-full">
           <label for="quality-select">Model quality</label>
           <select id="quality-select" name="qualityMode" aria-describedby="quality-hint">
             <option value="hybrid">Balanced — 2B buffered/final, Nano live</option>
@@ -184,6 +197,7 @@
           </div>
         </div>
         <p id="backend-meta" class="server-meta field-full">Mac: cohere-metal · Other: cohere-asr.c</p>
+        <a id="offline-setup-link" class="setup-link field-full" href="../welcome/welcome.html" target="_blank" hidden>Set up transcription</a>
       </section>
     </section>
 

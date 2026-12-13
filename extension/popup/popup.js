@@ -69,7 +69,10 @@ const els = {
   downloadBtn: document.getElementById('download-btn'),
   clearCacheBtn: document.getElementById('clear-cache-btn'),
   clearBtn: document.getElementById('clear-btn'),
-  backendMeta: document.getElementById('backend-meta')
+  backendMeta: document.getElementById('backend-meta'),
+  engineSelect: document.getElementById('engine-select'),
+  engineChip: document.getElementById('engine-chip'),
+  offlineSetupLink: document.getElementById('offline-setup-link')
 };
 
 let currentState = {
@@ -608,8 +611,15 @@ function syncQualityAvailability() {
   els.qualityHint.textContent = `${baseDesc}${suffix}`;
 }
 
+// Browser engine (WebGPU) can take over when the native server is down.
+async function browserEngineUsable() {
+  const { browserModel } = await chrome.storage.local.get('browserModel');
+  return currentState.settings?.engine !== 'native' && browserModel?.state === 'ready';
+}
+
 async function checkServerHealth(serverUrl) {
   currentState.serverStatus = 'checking';
+  els.offlineSetupLink.hidden = true;
   els.serverPill.textContent = 'Checking...';
   els.serverPill.className = 'pill pill-checking';
 
@@ -632,7 +642,18 @@ async function checkServerHealth(serverUrl) {
     return true;
   } catch {
     currentState.serverHealth = null;
+    if (await browserEngineUsable()) {
+      currentState.serverStatus = 'browser'; // not 'offline': Start stays allowed
+      els.serverPill.textContent = 'Browser engine (WebGPU)';
+      els.serverPill.className = 'pill pill-warn';
+      els.backendMeta.textContent = 'Native server not running; using the in-browser model (slower).';
+      els.offlineSetupLink.hidden = false;
+      syncQualityAvailability();
+      renderSession();
+      return true;
+    }
     currentState.serverStatus = 'offline';
+    els.offlineSetupLink.hidden = false;
     els.serverPill.textContent = 'Server offline';
     els.serverPill.className = 'pill pill-error';
     els.backendMeta.textContent = 'Run ./start-server.sh, or scripts/install-native-host.sh once to auto-start it';
@@ -648,8 +669,11 @@ async function checkServerHealth(serverUrl) {
 // host, then wait for /health while the model loads.
 async function ensureServer(serverUrl) {
   if (await checkServerHealth(serverUrl)) return true;
+  const browserOk = currentState.serverStatus === 'browser';
+  if (currentState.settings?.engine === 'browser' && browserOk) return true; // never auto-start native
   const res = await chrome.runtime.sendMessage({ type: 'ENSURE_SERVER' }).catch((err) => ({ ok: false, error: err.message }));
   if (!res?.ok) {
+    if (browserOk) return true; // silent: the browser engine can be used
     els.backendMeta.textContent = `Auto-start unavailable (${res?.error || 'unknown error'}). Run scripts/install-native-host.sh once, or ./start-server.sh`;
     return false;
   }
@@ -1061,6 +1085,7 @@ function applySettingsToForm(settings) {
   els.opacityRange.value = String(opacityPct);
   els.opacityValue.textContent = `${opacityPct}%`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
+  els.engineSelect.value = settings.engine || 'auto';
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
 }
 
@@ -1070,7 +1095,15 @@ async function refreshState() {
   currentState.settings = resp.settings;
   currentState.session = resp.session;
   applySettingsToForm(resp.settings);
+  renderEngineChip();
   renderSession();
+}
+
+async function renderEngineChip() {
+  const { activeEngine } = await chrome.storage.session.get('activeEngine');
+  const capturing = currentState.session?.captureState === 'capturing';
+  els.engineChip.hidden = !(capturing && activeEngine);
+  els.engineChip.textContent = activeEngine === 'browser' ? 'Browser engine' : 'Native engine';
 }
 
 async function saveSetting(patch) {
@@ -1915,6 +1948,10 @@ function wireEvents() {
     saveSetting({ mode: els.modeSelect.value });
   });
 
+  els.engineSelect.addEventListener('change', async () => {
+    await saveSetting({ engine: els.engineSelect.value });
+    await checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+  });
   els.qualitySelect.addEventListener('change', async () => {
     await saveSetting({ qualityMode: els.qualitySelect.value });
     syncQualityAvailability();
@@ -2194,6 +2231,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   renderStats();
   chrome.storage.onChanged.addListener((changes) => {
     if (changes.speedStats || changes.speedHistory) renderStats();
+    if (changes.activeEngine) renderEngineChip();
+    if (changes.browserModel && currentState.serverStatus !== 'online') checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
     if (changes.transcribedSec || changes.activeMediaDuration) refreshState(); // "x% transcribed"
   });
   document.getElementById('stats-clear-btn').addEventListener('click', async () => {

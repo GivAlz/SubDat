@@ -164,6 +164,23 @@
     color: var(--danger);
   }
 
+  .pill-warn {
+    background: var(--warn-bg);
+    border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+    color: var(--warn);
+  }
+
+  .header-status {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .setup-link {
+    color: var(--accent);
+    font-size: 12px;
+  }
+
   .pill-checking {
     color: var(--muted);
   }
