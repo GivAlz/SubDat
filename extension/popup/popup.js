@@ -420,7 +420,8 @@ async function probeActiveTabCache() {
         hasDrm: false,
         mseHookInstalled: false,
         mseAvailable: false,
-        mseBufferedCount: 0
+        mseBufferedCount: 0,
+        videoStarted: false
       };
       renderSession();
       return currentState.probedTab;
@@ -513,13 +514,48 @@ async function probeActiveTabCache() {
       hasDrm: tabIsDrm,
       mseHookInstalled: Boolean(mediaInfo?.mseHookInstalled),
       mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
-      mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0
+      mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0,
+      videoStarted: Boolean(mediaInfo?.hasVideo) && mediaInfo.currentTime > 0
     };
     renderSession();
     return currentState.probedTab;
   } catch {
     return currentState.probedTab;
   }
+}
+
+// Click-to-play players (e.g. ardmediathek.de) create their MSE audio only after the user starts
+// the video, often while the popup is already open: re-read the cheap probe (no script injection)
+// until buffered audio shows up, then run the full probe once to switch the offer to Buffer.
+let msePollGen = 0;
+function pollUntilMseAvailable(ticksLeft = 120) {
+  const gen = ++msePollGen;
+  const tick = async () => {
+    const probed = currentState.probedTab;
+    const state = currentState.session?.captureState;
+    if (
+      gen !== msePollGen ||
+      ticksLeft-- <= 0 ||
+      (state && state !== 'idle') ||
+      !probed?.tabId ||
+      probed.mseAvailable ||
+      probed.hasDrm ||
+      !(probed.hasHostPermission || probed.mseHookInstalled)
+    ) {
+      return;
+    }
+    const info = await probeTabMediaInfo(probed.tabId);
+    if (
+      info &&
+      (info.mseAvailable ||
+        Boolean(info.mseHookInstalled) !== probed.mseHookInstalled ||
+        (Boolean(info.hasVideo) && info.currentTime > 0) !== probed.videoStarted)
+    ) {
+      await probeActiveTabCache();
+    }
+    setTimeout(tick, 1000);
+  };
+  setTimeout(tick, 1000);
 }
 
 function toHealthUrl(url) {
@@ -920,6 +956,17 @@ function renderSession() {
     } else {
       els.statusBanner.textContent = `Connecting for${tabLabel}...`;
     }
+  } else if (
+    !isBusy &&
+    !serverOffline &&
+    !drmContext &&
+    !probed.mseAvailable &&
+    probed.mseHookInstalled &&
+    probed.hasHostPermission &&
+    !probed.videoStarted &&
+    !isYoutubeUrl(probed.url)
+  ) {
+    els.statusBanner.textContent = 'Start the video to enable Buffer Transcribe';
   } else {
     els.statusBanner.textContent = '';
   }
@@ -1408,8 +1455,9 @@ async function handleEnableSiteBuffer() {
     els.statusBanner.textContent = 'Reloading tab to enable Buffer Transcribe...';
     try {
       await chrome.tabs.reload(probed.tabId);
-      setTimeout(() => {
-        probeActiveTabCache();
+      setTimeout(async () => {
+        await probeActiveTabCache();
+        pollUntilMseAvailable();
       }, 1500);
     } catch (err) {
       els.errorBanner.hidden = false;
@@ -2284,5 +2332,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   wireEvents();
   await refreshState();
   await probeActiveTabCache();
+  pollUntilMseAvailable();
   await ensureServer(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
 });
