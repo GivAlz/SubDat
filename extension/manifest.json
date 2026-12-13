@@ -25,7 +25,10 @@
     "https://*.amazon.de/*",
     "https://*.amazon.co.uk/*",
     "https://*.amazon.fr/*",
-    "https://*.amazon.es/*"
+    "https://*.amazon.es/*",
+    "https://huggingface.co/*",
+    "https://*.huggingface.co/*",
+    "https://*.hf.co/*"
   ],
   "optional_host_permissions": [
     "https://*/*",
@@ -48,6 +51,9 @@
   "background": {
     "service_worker": "background/service-worker.js",
     "type": "module"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },
   "content_scripts": [
     {

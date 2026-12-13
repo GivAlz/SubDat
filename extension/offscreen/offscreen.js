@@ -5,7 +5,10 @@
  * local Cohere ASR WebSocket server.
  *
  * Uses ONLY chrome.runtime messaging and Web APIs (offscreen document constraint).
+ * Without the native server, a BrowserEngine (in-browser model) stands in for the WebSocket.
  */
+
+import { BrowserEngine, downloadModel } from './browser-engine.js';
 
 let activeStream = null;
 let audioContext = null;
@@ -14,6 +17,7 @@ let silentSinkNode = null;
 let workletNode = null;
 let ws = null;
 let reconnectTimer = null;
+let connectAttempt = 0;
 let currentTabId = null;
 let currentConfig = null;
 let intentionalStop = false;
@@ -182,6 +186,23 @@ function toWebSocketUrl(httpOrWsUrl) {
   return wsBase.endsWith('/ws') ? wsBase : `${wsBase}/ws`;
 }
 
+function toHealthUrl(httpOrWsUrl) {
+  return toWebSocketUrl(httpOrWsUrl).replace(/^ws/i, 'http').replace(/\/ws$/, '/health');
+}
+
+const NO_ENGINE_ERROR = 'No transcription engine: install the native server or download the browser model.';
+
+// settings.engine: 'native' | 'browser' | 'auto' (native if /health answers, else the
+// downloaded browser model). null: auto found neither.
+async function pickEngine() {
+  const choice = currentConfig.engine || 'auto';
+  if (choice === 'native' || choice === 'browser') return choice;
+  const healthy = await fetch(toHealthUrl(currentConfig.serverUrl), { signal: AbortSignal.timeout(800) })
+    .then((r) => r.ok, () => false);
+  if (healthy) return 'native';
+  return currentConfig.browserModelState === 'ready' ? 'browser' : null;
+}
+
 async function notifyServiceWorker(message) {
   try {
     await chrome.runtime.sendMessage(message);
@@ -224,8 +245,9 @@ function sendConfigToServer() {
   }));
 }
 
-function connectWebSocket() {
+async function connectWebSocket() {
   if (intentionalStop || !currentConfig) return;
+  const attempt = ++connectAttempt;
 
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -253,8 +275,13 @@ function connectWebSocket() {
     wsUrl
   });
 
+  const picked = await pickEngine();
+  if (attempt !== connectAttempt || intentionalStop || !currentConfig) return;
+  const engine = picked || 'native';
+  console.info(`[rtsubs] transcription engine: ${engine} (setting: ${currentConfig.engine || 'auto'})`);
+
   try {
-    ws = new WebSocket(wsUrl);
+    ws = engine === 'browser' ? new BrowserEngine() : new WebSocket(wsUrl);
   } catch (err) {
     notifyServiceWorker({
       type: 'OFFSCREEN_WS_STATE',
@@ -292,7 +319,8 @@ function connectWebSocket() {
       type: 'OFFSCREEN_WS_STATE',
       tabId: currentTabId,
       state: 'connected',
-      wsUrl
+      wsUrl,
+      engine
     });
     resetMseRun(); // a new server session: the old run's window is gone
     if (mseMode && mseQueue.length > 0) {
@@ -321,7 +349,8 @@ function connectWebSocket() {
       type: 'OFFSCREEN_WS_STATE',
       tabId: currentTabId,
       state: 'error',
-      error: `Cannot reach local ASR server at ${wsUrl}. Make sure start-server.sh is running.`
+      error: ws?.lastError ||
+        (picked ? `Cannot reach local ASR server at ${wsUrl}. Make sure start-server.sh is running.` : NO_ENGINE_ERROR)
     });
   };
 
@@ -329,7 +358,8 @@ function connectWebSocket() {
     if (flushResolver) {
       flushResolver();
     }
-    if (intentionalStop) return;
+    // A browser model that failed to load fails again: keep its error instead of retrying.
+    if (intentionalStop || ws?.lastError) return;
     notifyServiceWorker({
       type: 'OFFSCREEN_WS_STATE',
       tabId: currentTabId,
@@ -584,13 +614,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           }
           sendResponse({ ok: true });
         }
+      } else if (message.type === 'OFFSCREEN_MODEL_DOWNLOAD') {
+        downloadModel((browserModel) => notifyServiceWorker({ type: 'BROWSER_MODEL_PROGRESS', browserModel }));
+        sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_STOP') {
         await stopCaptureInternal(false);
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_UPDATE_CONFIG') {
         const prevUrl = currentConfig?.serverUrl;
+        const prevEngine = currentConfig?.engine;
         currentConfig = { ...currentConfig, ...message.config };
-        if (prevUrl && prevUrl !== currentConfig.serverUrl) {
+        if ((prevUrl && prevUrl !== currentConfig.serverUrl) || (prevEngine && prevEngine !== currentConfig.engine)) {
           connectWebSocket();
         } else {
           sendConfigToServer();
