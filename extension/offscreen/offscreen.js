@@ -35,7 +35,10 @@ let mseGeneration = 0;
 let mseRun = []; // items streamed since the last flush
 let mseRunEndSec = null; // media time where the streamed run ends
 let mseIdleTimer = null;
+let msePlayhead = null; // { sec, paused, rate, at }: the video position (OFFSCREEN_MEDIA_SYNC)
 const MSE_CONTIGUOUS_SEC = 0.3;
+// Longest studio chunk (28 s) + the server's 3 s margin + time to transcribe it.
+const MSE_IDLE_FLUSH_LEAD_SEC = 34;
 const pendingAsrEvents = new Set();
 
 function base64ToUint8Array(b64) {
@@ -98,13 +101,26 @@ async function flushMseRun() {
   }
 }
 
+// Seconds of streamed audio ahead of the (extrapolated) video position; 0 if unknown.
+function mseLeadSec() {
+  if (!msePlayhead || mseRunEndSec === null) return 0;
+  const elapsed = msePlayhead.paused ? 0 : ((performance.now() - msePlayhead.at) / 1000) * msePlayhead.rate;
+  return mseRunEndSec - (msePlayhead.sec + elapsed);
+}
+
 // ponytail: a player that stops appending (paused with a full buffer, end of stream)
-// goes quiet for longer than one segment; then the run's tail is committed.
-function armMseIdleFlush(lastDurationSec) {
+// goes quiet for longer than one segment; then the run's tail is committed. Far ahead of
+// playback (a player buffering a minute ahead, a delayed live stream topped up in bursts)
+// the gap is usually just the next top-up: keep the window open until playback nears it.
+function armMseIdleFlush(lastDurationSec, delayMs = (lastDurationSec + 2) * 1000) {
   clearTimeout(mseIdleTimer);
   mseIdleTimer = setTimeout(async () => {
     mseIdleTimer = null;
     if (mseProcessing) return; // the running loop re-arms when it finishes
+    if (mseLeadSec() > MSE_IDLE_FLUSH_LEAD_SEC) {
+      armMseIdleFlush(lastDurationSec, 1000);
+      return;
+    }
     mseProcessing = true;
     try {
       await flushMseRun();
@@ -112,7 +128,7 @@ function armMseIdleFlush(lastDurationSec) {
       mseProcessing = false;
       processMseQueue();
     }
-  }, (lastDurationSec + 2) * 1000);
+  }, delayMs);
 }
 
 async function processMseQueue() {
@@ -463,6 +479,7 @@ async function stopCaptureInternal(notifyEnded = false) {
 
   currentTabId = null;
   lastMediaSync = null;
+  msePlayhead = null;
   asrMuted = false;
   currentCaptureSpeed = 1.0;
   mseMode = false;
@@ -598,7 +615,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               ? base64ToUint8Array(message.pcmBase64)
               : null;
           if (pcmBytes && Number.isFinite(startSec)) {
-            if (mseQueue.length >= 24) {
+            if (mseQueue.length >= 64) { // a replayed ring (mse-hook MAX_RING_SEGMENTS) while connecting
               const dropped = mseQueue.shift();
               console.debug('[rtsubs] mse queue full: dropped segment at', dropped?.startSec);
             }
@@ -643,6 +660,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         // Buffer mode: the streamed audio runs ahead of the video, so this is only the
         // playback position the server measures its lead against, never a timeline anchor.
         const playheadSec = Number(message.currentTime);
+        if (Number.isFinite(playheadSec)) {
+          const rate = Number(message.playbackRate);
+          msePlayhead = { sec: playheadSec, paused: Boolean(message.paused), rate: rate > 0 ? rate : 1, at: performance.now() };
+        }
         if (Number.isFinite(playheadSec) && ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'mediaSync', playheadSec }));
         }
