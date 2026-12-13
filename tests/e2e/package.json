@@ -1,0 +1,11 @@
+{
+  "name": "rtsubs-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 --test-timeout=180000"
+  },
+  "devDependencies": {
+    "puppeteer": "^24.0.0"
+  }
+}
