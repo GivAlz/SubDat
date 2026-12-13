@@ -77,7 +77,9 @@ async function flushMseRun() {
   resetMseRun();
   if (items.length === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
 
+  const flushStart = performance.now();
   await waitForFlushed(30000);
+  console.debug('[rtsubs] mse flush took', Math.round(performance.now() - flushStart), 'ms for', items.length, 'segments');
   if (pendingAsrEvents.size > 0) {
     await Promise.allSettled([...pendingAsrEvents]);
   }
@@ -567,7 +569,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               : null;
           if (pcmBytes && Number.isFinite(startSec)) {
             if (mseQueue.length >= 24) {
-              mseQueue.shift();
+              const dropped = mseQueue.shift();
+              console.debug('[rtsubs] mse queue full: dropped segment at', dropped?.startSec);
             }
             mseQueue.push({
               startSec: Math.max(0, startSec),
@@ -594,6 +597,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_RESET') {
+        if (mseMode) console.debug('[rtsubs] mse reset: dropped', mseQueue.length, 'queued segments');
         mseQueue = [];
         mseGeneration += 1;
         resetMseRun();
