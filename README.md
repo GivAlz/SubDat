@@ -67,7 +67,7 @@ The **Engine** setting picks `Auto` (native when it is running, otherwise the br
 ## Popup tabs
 
 - **Transcribe:** start/stop, language, transcript mode (**Clean**, drops fillers, or **Verbatim**), **Use heuristic to filter noise** (drops stray characters from other scripts and punctuation noise when a language other than auto is selected), progress and status.
-- **Transcript:** the session transcript with **Copy**, **Import .srt**, **Save .srt**, **Save .txt**, **Clear cache**, **Clear**.
+- **Transcript:** the session transcript with **Copy**, **Import .srt**, **Save .srt**, **Save .txt**, **Clear film cache** (this film's cached subtitles, every language), **Clear**. *Settings → Clear all cached subtitles* clears every film (click twice).
 - **Settings:**
   - *Subtitle appearance:* caption lines (2 or 3), subtitle size, background opacity.
   - *Model & timing:* **Engine** (Auto / Native / Browser, with the **Setup / engines** link); **Model quality**, switchable during a session: **Fast** (Nano everywhere), **Balanced** (Nano live, 2B for buffered and final text), **Max Live** (2B everywhere); the 2B qualities need `./setup.sh --with-2b` and fall back to Nano without it. **Live update cadence** (250 / 400 / 750 ms, Live mode only).

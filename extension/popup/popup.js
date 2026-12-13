@@ -69,6 +69,7 @@ const els = {
   downloadSrtBtn: document.getElementById('download-srt-btn'),
   downloadBtn: document.getElementById('download-btn'),
   clearCacheBtn: document.getElementById('clear-cache-btn'),
+  clearAllCacheBtn: document.getElementById('clear-all-cache-btn'),
   clearBtn: document.getElementById('clear-btn'),
   backendMeta: document.getElementById('backend-meta'),
   engineSelect: document.getElementById('engine-select'),
@@ -2161,8 +2162,7 @@ function wireEvents() {
     URL.revokeObjectURL(url);
   });
 
-  els.clearCacheBtn.addEventListener('click', async () => {
-    els.clearCacheBtn.disabled = true;
+  const clearCache = async (all) => {
     const mediaKey = currentState.session?.activeMediaKey || currentState.probedTab.mediaKey || null;
     const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
     const audioLanguage = currentState.session?.activeMediaKey
@@ -2171,11 +2171,38 @@ function wireEvents() {
     await chrome.runtime.sendMessage({
       type: 'CLEAR_TITLE_CACHE',
       mediaKey,
-      ...(isAutoSetting && audioLanguage ? { audioLanguage } : {}),
-      isDrm: isCurrentContextDrm()
+      ...(all ? { all: true } : {}),
+      ...(isAutoSetting && audioLanguage ? { audioLanguage } : {})
     });
     await refreshState();
     await probeActiveTabCache();
+  };
+
+  els.clearCacheBtn.addEventListener('click', async () => {
+    els.clearCacheBtn.disabled = true;
+    await clearCache(false);
+  });
+
+  // Hours of Buffer Transcribe work: the first click only arms it.
+  let clearAllArmed = null;
+  els.clearAllCacheBtn.addEventListener('click', async () => {
+    if (!clearAllArmed) {
+      els.clearAllCacheBtn.textContent = 'Click again to delete every film\'s subtitles';
+      clearAllArmed = setTimeout(() => {
+        clearAllArmed = null;
+        els.clearAllCacheBtn.textContent = 'Clear all cached subtitles';
+      }, 4000);
+      return;
+    }
+    clearTimeout(clearAllArmed);
+    clearAllArmed = null;
+    els.clearAllCacheBtn.disabled = true;
+    await clearCache(true);
+    els.clearAllCacheBtn.textContent = 'All cached subtitles cleared';
+    setTimeout(() => {
+      els.clearAllCacheBtn.textContent = 'Clear all cached subtitles';
+      els.clearAllCacheBtn.disabled = false;
+    }, 2000);
   });
 
   els.clearBtn.addEventListener('click', async () => {
