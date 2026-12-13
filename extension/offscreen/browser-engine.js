@@ -3,14 +3,14 @@
  * same JSON protocol (README "WebSocket / HTTP protocol"), so offscreen.js only swaps
  * `new WebSocket(url)` for `new BrowserEngine()`.
  *
- * Model: onnx-community/cohere-transcribe-03-2026-ONNX (Cohere Transcribe 2B, Apache-2.0),
- * run by transformers.js 4.3.2 (vendor/transformers) on WebGPU (q4f16, ~1.5 GB download;
- * q4 if the GPU lacks shader-f16) or WASM (q4, ~2.1 GB). The model has no word timestamps,
- * so words are spread over the segment by character length.
- * ponytail: Cohere Transcribe 2.0 Nano (onnx-community/cohere-transcribe-2.0-nano-ONNX,
- * Apache-2.0, ~370 MB q4f16, word timestamps) needs `cohere_asr_v2`, which no transformers.js
- * release has yet (PR huggingface/transformers.js#1995). Swap MODEL_ID/MODEL_BYTES and the
- * vendored build once it ships.
+ * Model: onnx-community/cohere-transcribe-2.0-nano-ONNX (Cohere Transcribe 2.0 Nano, Apache-2.0),
+ * run by transformers.js 4.3.2 (vendor/transformers) on WebGPU (q4f16, ~375 MB download;
+ * q4 if the GPU lacks shader-f16) or WASM (q4, ~545 MB). Auto-detects the language unless one
+ * is set; word timestamps come from the model's alignment heads (spread by character length
+ * only if alignment fails).
+ * ponytail: `cohere_asr_v2` is not in any transformers.js release yet; vendor/transformers.js
+ * carries a port of PR huggingface/transformers.js#1995 (RTSUBS PATCH markers, see
+ * vendor/README.md). Drop the patch by re-vendoring once a release ships it.
  *
  * Pipeline (simpler than native, no fast tail tier): adaptive energy VAD -> one utterance
  * buffer -> commit on a pause or at the max window, cut at the quietest point -> one
@@ -18,13 +18,14 @@
  */
 
 export const SAMPLE_RATE = 16000;
-export const MODEL_ID = 'onnx-community/cohere-transcribe-03-2026-ONNX';
+export const MODEL_ID = 'onnx-community/cohere-transcribe-2.0-nano-ONNX';
 export const MAX_CHUNK_SEC = 28; // the model takes ~35 s per pass
 const FRAME_SAMPLES = 1600; // 100 ms VAD frame
 const RMS_HISTORY = 50; // ~5 s of frames
 const STUDIO_PAUSE_MS = 2000;
-const MODEL_BYTES = { q4f16: 1_533_000_000, q4: 2_125_000_000 };
+const MODEL_BYTES = { q4f16: 376_000_000, q4: 547_000_000 }; // onnx + tokenizers
 const LANGUAGES = new Set(['en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'el', 'ar', 'ja', 'zh', 'vi', 'ko']);
+const MODES = new Set(['verbatim', 'clean']); // config `mode` -> transcript_mode
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const round = (v, digits) => Math.round(v * 10 ** digits) / 10 ** digits;
@@ -337,7 +338,7 @@ export async function downloadModel(report) {
   const { dtype } = await pickDevice();
   const base = {
     modelId: MODEL_ID,
-    sizeLabel: `${(MODEL_BYTES[dtype] / 1e9).toFixed(1)} GB`,
+    sizeLabel: `${Math.round(MODEL_BYTES[dtype] / 1e6)} MB`,
     totalBytes: MODEL_BYTES[dtype],
     error: ''
   };
@@ -357,10 +358,19 @@ export async function downloadModel(report) {
   }
 }
 
-async function transcribeWithModel(samples, { language }) {
+async function transcribeWithModel(samples, { language, mode }) {
   const { asr } = await loadModel();
-  const out = await asr(samples, { max_new_tokens: 1024, ...(language ? { language } : {}) });
-  return { text: out?.text || '' };
+  const out = await asr(samples, {
+    max_new_tokens: 1024,
+    return_timestamps: 'word',
+    ...(language ? { language } : {}),
+    ...(mode ? { transcript_mode: mode } : {})
+  });
+  // Partial alignment would leave words out of the subtitle: fall back to spreading.
+  const words = out?.unaligned_words?.length
+    ? undefined
+    : (out?.chunks || []).map((c) => ({ text: c.text, start: c.timestamp[0], end: c.timestamp[1] }));
+  return { text: out?.text || '', words };
 }
 
 // ---- WebSocket-shaped engine ----
@@ -372,7 +382,7 @@ export class BrowserEngine {
   static CLOSED = 3;
 
   /**
-   * @param {{ transcribe?: (samples: Float32Array, opts: {language: string|null}) =>
+   * @param {{ transcribe?: (samples: Float32Array, opts: {language: string|null, mode: string|null}) =>
    *   Promise<{text: string, words?: {text: string, start: number, end: number}[]}>, device?: string }} [opts]
    *   transcribe: injected for tests; words times are chunk-relative seconds.
    */
@@ -383,6 +393,7 @@ export class BrowserEngine {
     this.lastError = '';
     this.segmenter = new Segmenter();
     this.language = null;
+    this.mode = null;
     this.queue = [];
     this.pumping = null;
     this.transcribe = transcribe || transcribeWithModel;
@@ -407,10 +418,10 @@ export class BrowserEngine {
         platform: 'browser',
         engine: device,
         model: MODEL_ID,
-        wordTimestamps: false,
+        wordTimestamps: true,
         diarization: 'none',
-        qualityMode: '2b',
-        models: { nano: false, '2bAvailable': true, '2bLoaded': true }
+        qualityMode: 'nano',
+        models: { nano: true, '2bAvailable': false, '2bLoaded': false }
       });
     } catch (err) {
       if (this.readyState === BrowserEngine.CLOSED) return;
@@ -454,6 +465,7 @@ export class BrowserEngine {
       case 'config':
         seg.configure(msg);
         this.language = LANGUAGES.has(msg.language) ? msg.language : null;
+        if (msg.mode !== undefined) this.mode = MODES.has(msg.mode) ? msg.mode : null;
         break;
       case 'mediaSync':
         this.enqueue(seg.mediaSync(msg));
@@ -493,7 +505,7 @@ export class BrowserEngine {
         const job = this.queue.shift();
         const t0 = performance.now();
         try {
-          const result = await this.transcribe(job.samples, { language: this.language });
+          const result = await this.transcribe(job.samples, { language: this.language, mode: this.mode });
           this.emitSubtitle(job, result, performance.now() - t0);
         } catch (err) {
           this.emit({ type: 'error', message: `Browser ASR failed: ${err?.message || err}` });
@@ -524,7 +536,7 @@ export class BrowserEngine {
       liveText: '',
       text,
       tier: this.segmenter.config.studioMode ? 'studio' : 'long',
-      modelTier: '2b',
+      modelTier: 'nano',
       isFinal: true,
       startSec,
       endSec: Math.max(startSec, words.at(-1)?.end ?? round(job.startSec + job.audioSec * job.rate, 3)),
