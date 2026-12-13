@@ -575,7 +575,8 @@
           bufferedCount: Number.isFinite(Number(msg.bufferedCount)) ? Number(msg.bufferedCount) : 0,
           mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : '',
           audioLanguage: typeof msg.audioLanguage === 'string' ? msg.audioLanguage.slice(0, 16) : null,
-          live: Boolean(msg.live)
+          live: Boolean(msg.live),
+          liveBehindSec: Number.isFinite(msg.liveBehindSec) ? msg.liveBehindSec : null
         });
       }
       return;
@@ -1847,6 +1848,7 @@
           mseAvailable: Boolean(mseStatus.available) && !hasDrm,
           mseBufferedCount: mseStatus.bufferedCount || 0,
           isLive: Boolean(mseStatus.live),
+          liveBehindSec: mseStatus.liveBehindSec ?? null,
           audioLanguage,
           audioLanguageLabel
         });

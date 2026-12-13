@@ -201,11 +201,28 @@ function isCurrentContextDrm() {
   );
 }
 
+// Delayed live: a live stream watched at least this far behind its edge, where the player
+// buffers well ahead again, so Buffer Transcribe can run (service-worker.js has the same).
+const DELAYED_LIVE_MIN_SEC = 60;
+const isDelayedLive = (probed) => Boolean(probed?.isLive) && Number(probed.liveBehindSec) >= DELAYED_LIVE_MIN_SEC;
+const formatBehind = (sec) => (sec >= 60 ? `${Math.round(sec / 60)} min` : `${Math.round(sec)} s`);
+
+// Delayed-live session: how far playback is behind the live edge (the growing duration);
+// null if the stream has no finite edge (duration Infinity).
+function sessionLiveBehindSec(session) {
+  const behind = Number(session.activeMediaDuration) - Number(session.activeMediaTime);
+  return session.liveDelayed && Number.isFinite(behind) ? Math.max(0, behind) : null;
+}
+
 // Buffered modes: progress of the transcription over the whole video. Streams with no
-// known length (live broadcasts) only report the transcribed time.
+// known length (live broadcasts) only report the transcribed time; a delayed live stream
+// never ends, so it reports how far behind live it is instead.
 function transcribedProgress(session) {
   const done = Number(session.transcribedSec) || 0;
+  const behind = sessionLiveBehindSec(session);
+  if (behind !== null) return { pct: 0, label: `${formatBehind(behind)} behind live` };
   const total = Number(session.activeMediaDuration);
+  if (session.liveDelayed) return { pct: 0, label: done > 0 ? formatClock(done) : '' };
   if (!(Number.isFinite(total) && total > 0)) return { pct: 0, label: done > 0 ? formatClock(done) : '' };
   if (done >= total - 3) return { pct: 100, label: 'Done' };
   const pct = Math.min(99, Math.floor((done / total) * 100));
@@ -516,6 +533,7 @@ async function probeActiveTabCache() {
       mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
       mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0,
       isLive: Boolean(mediaInfo?.isLive),
+      liveBehindSec: Number.isFinite(mediaInfo?.liveBehindSec) ? mediaInfo.liveBehindSec : null,
       videoStarted: Boolean(mediaInfo?.hasVideo) && mediaInfo.currentTime > 0
     };
     renderSession();
@@ -528,7 +546,8 @@ async function probeActiveTabCache() {
 // Click-to-play players (e.g. ardmediathek.de) create their MSE audio only after the user starts
 // the video, often while the popup is already open: re-read the cheap probe (no script injection)
 // until buffered audio shows up, then run the full probe once to switch the offer to Buffer.
-// A live stream is recognised only after a few seconds of playback: keep polling until then.
+// A live stream is recognised only after a few seconds of playback, and the offer flips between
+// Live and Buffer as the user seeks behind the live edge and back: keep polling on live streams.
 let msePollGen = 0;
 function pollUntilMseAvailable(ticksLeft = 120) {
   const gen = ++msePollGen;
@@ -537,10 +556,9 @@ function pollUntilMseAvailable(ticksLeft = 120) {
     const state = currentState.session?.captureState;
     if (
       gen !== msePollGen ||
-      ticksLeft-- <= 0 ||
+      (!probed?.isLive && ticksLeft-- <= 0) ||
       (state && state !== 'idle') ||
       !probed?.tabId ||
-      probed.isLive ||
       probed.hasDrm ||
       !(probed.hasHostPermission || probed.mseHookInstalled)
     ) {
@@ -551,10 +569,14 @@ function pollUntilMseAvailable(ticksLeft = 120) {
       info &&
       (Boolean(info.mseAvailable) !== probed.mseAvailable ||
         Boolean(info.isLive) !== probed.isLive ||
+        isDelayedLive(info) !== isDelayedLive(probed) ||
         Boolean(info.mseHookInstalled) !== probed.mseHookInstalled ||
         (Boolean(info.hasVideo) && info.currentTime > 0) !== probed.videoStarted)
     ) {
       await probeActiveTabCache();
+    } else if (info && probed.isLive) {
+      probed.liveBehindSec = Number.isFinite(info.liveBehindSec) ? info.liveBehindSec : null; // "N min behind live"
+      renderSession();
     }
     setTimeout(tick, 1000);
   };
@@ -759,7 +781,7 @@ function renderSession() {
   const wholeCached = isWholeVideoCached(probed);
   const showServerOff = !isCapturing && !isBusy && serverOffline && !wholeCached;
   const showOfflinePlayPrimary = !isCapturing && !isBusy && serverOffline && wholeCached;
-  const canUseMseBuffer = !drmContext && Boolean(probed.mseAvailable) && !probed.isLive;
+  const canUseMseBuffer = !drmContext && Boolean(probed.mseAvailable) && (!probed.isLive || isDelayedLive(probed));
   const canShowDrmLookahead = !isCapturing && !isBusy && !serverOffline && drmContext && !isNetflixContext();
   const needsSiteBufferGrant =
     !isCapturing &&
@@ -928,6 +950,9 @@ function renderSession() {
         els.statusBanner.textContent = 'Reconnecting to local ASR server...';
       } else if (session.wsState === 'connecting') {
         els.statusBanner.textContent = `Connecting pre-loader for${tabLabel}...`;
+      } else if (sessionLiveBehindSec(session) !== null && sessionLiveBehindSec(session) < 15) {
+        els.statusBanner.textContent =
+          'At the live edge: subtitles may lag. Go back in the player, or stop and use Live Transcribe.';
       } else {
         els.statusBanner.textContent = shortTitle(session.activeTabTitle);
       }
@@ -967,8 +992,12 @@ function renderSession() {
     !isYoutubeUrl(probed.url)
   ) {
     els.statusBanner.textContent = 'Start the video to enable Buffer Transcribe';
+  } else if (!isBusy && !drmContext && isDelayedLive(probed)) {
+    els.statusBanner.textContent =
+      `Delayed live: ${formatBehind(probed.liveBehindSec)} behind live; transcribes ahead of you and keeps running.`;
   } else if (!isBusy && !drmContext && probed.isLive) {
-    els.statusBanner.textContent = 'Live stream: using live transcription';
+    els.statusBanner.textContent =
+      'Live stream. Tip: go back 5–10 min in the player to use Buffer Transcribe (more accurate subtitles; it keeps up as the stream continues).';
   } else {
     els.statusBanner.textContent = '';
   }
@@ -1211,8 +1240,9 @@ async function handleToggleCapture() {
     }
   }
 
+  const probed = currentState.probedTab;
   const useMseBuffer =
-    !isCurrentContextDrm() && Boolean(currentState.probedTab?.mseAvailable) && !currentState.probedTab?.isLive;
+    !isCurrentContextDrm() && Boolean(probed?.mseAvailable) && (!probed?.isLive || isDelayedLive(probed));
 
   els.errorBanner.hidden = true;
   els.toggleBtn.disabled = true;

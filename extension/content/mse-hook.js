@@ -476,9 +476,11 @@
   // seekable end) over the last 30 s. Live if the duration is Infinity, or it keeps growing at
   // about real time (ardmediathek.de, hls.js: +2 s per 2 s segment). A VOD declares its duration
   // upfront; one correction or a fast initial burst (much faster than real time) is not live.
-  function isLiveStream({ duration, samples = [], bufferedAhead = null }) {
+  // behindSec: live edge (duration) - playhead. Far ahead with the duration hugging the buffered
+  // end is a VOD player growing it as it appends; far behind the edge is a delayed live stream.
+  function isLiveStream({ duration, samples = [], bufferedAhead = null, behindSec = null }) {
     if (duration === Infinity) return true;
-    if (bufferedAhead > 30) return false;
+    if (bufferedAhead > 30 && !(behindSec - bufferedAhead >= 30)) return false;
     let steps = 0;
     let lastGrowT = 0;
     for (let i = 1; i < samples.length; i += 1) {
@@ -583,18 +585,23 @@
     while (samples.length > 1 && t - samples[0].t > 30000) samples.shift();
   }
 
-  function isLiveNow() {
+  // { live, behindSec }: behindSec = live edge (seekable end) - playhead, null if not live.
+  function liveNow() {
     const ms = state.mediaSource;
-    if (!ms || ms.readyState === 'closed') return false;
+    if (!ms || ms.readyState === 'closed') return { live: false, behindSec: null };
     sampleLiveDuration(ms);
     let bufferedAhead = null;
+    let behindSec = null;
     for (const v of document.querySelectorAll('video')) {
       const b = v.buffered;
       for (let i = 0; i < b.length; i += 1) {
         if (b.start(i) <= v.currentTime + 0.5 && b.end(i) >= v.currentTime) bufferedAhead = b.end(i) - v.currentTime;
       }
+      const s = v.seekable;
+      if (s.length && v.readyState > 0) behindSec = Math.max(0, s.end(s.length - 1) - v.currentTime);
     }
-    return isLiveStream({ duration: ms.duration, samples: state.liveSamples, bufferedAhead });
+    const live = isLiveStream({ duration: ms.duration, samples: state.liveSamples, bufferedAhead, behindSec });
+    return { live, behindSec: live ? behindSec : null };
   }
 
   function checkUrlChange() {
@@ -927,6 +934,7 @@
         state.ringBuffer = [];
         state.ringBytes = 0;
       }
+      const live = liveNow();
       event.source.postMessage(
         {
           source: 'rtsubs-mse',
@@ -938,7 +946,8 @@
           bufferedCount: drm ? 0 : state.ringBuffer.length,
           mimeType: state.mimeType || '',
           audioLanguage: drm ? null : (state.audioLanguage || null),
-          live: isLiveNow()
+          live: live.live,
+          liveBehindSec: live.behindSec
         },
         '*'
       );

@@ -68,6 +68,9 @@ const DEFAULT_SETTINGS = {
   fullscreenCaptionLines: null
 };
 
+// A live stream watched at least this far behind its edge gets Buffer Transcribe (popup.js has the same).
+const DELAYED_LIVE_MIN_SEC = 60;
+
 const DEFAULT_SESSION = {
   captureState: 'idle', // 'idle' | 'starting' | 'capturing' | 'stopping'
   captureMode: 'live', // 'live' | 'cache-only' | 'lookahead' | 'mse-preload'
@@ -94,6 +97,7 @@ const DEFAULT_SESSION = {
   usingCache: false,
   cachedCueCount: 0,
   transcribedSec: 0,
+  liveDelayed: false, // mse-preload on a live stream watched behind its edge: runs until stopped
   detectedAudioLanguage: null,
   detectedAudioLabel: '',
   detectedAudioSource: null, // 'player' | 'text' | null
@@ -1456,11 +1460,16 @@ async function startMseLookahead({
     return { ok: false, error: 'Capture transition already in progress.' };
   }
 
-  // The popup offers Live Transcribe on live streams; this catches a stream recognised as live
-  // only after the popup rendered (detection needs a few seconds of playback).
+  // The popup offers Live Transcribe at the edge of a live stream; this catches a stream
+  // recognised as live only after the popup rendered (detection needs a few seconds of playback).
+  // Behind the edge (delayed live) the player buffers well ahead again: Buffer can run.
   const probe = await chrome.tabs.sendMessage(tabId, { type: 'PROBE_MEDIA_INFO' }).catch(() => null);
-  if (probe?.isLive) {
-    return { ok: false, error: 'Live stream: nothing is buffered ahead, use Live Transcribe.' };
+  const liveDelayed = Boolean(probe?.isLive) && Number(probe.liveBehindSec) >= DELAYED_LIVE_MIN_SEC;
+  if (probe?.isLive && !liveDelayed) {
+    return {
+      ok: false,
+      error: 'Live stream: nothing is buffered ahead at the live edge. Go back 5–10 min in the player for Buffer Transcribe, or use Live Transcribe.'
+    };
   }
 
   if (session.captureState === 'capturing') {
@@ -1475,6 +1484,7 @@ async function startMseLookahead({
   await chrome.storage.session.set({
     captureState: 'starting',
     captureMode: 'mse-preload',
+    liveDelayed,
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
     activeTabUrl: (await chrome.tabs.get(tabId).catch(() => null))?.url || '',
@@ -1575,6 +1585,7 @@ async function startMseLookahead({
       usingCache: false,
       cachedCueCount: 0,
       transcribedSec: 0,
+      liveDelayed: false,
       ...RESET_AUDIO_LANG_STATE,
       wsState: 'disconnected',
       lastError: message
@@ -1653,6 +1664,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       lastDrmWindowCenter: null,
       cachedCueCount: 0,
       transcribedSec: 0,
+      liveDelayed: false,
       leadTabId: null,
       viewerTabId: null,
       leadTime: null,
