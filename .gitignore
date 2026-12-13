@@ -19,3 +19,12 @@ graft/
 
 # e2e tests (puppeteer downloads its browser to ~/.cache/puppeteer)
 tests/e2e/node_modules/
+
+# Local AI-tool settings (not part of the project)
+.claude/
+.gemini/
+.mcp.json
+.ignore
+AGENTS.md
+GEMINI.md
+opencode.json
