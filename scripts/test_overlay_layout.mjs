@@ -177,6 +177,38 @@ const checks = {
       const never = cues.flatMap((c) => c.words.map((w) => w.text)).filter((w) => !seen.has(w));
       assert.equal(never.length, 0, `width ${captionWidth}, ${maxLines} lines: never shown: ${never.slice(0, 6).join(' ')}`);
     }
+  },  'multi-speaker studio cue: the page fits the box, so what is said is on screen'() {
+    // A ~25 s studio chunk the server sends as ONE cue, with per-word speaker ids (noisy at
+    // turn changes). The renderer gives each speaker run its own dashed lines: a page counted
+    // without them rendered past maxLines and the box kept its LAST lines, so the opening
+    // turns never showed and the next speaker's long line appeared seconds before it was said.
+    const turns = [
+      [2, 'Already sunset?'], [3, 'Right'], [9, 'now.'], [6, 'Okay,'],
+      [3, 'Mark, can you come over a second? I am starving here.'],
+      [8, 'Finally, John!'], [9, 'Go on, tell me.'],
+      [3, 'So, two pasta dishes, a roast with greens, an aubergine bake and a bottle of the red wine, please.'],
+      [10, 'Right away. Thanks.']
+    ];
+    const words = [];
+    let t0 = 100;
+    for (const [speakerId, text] of turns) {
+      for (const w of text.split(' ')) { words.push({ text: w, start: t0, end: t0 + 0.25, speakerId }); t0 += 0.3; }
+      t0 += 1.2; // pause between turns
+    }
+    const cue = { startSec: 100, endSec: t0, text: words.map((w) => w.text).join(' '), confirmedText: '', liveText: '', isFinal: true, speakerId: 3, words };
+    cue.confirmedText = cue.text;
+    for (const maxLines of [2, 3, 4, 5]) for (const captionWidth of [null, 500, 900]) {
+      const s = { ...base, maxLines, captionWidth, balanced: true };
+      const seen = new Set();
+      for (let t = 100; t <= t0; t += 0.1) {
+        const page = L.cuePageAt(cue, t, s, measure);
+        const shown = L.computeDisplayLines([page], s, null, measure).visibleLines.map((l) => l.confirmedPart).join(' ');
+        assert.equal(shown, page.text, `${maxLines} lines, width ${captionWidth}, t=${t.toFixed(1)}: page cut by the box`);
+        page.words.forEach((w) => seen.add(w));
+      }
+      const never = words.filter((w) => !seen.has(w)).map((w) => w.text);
+      assert.equal(never.length, 0, `${maxLines} lines, width ${captionWidth}: never shown: ${never.join(' ')}`);
+    }
   },
 };
 

@@ -356,21 +356,36 @@
 
   // Splits a cue's tokens into pages of at most maxLines balanced lines, ending pages at
   // sentence ends where it can. Returns [from, to) token index ranges.
+  // Tokens may carry a speakerId: the renderer lays out each speaker run on its own lines
+  // (dialogue dashes), so pages are counted the same way, or a page rendered past maxLines
+  // and the box kept its last lines: the words being spoken were cut, later ones shown early.
   function pageRanges(tokens, maxChars, maxLines) {
-    const items = []; // [from, to): sentences, long ones cut into maxLines-line pieces
-    let at = 0;
-    for (const sentence of splitSentences(tokens)) {
-      const lines = balanceTokens(sentence, maxChars);
-      for (let i = 0; i < lines.length; i += maxLines) {
-        const count = lines.slice(i, i + maxLines).reduce((a, l) => a + l.length, 0);
-        items.push([at, at + count]);
-        at += count;
+    const runs = (a, b) => { // same-speaker [from, to) ranges
+      const out = [];
+      for (let i = a; i < b; i += 1) {
+        if (i > a && tokens[i].speakerId === tokens[i - 1].speakerId) out[out.length - 1][1] = i + 1;
+        else out.push([i, i + 1]);
+      }
+      return out;
+    };
+    const lineCount = (a, b) =>
+      runs(a, b).reduce((n, [x, y]) => n + balancedLines(tokens.slice(x, y), maxChars, maxLines).length, 0);
+    const items = []; // [from, to): one speaker's sentences, long ones cut into maxLines-line pieces
+    for (const [x, y] of runs(0, tokens.length)) {
+      let at = x;
+      for (const sentence of splitSentences(tokens.slice(x, y))) {
+        const lines = balanceTokens(sentence, maxChars);
+        for (let i = 0; i < lines.length; i += maxLines) {
+          const count = lines.slice(i, i + maxLines).reduce((a, l) => a + l.length, 0);
+          items.push([at, at + count]);
+          at += count;
+        }
       }
     }
     const pages = [];
     for (const [a, b] of items) {
       const page = pages[pages.length - 1];
-      if (page && balancedLines(tokens.slice(page[0], b), maxChars, maxLines).length <= maxLines) page[1] = b;
+      if (page && lineCount(page[0], b) <= maxLines) page[1] = b;
       else pages.push([a, b]);
     }
     return pages;
@@ -471,7 +486,7 @@
     const maxLines = clampMaxLines(settings.maxLines);
     // 2 chars of slack for the dialogue dashes the renderer may add.
     const maxChars = Math.max(16, effectiveMaxCharsPerLine(settings, measure) - 2);
-    const pages = pageRanges(tokens.map((text) => ({ text, isLive: false })), maxChars, maxLines);
+    const pages = pageRanges(tokens.map((text, i) => ({ text, isLive: false, speakerId: words[i].speakerId })), maxChars, maxLines);
     if (pages.length <= 1) return cue;
 
     const readSec = ([a, b]) => Math.max(PAGE_MIN_SEC, tokens.slice(a, b).join(' ').length / PAGE_READ_CPS);
