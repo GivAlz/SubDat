@@ -25,10 +25,10 @@ done
 MODEL_2B_DIR="${ROOT_DIR}/models/cohere-transcribe-2.0"
 NANO_DIR="${ROOT_DIR}/models/cohere-transcribe-2.0-nano"
 
-if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && "${RTSUBS_FORCE_C:-0}" != "1" ]]; then
-  BIN="${ROOT_DIR}/server/mac/.build/release/rtsubs-mac"
+if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && "${SUBDAT_FORCE_C:-0}" != "1" ]]; then
+  BIN="${ROOT_DIR}/server/mac/.build/release/subdat-mac"
   if [[ ! -x "${BIN}" ]]; then
-    echo "rtsubs-mac binary not found at ${BIN}" >&2
+    echo "subdat-mac binary not found at ${BIN}" >&2
     echo "Run ./setup.sh first to build cohere-metal and export model weights." >&2
     exit 1
   fi
@@ -40,10 +40,10 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && "${RTSUBS_FORCE_C:-0}" != "
 else
   BIN=""
   for candidate in \
-    "${ROOT_DIR}/server/other/rtsubs-server-cuda" \
-    "${ROOT_DIR}/server/other/rtsubs-server-rocm" \
-    "${ROOT_DIR}/server/other/rtsubs-server" \
-    "${ROOT_DIR}/server/other/rtsubs-server-metal"
+    "${ROOT_DIR}/server/other/subdat-server-cuda" \
+    "${ROOT_DIR}/server/other/subdat-server-rocm" \
+    "${ROOT_DIR}/server/other/subdat-server" \
+    "${ROOT_DIR}/server/other/subdat-server-metal"
   do
     if [[ -x "${candidate}" ]]; then
       BIN="${candidate}"

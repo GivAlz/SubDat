@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-HOST_NAME="com.rtsubs.server"
+HOST_NAME="com.subdat.server"
 HOST_PATH="${ROOT_DIR}/scripts/native-host.sh"
 chmod +x "${HOST_PATH}"
 
@@ -26,7 +26,7 @@ done
 MANIFEST=$(cat <<EOF
 {
   "name": "${HOST_NAME}",
-  "description": "RTSubs local ASR server launcher",
+  "description": "SubDat local ASR server launcher",
   "path": "${HOST_PATH}",
   "type": "stdio",
   "allowed_origins": [${ORIGINS}]

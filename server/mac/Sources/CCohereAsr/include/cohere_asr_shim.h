@@ -1,5 +1,5 @@
-#ifndef RTSUBS_COHERE_ASR_SHIM_H
-#define RTSUBS_COHERE_ASR_SHIM_H
+#ifndef SUBDAT_COHERE_ASR_SHIM_H
+#define SUBDAT_COHERE_ASR_SHIM_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -41,30 +41,30 @@ typedef struct {
     char *text;
     double start;
     double end;
-} rtsubs_c_word;
+} subdat_c_word;
 
 typedef struct {
     char *text;
-    rtsubs_c_word *words;
+    subdat_c_word *words;
     size_t word_count;
-} rtsubs_c_result;
+} subdat_c_result;
 
 /* Transcribes 16 kHz mono float PCM with optional word timestamps collected via callback.
- * Returns 1 on success, 0 on failure. Free with rtsubs_cohere_result_free(). */
-int rtsubs_cohere_transcribe(
+ * Returns 1 on success, 0 on failure. Free with subdat_cohere_result_free(). */
+int subdat_cohere_transcribe(
     cohere_ctx *ctx,
     const float *pcm,
     size_t count,
     const char *language,
     int clean,
     int want_words,
-    rtsubs_c_result *out
+    subdat_c_result *out
 );
 
-void rtsubs_cohere_result_free(rtsubs_c_result *res);
+void subdat_cohere_result_free(subdat_c_result *res);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* RTSUBS_COHERE_ASR_SHIM_H */
+#endif /* SUBDAT_COHERE_ASR_SHIM_H */

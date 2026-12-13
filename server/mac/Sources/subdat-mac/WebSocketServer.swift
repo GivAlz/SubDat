@@ -151,7 +151,7 @@ final class LocalWebSocketServer {
 
         let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard listenFD >= 0 else {
-            throw NSError(domain: "rtsubs.socket", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
+            throw NSError(domain: "subdat.socket", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
         }
 
         var yes: Int32 = 1
@@ -166,7 +166,7 @@ final class LocalWebSocketServer {
         } else {
             guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
                 Darwin.close(listenFD)
-                throw NSError(domain: "rtsubs.socket", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid IPv4 host: \(host)"])
+                throw NSError(domain: "subdat.socket", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid IPv4 host: \(host)"])
             }
         }
 
@@ -179,7 +179,7 @@ final class LocalWebSocketServer {
             let err = errno
             Darwin.close(listenFD)
             throw NSError(
-                domain: "rtsubs.socket",
+                domain: "subdat.socket",
                 code: Int(err),
                 userInfo: [NSLocalizedDescriptionKey: "bind(\(host):\(port)) failed: \(String(cString: strerror(err)))"]
             )
@@ -188,7 +188,7 @@ final class LocalWebSocketServer {
         guard Darwin.listen(listenFD, 16) == 0 else {
             let err = errno
             Darwin.close(listenFD)
-            throw NSError(domain: "rtsubs.socket", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
+            throw NSError(domain: "subdat.socket", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
         }
 
         while true {

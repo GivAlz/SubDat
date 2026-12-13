@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "rtsubs-mac",
+    name: "subdat-mac",
     platforms: [.macOS("26.0")],
     dependencies: [
         // Local checkout cloned by ../../setup.sh (required because CohereMetal uses -Ounchecked)
@@ -15,11 +15,11 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .executableTarget(
-            name: "rtsubs-mac",
+            name: "subdat-mac",
             dependencies: [
                 "CCohereAsr",
                 .product(name: "CohereMetal", package: "cohere-metal"),
-                .product(name: "CRtsubsDiarizer", package: "common"),
+                .product(name: "CSubdatDiarizer", package: "common"),
             ],
             linkerSettings: [
                 .unsafeFlags(["../../vendor/cohere-asr.c/libcohere_asr_metal.a"]),

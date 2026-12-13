@@ -2,14 +2,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "rtsubs-common",
+    name: "subdat-common",
     platforms: [.macOS("26.0")],
     products: [
-        .library(name: "CRtsubsDiarizer", targets: ["CRtsubsDiarizer"]),
+        .library(name: "CSubdatDiarizer", targets: ["CSubdatDiarizer"]),
     ],
     targets: [
         .target(
-            name: "CRtsubsDiarizer",
+            name: "CSubdatDiarizer",
             publicHeadersPath: "include"
         ),
     ]

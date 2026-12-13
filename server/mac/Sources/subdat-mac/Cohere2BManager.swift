@@ -51,7 +51,7 @@ final class Cohere2BManager {
 
         guard let path = modelPath else { return false }
 
-        stderrPrint("[rtsubs-mac] Loading Cohere 2B model from \(path)...")
+        stderrPrint("[subdat-mac] Loading Cohere 2B model from \(path)...")
         let t0 = DispatchTime.now().uptimeNanoseconds
 
         var loadedTimed = true
@@ -66,7 +66,7 @@ final class Cohere2BManager {
         }
 
         guard let validCtx = loadedCtx else {
-            stderrPrint("[rtsubs-mac] ERROR: Failed to load Cohere 2B model from \(path)")
+            stderrPrint("[subdat-mac] ERROR: Failed to load Cohere 2B model from \(path)")
             return false
         }
 
@@ -80,7 +80,7 @@ final class Cohere2BManager {
         let variant = cohere_variant(validCtx).map { String(cString: $0) } ?? "2b"
         let backend = cohere_backend().map { String(cString: $0) } ?? "metal"
         stderrPrint(String(
-            format: "[rtsubs-mac] Loaded Cohere 2B (%@, backend=%@, timed=%@) in %.0f ms",
+            format: "[subdat-mac] Loaded Cohere 2B (%@, backend=%@, timed=%@) in %.0f ms",
             variant, backend, loadedTimed ? "true" : "false", loadMs
         ))
         return true
@@ -104,14 +104,14 @@ final class Cohere2BManager {
         let cleanFlag: Int32 = (mode == .clean) ? 1 : 0
         let wantWords: Int32 = (timestamps && timed) ? 1 : 0
 
-        var cResult = rtsubs_c_result(text: nil, words: nil, word_count: 0)
-        defer { rtsubs_cohere_result_free(&cResult) }
+        var cResult = subdat_c_result(text: nil, words: nil, word_count: 0)
+        defer { subdat_cohere_result_free(&cResult) }
 
         let t0 = DispatchTime.now().uptimeNanoseconds
         let ok: Int32 = samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return 0 }
             return language.withCString { langPtr in
-                rtsubs_cohere_transcribe(
+                subdat_cohere_transcribe(
                     activeCtx,
                     base,
                     buf.count,
@@ -150,7 +150,7 @@ final class Cohere2BManager {
             if isValidModelDir(url) {
                 return url.path
             }
-            stderrPrint("[rtsubs-mac] WARNING: --model-2b path does not contain valid Cohere 2B weights: \(url.path)")
+            stderrPrint("[subdat-mac] WARNING: --model-2b path does not contain valid Cohere 2B weights: \(url.path)")
             return nil
         }
 
@@ -161,7 +161,7 @@ final class Cohere2BManager {
             if isValidModelDir(url) {
                 return url.path
             }
-            stderrPrint("[rtsubs-mac] WARNING: COHERE_2B_DIR does not contain valid Cohere 2B weights: \(url.path)")
+            stderrPrint("[subdat-mac] WARNING: COHERE_2B_DIR does not contain valid Cohere 2B weights: \(url.path)")
         }
 
         // 3. Relative/parent search from CWD & executable directory for models/cohere-transcribe-2.0

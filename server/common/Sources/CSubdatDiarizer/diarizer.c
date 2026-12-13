@@ -33,83 +33,83 @@
 #endif
 
 /* Audio & Kaldi FBank constants (WeSpeaker ResNet34-LM / CAM++ @ 16 kHz) */
-#define RTSUBS_SAMPLE_RATE      16000.0
-#define RTSUBS_FRAME_LEN        400     /* 25 ms */
-#define RTSUBS_FRAME_SHIFT      160     /* 10 ms */
-#define RTSUBS_FFT_SIZE         512
-#define RTSUBS_FFT_BITS         9
-#define RTSUBS_NUM_FFT_BINS     257     /* FFT_SIZE / 2 + 1 */
-#define RTSUBS_NUM_MEL_BINS     80
-#define RTSUBS_MEL_LOW_FREQ     20.0
-#define RTSUBS_MEL_HIGH_FREQ    7600.0
-#define RTSUBS_PREEMPH_COEFF    0.97f
-#define RTSUBS_PCM16_SCALE      32768.0f
-#define RTSUBS_ENERGY_FLOOR     1e-10f
-#define RTSUBS_VOICED_DB_RANGE  5.065687f /* 22 dB in ln(power): 2.2 * ln(10) */
-#define RTSUBS_MIN_MASK_FRAMES  20u
+#define SUBDAT_SAMPLE_RATE      16000.0
+#define SUBDAT_FRAME_LEN        400     /* 25 ms */
+#define SUBDAT_FRAME_SHIFT      160     /* 10 ms */
+#define SUBDAT_FFT_SIZE         512
+#define SUBDAT_FFT_BITS         9
+#define SUBDAT_NUM_FFT_BINS     257     /* FFT_SIZE / 2 + 1 */
+#define SUBDAT_NUM_MEL_BINS     80
+#define SUBDAT_MEL_LOW_FREQ     20.0
+#define SUBDAT_MEL_HIGH_FREQ    7600.0
+#define SUBDAT_PREEMPH_COEFF    0.97f
+#define SUBDAT_PCM16_SCALE      32768.0f
+#define SUBDAT_ENERGY_FLOOR     1e-10f
+#define SUBDAT_VOICED_DB_RANGE  5.065687f /* 22 dB in ln(power): 2.2 * ln(10) */
+#define SUBDAT_MIN_MASK_FRAMES  20u
 
 /* Pyannote Segmentation 3.0 constants */
-#define RTSUBS_SEG_WIN_SAMPLES    160000u /* 10.0 s at 16 kHz */
-#define RTSUBS_SEG_HOP_SAMPLES    120000u /* 7.5 s hop */
-#define RTSUBS_SEG_FRAMES_PER_WIN 589u
-#define RTSUBS_SEG_NUM_CLASSES    7u
-#define RTSUBS_SEG_NUM_SPK        3u
-#define RTSUBS_SEG_STEP_SEC       (10.0 / 589.0)
+#define SUBDAT_SEG_WIN_SAMPLES    160000u /* 10.0 s at 16 kHz */
+#define SUBDAT_SEG_HOP_SAMPLES    120000u /* 7.5 s hop */
+#define SUBDAT_SEG_FRAMES_PER_WIN 589u
+#define SUBDAT_SEG_NUM_CLASSES    7u
+#define SUBDAT_SEG_NUM_SPK        3u
+#define SUBDAT_SEG_STEP_SEC       (10.0 / 589.0)
 
 /* Clustering & diarization thresholds */
-#define RTSUBS_MIN_SAMPLES              4800u   /* 0.30 s at 16 kHz (identify existing speaker) */
-#define RTSUBS_MIN_NEW_SPEAKER_SAMPLES  17600u  /* 1.10 s at 16 kHz (identify brand-new speaker) */
-#define RTSUBS_SUBTURN_MIN_SAMPLES      4000u   /* 0.25 s at 16 kHz (sub-turn embedding) */
-#define RTSUBS_MAX_EMB_DIM              512
-#define RTSUBS_FALLBACK_DIM             RTSUBS_NUM_MEL_BINS
-#define RTSUBS_DEFAULT_MAX_SPK          16
-#define RTSUBS_MAX_SPEAKERS_CAP         32
-#define RTSUBS_MAX_EXEMPLARS            4
-#define RTSUBS_DEFAULT_SIM_RESNET       0.38f
-#define RTSUBS_DEFAULT_SIM_CAMPP        0.42f
-#define RTSUBS_DEFAULT_SIM_FB           0.78f
-#define RTSUBS_EMA_OLD                  0.88f
-#define RTSUBS_EMA_NEW                  0.12f
-#define RTSUBS_EMA_CONF_MARGIN          0.05f
-#define RTSUBS_SHORT_MATCH_MARGIN       0.10f
-#define RTSUBS_EXEMPLAR_DIV_THRESH      0.88f
-#define RTSUBS_MERGE_COS_ORT            0.72f
-#define RTSUBS_MERGE_COS_FB             0.92f
-#define RTSUBS_MERGE_MAX_CLEAN_SEC      6.0f
-#define RTSUBS_PAIR_SAME_SPK_COS        0.62f
-#define RTSUBS_DUR_RELAX_HIGH_SEC       0.75f
-#define RTSUBS_DUR_RELAX_LOW_SEC        0.25f
-#define RTSUBS_DUR_RELAX_MAX            0.08f
-#define RTSUBS_SAME_WINDOW_SEC          10.0
+#define SUBDAT_MIN_SAMPLES              4800u   /* 0.30 s at 16 kHz (identify existing speaker) */
+#define SUBDAT_MIN_NEW_SPEAKER_SAMPLES  17600u  /* 1.10 s at 16 kHz (identify brand-new speaker) */
+#define SUBDAT_SUBTURN_MIN_SAMPLES      4000u   /* 0.25 s at 16 kHz (sub-turn embedding) */
+#define SUBDAT_MAX_EMB_DIM              512
+#define SUBDAT_FALLBACK_DIM             SUBDAT_NUM_MEL_BINS
+#define SUBDAT_DEFAULT_MAX_SPK          16
+#define SUBDAT_MAX_SPEAKERS_CAP         32
+#define SUBDAT_MAX_EXEMPLARS            4
+#define SUBDAT_DEFAULT_SIM_RESNET       0.38f
+#define SUBDAT_DEFAULT_SIM_CAMPP        0.42f
+#define SUBDAT_DEFAULT_SIM_FB           0.78f
+#define SUBDAT_EMA_OLD                  0.88f
+#define SUBDAT_EMA_NEW                  0.12f
+#define SUBDAT_EMA_CONF_MARGIN          0.05f
+#define SUBDAT_SHORT_MATCH_MARGIN       0.10f
+#define SUBDAT_EXEMPLAR_DIV_THRESH      0.88f
+#define SUBDAT_MERGE_COS_ORT            0.72f
+#define SUBDAT_MERGE_COS_FB             0.92f
+#define SUBDAT_MERGE_MAX_CLEAN_SEC      6.0f
+#define SUBDAT_PAIR_SAME_SPK_COS        0.62f
+#define SUBDAT_DUR_RELAX_HIGH_SEC       0.75f
+#define SUBDAT_DUR_RELAX_LOW_SEC        0.25f
+#define SUBDAT_DUR_RELAX_MAX            0.08f
+#define SUBDAT_SAME_WINDOW_SEC          10.0
 
-typedef struct rtsubs_speaker_cluster {
+typedef struct subdat_speaker_cluster {
     int      active;
     int      num_exemplars;
     int      next_exemplar_slot;
     float    clean_sec;
     uint64_t last_seen_seq;
-    float    centroid[RTSUBS_MAX_EMB_DIM];
-    float    exemplars[RTSUBS_MAX_EXEMPLARS][RTSUBS_MAX_EMB_DIM];
-} rtsubs_speaker_cluster;
+    float    centroid[SUBDAT_MAX_EMB_DIM];
+    float    exemplars[SUBDAT_MAX_EXEMPLARS][SUBDAT_MAX_EMB_DIM];
+} subdat_speaker_cluster;
 
-typedef struct rtsubs_cluster_state {
+typedef struct subdat_cluster_state {
     int                    max_speakers;
     float                  sim_threshold;
     int                    emb_dim;
     int                    last_speaker_id;
     uint64_t               seq_counter;
-    rtsubs_speaker_cluster clusters[RTSUBS_MAX_SPEAKERS_CAP];
-} rtsubs_cluster_state;
+    subdat_speaker_cluster clusters[SUBDAT_MAX_SPEAKERS_CAP];
+} subdat_cluster_state;
 
-struct rtsubs_diarizer {
+struct subdat_diarizer {
     /* Precomputed DSP tables */
-    float    povey_window[RTSUBS_FRAME_LEN];
-    uint16_t fft_bitrev[RTSUBS_FFT_SIZE];
-    float    fft_twiddle_re[RTSUBS_FFT_SIZE / 2];
-    float    fft_twiddle_im[RTSUBS_FFT_SIZE / 2];
-    int      mel_start[RTSUBS_NUM_MEL_BINS];
-    int      mel_end[RTSUBS_NUM_MEL_BINS];
-    float    mel_weights[RTSUBS_NUM_MEL_BINS][RTSUBS_NUM_FFT_BINS];
+    float    povey_window[SUBDAT_FRAME_LEN];
+    uint16_t fft_bitrev[SUBDAT_FFT_SIZE];
+    float    fft_twiddle_re[SUBDAT_FFT_SIZE / 2];
+    float    fft_twiddle_im[SUBDAT_FFT_SIZE / 2];
+    int      mel_start[SUBDAT_NUM_MEL_BINS];
+    int      mel_end[SUBDAT_NUM_MEL_BINS];
+    float    mel_weights[SUBDAT_NUM_MEL_BINS][SUBDAT_NUM_FFT_BINS];
 
     /* ONNX Runtime shared handles */
     void               *ort_dl;
@@ -135,21 +135,21 @@ struct rtsubs_diarizer {
     pthread_mutex_t     seg_mutex;
 };
 
-struct rtsubs_diarizer_session {
-    rtsubs_diarizer     *diarizer;
+struct subdat_diarizer_session {
+    subdat_diarizer     *diarizer;
     pthread_mutex_t      mutex;
-    rtsubs_cluster_state state;
+    subdat_cluster_state state;
 };
 
-typedef struct rtsubs_seg_result {
+typedef struct subdat_seg_result {
     size_t   num_frames;
     double   step_sec;
-    float   (*probs)[RTSUBS_SEG_NUM_SPK]; /* marginal speaker probabilities [num_frames][3] */
+    float   (*probs)[SUBDAT_SEG_NUM_SPK]; /* marginal speaker probabilities [num_frames][3] */
     float   *ov_prob;                     /* overlap probability [num_frames] */
     int8_t  *clean_spk;                   /* 0..2 if clean single-speaker frame, -1 otherwise */
-} rtsubs_seg_result;
+} subdat_seg_result;
 
-typedef struct rtsubs_subturn {
+typedef struct subdat_subturn {
     size_t word_start;
     size_t word_end;
     double start_sec;
@@ -159,12 +159,12 @@ typedef struct rtsubs_subturn {
     int    has_emb;
     int    used_clean_mask;
     float  clean_sec;
-    float  emb[RTSUBS_MAX_EMB_DIM];
+    float  emb[SUBDAT_MAX_EMB_DIM];
     int    emb_dim;
     int    assigned;
     int    speaker_id;
     float  match_sim;
-} rtsubs_subturn;
+} subdat_subturn;
 
 /* ============================================================================
  * Small Portable Helpers
@@ -219,19 +219,19 @@ static double hz_to_mel_kaldi(double freq_hz) {
     return 1127.0 * log(1.0 + freq_hz / 700.0);
 }
 
-static void init_dsp_tables(rtsubs_diarizer *d) {
+static void init_dsp_tables(subdat_diarizer *d) {
     /* Povey window: (0.5 - 0.5 * cos(2*pi*n / (N - 1)))^0.85 */
-    for (int n = 0; n < RTSUBS_FRAME_LEN; ++n) {
-        double hann = 0.5 - 0.5 * cos((2.0 * M_PI * (double)n) / (double)(RTSUBS_FRAME_LEN - 1));
+    for (int n = 0; n < SUBDAT_FRAME_LEN; ++n) {
+        double hann = 0.5 - 0.5 * cos((2.0 * M_PI * (double)n) / (double)(SUBDAT_FRAME_LEN - 1));
         if (hann < 0.0) hann = 0.0;
         d->povey_window[n] = (float)pow(hann, 0.85);
     }
 
     /* Bit-reversal permutation for 512-point radix-2 FFT */
-    for (int i = 0; i < RTSUBS_FFT_SIZE; ++i) {
+    for (int i = 0; i < SUBDAT_FFT_SIZE; ++i) {
         uint16_t rev = 0;
         int x = i;
-        for (int b = 0; b < RTSUBS_FFT_BITS; ++b) {
+        for (int b = 0; b < SUBDAT_FFT_BITS; ++b) {
             rev = (uint16_t)((rev << 1) | (x & 1));
             x >>= 1;
         }
@@ -239,28 +239,28 @@ static void init_dsp_tables(rtsubs_diarizer *d) {
     }
 
     /* Twiddle factors exp(-j * 2*pi*k / N) for k = 0..N/2-1 */
-    for (int k = 0; k < RTSUBS_FFT_SIZE / 2; ++k) {
-        double angle = -2.0 * M_PI * (double)k / (double)RTSUBS_FFT_SIZE;
+    for (int k = 0; k < SUBDAT_FFT_SIZE / 2; ++k) {
+        double angle = -2.0 * M_PI * (double)k / (double)SUBDAT_FFT_SIZE;
         d->fft_twiddle_re[k] = (float)cos(angle);
         d->fft_twiddle_im[k] = (float)sin(angle);
     }
 
     /* Kaldi triangular Mel filterbank: 80 bins from 20 Hz to 7600 Hz */
-    double mel_low = hz_to_mel_kaldi(RTSUBS_MEL_LOW_FREQ);
-    double mel_high = hz_to_mel_kaldi(RTSUBS_MEL_HIGH_FREQ);
-    double mel_delta = (mel_high - mel_low) / (double)(RTSUBS_NUM_MEL_BINS + 1);
-    double fft_bin_width = RTSUBS_SAMPLE_RATE / (double)RTSUBS_FFT_SIZE;
+    double mel_low = hz_to_mel_kaldi(SUBDAT_MEL_LOW_FREQ);
+    double mel_high = hz_to_mel_kaldi(SUBDAT_MEL_HIGH_FREQ);
+    double mel_delta = (mel_high - mel_low) / (double)(SUBDAT_NUM_MEL_BINS + 1);
+    double fft_bin_width = SUBDAT_SAMPLE_RATE / (double)SUBDAT_FFT_SIZE;
 
     memset(d->mel_weights, 0, sizeof(d->mel_weights));
-    for (int m = 0; m < RTSUBS_NUM_MEL_BINS; ++m) {
+    for (int m = 0; m < SUBDAT_NUM_MEL_BINS; ++m) {
         double left_mel   = mel_low + (double)m * mel_delta;
         double center_mel = mel_low + (double)(m + 1) * mel_delta;
         double right_mel  = mel_low + (double)(m + 2) * mel_delta;
 
-        int start_bin = RTSUBS_NUM_FFT_BINS;
+        int start_bin = SUBDAT_NUM_FFT_BINS;
         int end_bin = -1;
 
-        for (int k = 0; k < RTSUBS_NUM_FFT_BINS; ++k) {
+        for (int k = 0; k < SUBDAT_NUM_FFT_BINS; ++k) {
             double freq = (double)k * fft_bin_width;
             double bin_mel = hz_to_mel_kaldi(freq);
             double up_slope   = (bin_mel - left_mel) / (center_mel - left_mel);
@@ -282,19 +282,19 @@ static void init_dsp_tables(rtsubs_diarizer *d) {
     }
 }
 
-static void fft512_real(const rtsubs_diarizer *d,
+static void fft512_real(const subdat_diarizer *d,
                         const float *input_padded,
                         float *out_re,
                         float *out_im) {
-    for (int i = 0; i < RTSUBS_FFT_SIZE; ++i) {
+    for (int i = 0; i < SUBDAT_FFT_SIZE; ++i) {
         out_re[d->fft_bitrev[i]] = input_padded[i];
         out_im[i] = 0.0f;
     }
 
-    for (int len = 2; len <= RTSUBS_FFT_SIZE; len <<= 1) {
+    for (int len = 2; len <= SUBDAT_FFT_SIZE; len <<= 1) {
         int half = len >> 1;
-        int step = RTSUBS_FFT_SIZE / len;
-        for (int i = 0; i < RTSUBS_FFT_SIZE; i += len) {
+        int step = SUBDAT_FFT_SIZE / len;
+        for (int i = 0; i < SUBDAT_FFT_SIZE; i += len) {
             for (int j = 0; j < half; ++j) {
                 int tw_idx = j * step;
                 float wr = d->fft_twiddle_re[tw_idx];
@@ -326,8 +326,8 @@ static void fft512_real(const rtsubs_diarizer *d,
  * (falling back to all frames if < 20).
  * If `subtract_global_mean != 0`, global per-bin CMVN is computed strictly over kept
  * frames, and kept frames are packed tightly into out_feats[0 .. T_kept * 80 - 1].
- * Returns T_kept (0 if count < RTSUBS_FRAME_LEN or allocation fails). */
-static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
+ * Returns T_kept (0 if count < SUBDAT_FRAME_LEN or allocation fails). */
+static size_t extract_kaldi_fbank_masked(const subdat_diarizer *d,
                                          const float *pcm,
                                          size_t count,
                                          const uint8_t *frame_mask,
@@ -338,11 +338,11 @@ static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
     if (out_used_external_mask) {
         *out_used_external_mask = 0;
     }
-    if (!d || !pcm || !out_feats || count < (size_t)RTSUBS_FRAME_LEN) {
+    if (!d || !pcm || !out_feats || count < (size_t)SUBDAT_FRAME_LEN) {
         return 0;
     }
 
-    size_t num_frames = (count - (size_t)RTSUBS_FRAME_LEN) / (size_t)RTSUBS_FRAME_SHIFT + 1;
+    size_t num_frames = (count - (size_t)SUBDAT_FRAME_LEN) / (size_t)SUBDAT_FRAME_SHIFT + 1;
     float *frame_e = (float *)malloc(num_frames * sizeof(float));
     uint8_t *keep = (uint8_t *)malloc(num_frames * sizeof(uint8_t));
     if (!frame_e || !keep) {
@@ -351,52 +351,52 @@ static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
         return 0;
     }
 
-    float frame[RTSUBS_FFT_SIZE];
-    float fft_re[RTSUBS_FFT_SIZE];
-    float fft_im[RTSUBS_FFT_SIZE];
-    float power_spec[RTSUBS_NUM_FFT_BINS];
+    float frame[SUBDAT_FFT_SIZE];
+    float fft_re[SUBDAT_FFT_SIZE];
+    float fft_im[SUBDAT_FFT_SIZE];
+    float power_spec[SUBDAT_NUM_FFT_BINS];
     float max_e = -1e30f;
 
     for (size_t t = 0; t < num_frames; ++t) {
-        const float *src = pcm + t * (size_t)RTSUBS_FRAME_SHIFT;
+        const float *src = pcm + t * (size_t)SUBDAT_FRAME_SHIFT;
 
         /* 1. Scale to Kaldi unnormalized PCM16 range and compute frame mean */
         double sum = 0.0;
-        for (int n = 0; n < RTSUBS_FRAME_LEN; ++n) {
-            float v = src[n] * RTSUBS_PCM16_SCALE;
+        for (int n = 0; n < SUBDAT_FRAME_LEN; ++n) {
+            float v = src[n] * SUBDAT_PCM16_SCALE;
             frame[n] = v;
             sum += (double)v;
         }
 
         /* 2. Remove DC offset per frame */
-        float mean = (float)(sum / (double)RTSUBS_FRAME_LEN);
-        for (int n = 0; n < RTSUBS_FRAME_LEN; ++n) {
+        float mean = (float)(sum / (double)SUBDAT_FRAME_LEN);
+        for (int n = 0; n < SUBDAT_FRAME_LEN; ++n) {
             frame[n] -= mean;
         }
 
         /* 3. Kaldi preemphasis (in-place backward pass; sample 0 scaled by 1 - coeff) */
-        for (int n = RTSUBS_FRAME_LEN - 1; n > 0; --n) {
-            frame[n] -= RTSUBS_PREEMPH_COEFF * frame[n - 1];
+        for (int n = SUBDAT_FRAME_LEN - 1; n > 0; --n) {
+            frame[n] -= SUBDAT_PREEMPH_COEFF * frame[n - 1];
         }
-        frame[0] *= (1.0f - RTSUBS_PREEMPH_COEFF);
+        frame[0] *= (1.0f - SUBDAT_PREEMPH_COEFF);
 
         /* 4. Apply Povey window and zero-pad to 512 */
-        for (int n = 0; n < RTSUBS_FRAME_LEN; ++n) {
+        for (int n = 0; n < SUBDAT_FRAME_LEN; ++n) {
             frame[n] *= d->povey_window[n];
         }
-        memset(frame + RTSUBS_FRAME_LEN, 0,
-               (size_t)(RTSUBS_FFT_SIZE - RTSUBS_FRAME_LEN) * sizeof(float));
+        memset(frame + SUBDAT_FRAME_LEN, 0,
+               (size_t)(SUBDAT_FFT_SIZE - SUBDAT_FRAME_LEN) * sizeof(float));
 
         /* 5. 512-point FFT -> power spectrum */
         fft512_real(d, frame, fft_re, fft_im);
-        for (int k = 0; k < RTSUBS_NUM_FFT_BINS; ++k) {
+        for (int k = 0; k < SUBDAT_NUM_FFT_BINS; ++k) {
             power_spec[k] = fft_re[k] * fft_re[k] + fft_im[k] * fft_im[k];
         }
 
         /* 6. Apply 80 triangular Mel filters and log energy */
-        float *dst = out_feats + t * (size_t)RTSUBS_NUM_MEL_BINS;
+        float *dst = out_feats + t * (size_t)SUBDAT_NUM_MEL_BINS;
         double e_sum = 0.0;
-        for (int m = 0; m < RTSUBS_NUM_MEL_BINS; ++m) {
+        for (int m = 0; m < SUBDAT_NUM_MEL_BINS; ++m) {
             float energy = 0.0f;
             int k0 = d->mel_start[m];
             int k1 = d->mel_end[m];
@@ -404,14 +404,14 @@ static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
             for (int k = k0; k <= k1; ++k) {
                 energy += power_spec[k] * w[k];
             }
-            if (energy < RTSUBS_ENERGY_FLOOR) {
-                energy = RTSUBS_ENERGY_FLOOR;
+            if (energy < SUBDAT_ENERGY_FLOOR) {
+                energy = SUBDAT_ENERGY_FLOOR;
             }
             float log_e = logf(energy);
             dst[m] = log_e;
             e_sum += (double)log_e;
         }
-        float avg_e = (float)(e_sum / (double)RTSUBS_NUM_MEL_BINS);
+        float avg_e = (float)(e_sum / (double)SUBDAT_NUM_MEL_BINS);
         frame_e[t] = avg_e;
         if (avg_e > max_e) {
             max_e = avg_e;
@@ -426,32 +426,32 @@ static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
             keep[t] = k;
             kept_count += k;
         }
-        if (kept_count >= RTSUBS_MIN_MASK_FRAMES) {
+        if (kept_count >= SUBDAT_MIN_MASK_FRAMES) {
             if (out_used_external_mask) {
                 *out_used_external_mask = 1;
             }
         } else {
             /* Fall back to voiced frames within 22 dB of peak frame log-energy */
-            float thresh_e = max_e - RTSUBS_VOICED_DB_RANGE;
+            float thresh_e = max_e - SUBDAT_VOICED_DB_RANGE;
             kept_count = 0;
             for (size_t t = 0; t < num_frames; ++t) {
                 uint8_t k = (frame_e[t] >= thresh_e) ? 1u : 0u;
                 keep[t] = k;
                 kept_count += k;
             }
-            if (kept_count < RTSUBS_MIN_MASK_FRAMES) {
+            if (kept_count < SUBDAT_MIN_MASK_FRAMES) {
                 memset(keep, 1, num_frames);
                 kept_count = num_frames;
             }
         }
     } else if (use_voiced_mask) {
-        float thresh_e = max_e - RTSUBS_VOICED_DB_RANGE;
+        float thresh_e = max_e - SUBDAT_VOICED_DB_RANGE;
         for (size_t t = 0; t < num_frames; ++t) {
             uint8_t k = (frame_e[t] >= thresh_e) ? 1u : 0u;
             keep[t] = k;
             kept_count += k;
         }
-        if (kept_count < RTSUBS_MIN_MASK_FRAMES) {
+        if (kept_count < SUBDAT_MIN_MASK_FRAMES) {
             memset(keep, 1, num_frames);
             kept_count = num_frames;
         }
@@ -461,7 +461,7 @@ static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
     }
 
     /* 8. Pack kept frames tightly and compute CMVN strictly over kept frames */
-    double bin_sums[RTSUBS_NUM_MEL_BINS];
+    double bin_sums[SUBDAT_NUM_MEL_BINS];
     if (subtract_global_mean) {
         memset(bin_sums, 0, sizeof(bin_sums));
     }
@@ -471,13 +471,13 @@ static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
         if (!keep[t]) {
             continue;
         }
-        const float *src_row = out_feats + t * (size_t)RTSUBS_NUM_MEL_BINS;
-        float *dst_row = out_feats + out_t * (size_t)RTSUBS_NUM_MEL_BINS;
+        const float *src_row = out_feats + t * (size_t)SUBDAT_NUM_MEL_BINS;
+        float *dst_row = out_feats + out_t * (size_t)SUBDAT_NUM_MEL_BINS;
         if (dst_row != src_row) {
-            memmove(dst_row, src_row, (size_t)RTSUBS_NUM_MEL_BINS * sizeof(float));
+            memmove(dst_row, src_row, (size_t)SUBDAT_NUM_MEL_BINS * sizeof(float));
         }
         if (subtract_global_mean) {
-            for (int m = 0; m < RTSUBS_NUM_MEL_BINS; ++m) {
+            for (int m = 0; m < SUBDAT_NUM_MEL_BINS; ++m) {
                 bin_sums[m] += (double)dst_row[m];
             }
         }
@@ -486,13 +486,13 @@ static size_t extract_kaldi_fbank_masked(const rtsubs_diarizer *d,
 
     if (subtract_global_mean && out_t > 0) {
         float inv_t = 1.0f / (float)out_t;
-        float bin_means[RTSUBS_NUM_MEL_BINS];
-        for (int m = 0; m < RTSUBS_NUM_MEL_BINS; ++m) {
+        float bin_means[SUBDAT_NUM_MEL_BINS];
+        for (int m = 0; m < SUBDAT_NUM_MEL_BINS; ++m) {
             bin_means[m] = (float)(bin_sums[m] * (double)inv_t);
         }
         for (size_t t = 0; t < out_t; ++t) {
-            float *row = out_feats + t * (size_t)RTSUBS_NUM_MEL_BINS;
-            for (int m = 0; m < RTSUBS_NUM_MEL_BINS; ++m) {
+            float *row = out_feats + t * (size_t)SUBDAT_NUM_MEL_BINS;
+            for (int m = 0; m < SUBDAT_NUM_MEL_BINS; ++m) {
                 row[m] -= bin_means[m];
             }
         }
@@ -724,20 +724,20 @@ static int discover_emb_model_path(const char *explicit_path, char *out_path, si
         return copy_if_readable(explicit_path, out_path, out_size);
     }
 
-    /* 2. $RTSUBS_DIARIZER_MODEL environment variable */
-    const char *env_model = getenv("RTSUBS_DIARIZER_MODEL");
+    /* 2. $SUBDAT_DIARIZER_MODEL environment variable */
+    const char *env_model = getenv("SUBDAT_DIARIZER_MODEL");
     if (copy_if_readable(env_model, out_path, out_size)) {
         return 1;
     }
 
-    /* 3. $HOME/.cache/rtsubs/wespeaker_resnet34_lm.onnx then wespeaker_campp.onnx */
+    /* 3. $HOME/.cache/subdat/wespeaker_resnet34_lm.onnx then wespeaker_campp.onnx */
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        int n = snprintf(out_path, out_size, "%s/.cache/rtsubs/wespeaker_resnet34_lm.onnx", home);
+        int n = snprintf(out_path, out_size, "%s/.cache/subdat/wespeaker_resnet34_lm.onnx", home);
         if (n > 0 && (size_t)n < out_size && access(out_path, R_OK) == 0) {
             return 1;
         }
-        n = snprintf(out_path, out_size, "%s/.cache/rtsubs/wespeaker_campp.onnx", home);
+        n = snprintf(out_path, out_size, "%s/.cache/subdat/wespeaker_campp.onnx", home);
         if (n > 0 && (size_t)n < out_size && access(out_path, R_OK) == 0) {
             return 1;
         }
@@ -752,16 +752,16 @@ static int discover_seg_model_path(const char *explicit_path, char *out_path, si
         return copy_if_readable(explicit_path, out_path, out_size);
     }
 
-    /* 2. $RTSUBS_DIARIZER_SEG_MODEL environment variable */
-    const char *env_model = getenv("RTSUBS_DIARIZER_SEG_MODEL");
+    /* 2. $SUBDAT_DIARIZER_SEG_MODEL environment variable */
+    const char *env_model = getenv("SUBDAT_DIARIZER_SEG_MODEL");
     if (copy_if_readable(env_model, out_path, out_size)) {
         return 1;
     }
 
-    /* 3. $HOME/.cache/rtsubs/pyannote_segmentation_3_0.onnx */
+    /* 3. $HOME/.cache/subdat/pyannote_segmentation_3_0.onnx */
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        int n = snprintf(out_path, out_size, "%s/.cache/rtsubs/pyannote_segmentation_3_0.onnx", home);
+        int n = snprintf(out_path, out_size, "%s/.cache/subdat/pyannote_segmentation_3_0.onnx", home);
         if (n > 0 && (size_t)n < out_size && access(out_path, R_OK) == 0) {
             return 1;
         }
@@ -821,7 +821,7 @@ static void introspect_session_names(const OrtApi *ort,
                     OrtStatus *st4 = ort->GetDimensions(tinfo, dims, ndims);
                     if (st4 == NULL) {
                         int64_t last_d = dims[ndims - 1];
-                        if (last_d > 0 && last_d <= RTSUBS_MAX_EMB_DIM) {
+                        if (last_d > 0 && last_d <= SUBDAT_MAX_EMB_DIM) {
                             *out_last_dim = (int)last_d;
                         }
                     } else {
@@ -840,7 +840,7 @@ static void introspect_session_names(const OrtApi *ort,
     }
 }
 
-static void ort_cleanup_partial(rtsubs_diarizer *d) {
+static void ort_cleanup_partial(subdat_diarizer *d) {
     if (d->ort) {
         if (d->seg_session) {
             d->ort->ReleaseSession(d->seg_session);
@@ -872,7 +872,7 @@ static void ort_cleanup_partial(rtsubs_diarizer *d) {
     d->use_seg = 0;
 }
 
-static int init_ort_sessions(rtsubs_diarizer *d, const rtsubs_diarizer_config *cfg) {
+static int init_ort_sessions(subdat_diarizer *d, const subdat_diarizer_config *cfg) {
     const char *explicit_emb = cfg ? cfg->embedding_model_path : NULL;
     const char *explicit_seg = cfg ? cfg->seg_model_path : NULL;
     const char *explicit_ort = cfg ? cfg->ort_lib_path : NULL;
@@ -887,7 +887,7 @@ static int init_ort_sessions(rtsubs_diarizer *d, const rtsubs_diarizer_config *c
         return 0;
     }
 
-    OrtStatus *st = d->ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "rtsubs_diarizer", &d->env);
+    OrtStatus *st = d->ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "subdat_diarizer", &d->env);
     if (st != NULL) {
         d->ort->ReleaseStatus(st);
         ort_cleanup_partial(d);
@@ -944,7 +944,7 @@ static int init_ort_sessions(rtsubs_diarizer *d, const rtsubs_diarizer_config *c
                          str_contains_icase(resolved_emb, "resnet");
     } else {
         d->is_resnet34 = str_contains_icase(resolved_emb, "resnet");
-        d->emb_dim = d->is_resnet34 ? 256 : RTSUBS_MAX_EMB_DIM;
+        d->emb_dim = d->is_resnet34 ? 256 : SUBDAT_MAX_EMB_DIM;
     }
 
     d->use_ort = 1;
@@ -979,7 +979,7 @@ static int init_ort_sessions(rtsubs_diarizer *d, const rtsubs_diarizer_config *c
  * Pyannote Segmentation 3.0 Powerset Decoding & 3!-Permutation Stitching
  * ============================================================================ */
 
-static void free_seg_result(rtsubs_seg_result *seg) {
+static void free_seg_result(subdat_seg_result *seg) {
     if (!seg) {
         return;
     }
@@ -992,13 +992,13 @@ static void free_seg_result(rtsubs_seg_result *seg) {
     seg->num_frames = 0;
 }
 
-static void powerset_to_probs(const float log_probs[RTSUBS_SEG_NUM_CLASSES],
-                              float out_spk_probs[RTSUBS_SEG_NUM_SPK],
-                              float out_single_probs[RTSUBS_SEG_NUM_SPK],
+static void powerset_to_probs(const float log_probs[SUBDAT_SEG_NUM_CLASSES],
+                              float out_spk_probs[SUBDAT_SEG_NUM_SPK],
+                              float out_single_probs[SUBDAT_SEG_NUM_SPK],
                               float *out_sil,
                               float *out_ov) {
-    float q[RTSUBS_SEG_NUM_CLASSES];
-    for (int c = 0; c < (int)RTSUBS_SEG_NUM_CLASSES; ++c) {
+    float q[SUBDAT_SEG_NUM_CLASSES];
+    for (int c = 0; c < (int)SUBDAT_SEG_NUM_CLASSES; ++c) {
         q[c] = expf(log_probs[c]);
     }
     /* Powerset classes:
@@ -1015,31 +1015,31 @@ static void powerset_to_probs(const float log_probs[RTSUBS_SEG_NUM_CLASSES],
     *out_ov = q[4] + q[5] + q[6];
 }
 
-static int run_segmentation_pyannote(rtsubs_diarizer *d,
+static int run_segmentation_pyannote(subdat_diarizer *d,
                                      const float *pcm,
                                      size_t count,
-                                     rtsubs_seg_result *out_seg) {
+                                     subdat_seg_result *out_seg) {
     memset(out_seg, 0, sizeof(*out_seg));
     if (!d || !d->use_ort || !d->use_seg || !d->seg_session || !pcm || count == 0) {
         return 0;
     }
 
-    double step = RTSUBS_SEG_STEP_SEC;
-    double dur_sec = (double)count / RTSUBS_SAMPLE_RATE;
+    double step = SUBDAT_SEG_STEP_SEC;
+    double dur_sec = (double)count / SUBDAT_SAMPLE_RATE;
     size_t total_frames = (size_t)ceil(dur_sec / step);
     if (total_frames == 0) {
         total_frames = 1;
     }
 
-    float (*acc_spk)[RTSUBS_SEG_NUM_SPK] =
-        (float (*)[RTSUBS_SEG_NUM_SPK])calloc(total_frames, sizeof(*acc_spk));
-    float (*acc_single)[RTSUBS_SEG_NUM_SPK] =
-        (float (*)[RTSUBS_SEG_NUM_SPK])calloc(total_frames, sizeof(*acc_single));
+    float (*acc_spk)[SUBDAT_SEG_NUM_SPK] =
+        (float (*)[SUBDAT_SEG_NUM_SPK])calloc(total_frames, sizeof(*acc_spk));
+    float (*acc_single)[SUBDAT_SEG_NUM_SPK] =
+        (float (*)[SUBDAT_SEG_NUM_SPK])calloc(total_frames, sizeof(*acc_single));
     float *acc_sil = (float *)calloc(total_frames, sizeof(float));
     float *acc_ov = (float *)calloc(total_frames, sizeof(float));
     float *acc_w = (float *)calloc(total_frames, sizeof(float));
     int8_t *clean_spk = (int8_t *)malloc(total_frames * sizeof(int8_t));
-    float *win_pcm = (float *)malloc((size_t)RTSUBS_SEG_WIN_SAMPLES * sizeof(float));
+    float *win_pcm = (float *)malloc((size_t)SUBDAT_SEG_WIN_SAMPLES * sizeof(float));
 
     if (!acc_spk || !acc_single || !acc_sil || !acc_ov || !acc_w || !clean_spk || !win_pcm) {
         free(acc_spk);
@@ -1061,10 +1061,10 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
         { 2, 1, 0 }
     };
 
-    float win_spk[RTSUBS_SEG_FRAMES_PER_WIN][RTSUBS_SEG_NUM_SPK];
-    float win_single[RTSUBS_SEG_FRAMES_PER_WIN][RTSUBS_SEG_NUM_SPK];
-    float win_sil[RTSUBS_SEG_FRAMES_PER_WIN];
-    float win_ov[RTSUBS_SEG_FRAMES_PER_WIN];
+    float win_spk[SUBDAT_SEG_FRAMES_PER_WIN][SUBDAT_SEG_NUM_SPK];
+    float win_single[SUBDAT_SEG_FRAMES_PER_WIN][SUBDAT_SEG_NUM_SPK];
+    float win_sil[SUBDAT_SEG_FRAMES_PER_WIN];
+    float win_ov[SUBDAT_SEG_FRAMES_PER_WIN];
 
     int ok = 1;
     size_t win_start = 0;
@@ -1072,18 +1072,18 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
 
     for (;;) {
         size_t avail = (win_start < count) ? (count - win_start) : 0;
-        if (avail > (size_t)RTSUBS_SEG_WIN_SAMPLES) {
-            avail = (size_t)RTSUBS_SEG_WIN_SAMPLES;
+        if (avail > (size_t)SUBDAT_SEG_WIN_SAMPLES) {
+            avail = (size_t)SUBDAT_SEG_WIN_SAMPLES;
         }
         if (avail > 0) {
             memcpy(win_pcm, pcm + win_start, avail * sizeof(float));
         }
-        if (avail < (size_t)RTSUBS_SEG_WIN_SAMPLES) {
+        if (avail < (size_t)SUBDAT_SEG_WIN_SAMPLES) {
             memset(win_pcm + avail, 0,
-                   ((size_t)RTSUBS_SEG_WIN_SAMPLES - avail) * sizeof(float));
+                   ((size_t)SUBDAT_SEG_WIN_SAMPLES - avail) * sizeof(float));
         }
 
-        int64_t input_shape[3] = { 1, 1, (int64_t)RTSUBS_SEG_WIN_SAMPLES };
+        int64_t input_shape[3] = { 1, 1, (int64_t)SUBDAT_SEG_WIN_SAMPLES };
         const char *input_names[1] = { d->seg_input_name };
         const char *output_names[1] = { d->seg_output_name };
         OrtValue *input_tensor = NULL;
@@ -1096,7 +1096,7 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
         OrtStatus *st = d->ort->CreateTensorWithDataAsOrtValue(
             d->mem_info,
             win_pcm,
-            (size_t)RTSUBS_SEG_WIN_SAMPLES * sizeof(float),
+            (size_t)SUBDAT_SEG_WIN_SAMPLES * sizeof(float),
             input_shape,
             3,
             ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
@@ -1138,11 +1138,11 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
             goto win_done;
         }
 
-        if (elem_count >= (size_t)(RTSUBS_SEG_FRAMES_PER_WIN * RTSUBS_SEG_NUM_CLASSES)) {
+        if (elem_count >= (size_t)(SUBDAT_SEG_FRAMES_PER_WIN * SUBDAT_SEG_NUM_CLASSES)) {
             const float *logp = (const float *)raw_out;
-            for (size_t f = 0; f < (size_t)RTSUBS_SEG_FRAMES_PER_WIN; ++f) {
+            for (size_t f = 0; f < (size_t)SUBDAT_SEG_FRAMES_PER_WIN; ++f) {
                 powerset_to_probs(
-                    logp + f * (size_t)RTSUBS_SEG_NUM_CLASSES,
+                    logp + f * (size_t)SUBDAT_SEG_NUM_CLASSES,
                     win_spk[f],
                     win_single[f],
                     &win_sil[f],
@@ -1163,14 +1163,14 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
             break;
         }
 
-        double win_start_sec = (double)win_start / RTSUBS_SAMPLE_RATE;
+        double win_start_sec = (double)win_start / SUBDAT_SAMPLE_RATE;
 
         /* Align overlapping window against accumulated global tracks via all 3! = 6 permutations */
         int best_perm_idx = 0;
         if (win_idx > 0) {
-            double dot[RTSUBS_SEG_NUM_SPK][RTSUBS_SEG_NUM_SPK];
+            double dot[SUBDAT_SEG_NUM_SPK][SUBDAT_SEG_NUM_SPK];
             memset(dot, 0, sizeof(dot));
-            for (size_t f = 0; f < (size_t)RTSUBS_SEG_FRAMES_PER_WIN; ++f) {
+            for (size_t f = 0; f < (size_t)SUBDAT_SEG_FRAMES_PER_WIN; ++f) {
                 double t_mid = win_start_sec + ((double)f + 0.5) * step;
                 if (t_mid > dur_sec + 0.5 * step) {
                     continue;
@@ -1182,9 +1182,9 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
                     continue;
                 }
                 float inv_w = 1.0f / acc_w[g];
-                for (int gk = 0; gk < (int)RTSUBS_SEG_NUM_SPK; ++gk) {
+                for (int gk = 0; gk < (int)SUBDAT_SEG_NUM_SPK; ++gk) {
                     double gp = (double)(acc_spk[g][gk] * inv_w);
-                    for (int wk = 0; wk < (int)RTSUBS_SEG_NUM_SPK; ++wk) {
+                    for (int wk = 0; wk < (int)SUBDAT_SEG_NUM_SPK; ++wk) {
                         dot[gk][wk] += gp * (double)win_spk[f][wk];
                     }
                 }
@@ -1201,7 +1201,7 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
         }
 
         const int *perm = perms[best_perm_idx];
-        for (size_t f = 0; f < (size_t)RTSUBS_SEG_FRAMES_PER_WIN; ++f) {
+        for (size_t f = 0; f < (size_t)SUBDAT_SEG_FRAMES_PER_WIN; ++f) {
             double t_mid = win_start_sec + ((double)f + 0.5) * step;
             if (t_mid > dur_sec + 0.5 * step && f > 0) {
                 continue;
@@ -1212,7 +1212,7 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
             if (g >= total_frames) {
                 continue;
             }
-            for (int wk = 0; wk < (int)RTSUBS_SEG_NUM_SPK; ++wk) {
+            for (int wk = 0; wk < (int)SUBDAT_SEG_NUM_SPK; ++wk) {
                 int gk = perm[wk];
                 acc_spk[g][gk] += win_spk[f][wk];
                 acc_single[g][gk] += win_single[f][wk];
@@ -1222,10 +1222,10 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
             acc_w[g] += 1.0f;
         }
 
-        if (win_start + (size_t)RTSUBS_SEG_WIN_SAMPLES >= count) {
+        if (win_start + (size_t)SUBDAT_SEG_WIN_SAMPLES >= count) {
             break;
         }
-        win_start += (size_t)RTSUBS_SEG_HOP_SAMPLES;
+        win_start += (size_t)SUBDAT_SEG_HOP_SAMPLES;
         win_idx++;
     }
 
@@ -1244,7 +1244,7 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
     for (size_t g = 0; g < total_frames; ++g) {
         if (acc_w[g] > 0.0f) {
             float inv_w = 1.0f / acc_w[g];
-            for (int k = 0; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+            for (int k = 0; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
                 acc_spk[g][k] *= inv_w;
                 acc_single[g][k] *= inv_w;
             }
@@ -1254,14 +1254,14 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
 
         int best_k = 0;
         float best_p = acc_spk[g][0];
-        for (int k = 1; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+        for (int k = 1; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
             if (acc_spk[g][k] > best_p) {
                 best_p = acc_spk[g][k];
                 best_k = k;
             }
         }
         float second_p = 0.0f;
-        for (int k = 0; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+        for (int k = 0; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
             if (k != best_k && acc_spk[g][k] > second_p) {
                 second_p = acc_spk[g][k];
             }
@@ -1294,7 +1294,7 @@ static int run_segmentation_pyannote(rtsubs_diarizer *d,
  * Embedding Extraction (Masked WeSpeaker ORT + Acoustic Fallback)
  * ============================================================================ */
 
-static int compute_embedding_ort_masked(rtsubs_diarizer *d,
+static int compute_embedding_ort_masked(subdat_diarizer *d,
                                         const float *pcm,
                                         size_t count,
                                         const uint8_t *frame_mask,
@@ -1305,12 +1305,12 @@ static int compute_embedding_ort_masked(rtsubs_diarizer *d,
                                         int *out_used_ext_mask) {
     if (out_kept_frames) *out_kept_frames = 0;
     if (out_used_ext_mask) *out_used_ext_mask = 0;
-    if (!d || !d->use_ort || !d->emb_session || !pcm || count < (size_t)RTSUBS_FRAME_LEN) {
+    if (!d || !d->use_ort || !d->emb_session || !pcm || count < (size_t)SUBDAT_FRAME_LEN) {
         return 0;
     }
 
-    size_t num_frames = (count - (size_t)RTSUBS_FRAME_LEN) / (size_t)RTSUBS_FRAME_SHIFT + 1;
-    size_t feat_elems = num_frames * (size_t)RTSUBS_NUM_MEL_BINS;
+    size_t num_frames = (count - (size_t)SUBDAT_FRAME_LEN) / (size_t)SUBDAT_FRAME_SHIFT + 1;
+    size_t feat_elems = num_frames * (size_t)SUBDAT_NUM_MEL_BINS;
     float *feats = (float *)malloc(feat_elems * sizeof(float));
     if (!feats) {
         return 0;
@@ -1327,7 +1327,7 @@ static int compute_embedding_ort_masked(rtsubs_diarizer *d,
     if (out_kept_frames) *out_kept_frames = extracted;
     if (out_used_ext_mask) *out_used_ext_mask = used_ext;
 
-    int64_t input_shape[3] = { 1, (int64_t)extracted, RTSUBS_NUM_MEL_BINS };
+    int64_t input_shape[3] = { 1, (int64_t)extracted, SUBDAT_NUM_MEL_BINS };
     const char *input_names[1] = { d->emb_input_name };
     const char *output_names[1] = { d->emb_output_name };
     OrtValue *input_tensor = NULL;
@@ -1340,7 +1340,7 @@ static int compute_embedding_ort_masked(rtsubs_diarizer *d,
     OrtStatus *st = d->ort->CreateTensorWithDataAsOrtValue(
         d->mem_info,
         feats,
-        extracted * (size_t)RTSUBS_NUM_MEL_BINS * sizeof(float),
+        extracted * (size_t)SUBDAT_NUM_MEL_BINS * sizeof(float),
         input_shape,
         3,
         ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
@@ -1382,7 +1382,7 @@ static int compute_embedding_ort_masked(rtsubs_diarizer *d,
         goto done;
     }
 
-    if (elem_count > 0 && elem_count <= (size_t)RTSUBS_MAX_EMB_DIM) {
+    if (elem_count > 0 && elem_count <= (size_t)SUBDAT_MAX_EMB_DIM) {
         memcpy(out_emb, raw_out, elem_count * sizeof(float));
         *out_dim = (int)elem_count;
         ok = 1;
@@ -1410,7 +1410,7 @@ done:
     return ok;
 }
 
-static int compute_embedding_fallback_masked(const rtsubs_diarizer *d,
+static int compute_embedding_fallback_masked(const subdat_diarizer *d,
                                              const float *pcm,
                                              size_t count,
                                              const uint8_t *frame_mask,
@@ -1420,12 +1420,12 @@ static int compute_embedding_fallback_masked(const rtsubs_diarizer *d,
                                              int *out_used_ext_mask) {
     if (out_kept_frames) *out_kept_frames = 0;
     if (out_used_ext_mask) *out_used_ext_mask = 0;
-    if (!d || !pcm || count < (size_t)RTSUBS_FRAME_LEN) {
+    if (!d || !pcm || count < (size_t)SUBDAT_FRAME_LEN) {
         return 0;
     }
 
-    size_t num_frames = (count - (size_t)RTSUBS_FRAME_LEN) / (size_t)RTSUBS_FRAME_SHIFT + 1;
-    size_t feat_elems = num_frames * (size_t)RTSUBS_NUM_MEL_BINS;
+    size_t num_frames = (count - (size_t)SUBDAT_FRAME_LEN) / (size_t)SUBDAT_FRAME_SHIFT + 1;
+    size_t feat_elems = num_frames * (size_t)SUBDAT_NUM_MEL_BINS;
     float *feats = (float *)malloc(feat_elems * sizeof(float));
     if (!feats) {
         return 0;
@@ -1442,33 +1442,33 @@ static int compute_embedding_fallback_masked(const rtsubs_diarizer *d,
     if (out_kept_frames) *out_kept_frames = extracted;
     if (out_used_ext_mask) *out_used_ext_mask = used_ext;
 
-    double acc[RTSUBS_FALLBACK_DIM];
+    double acc[SUBDAT_FALLBACK_DIM];
     memset(acc, 0, sizeof(acc));
 
     for (size_t t = 0; t < extracted; ++t) {
-        const float *row = feats + t * (size_t)RTSUBS_NUM_MEL_BINS;
+        const float *row = feats + t * (size_t)SUBDAT_NUM_MEL_BINS;
         double frame_sum = 0.0;
-        for (int m = 0; m < RTSUBS_FALLBACK_DIM; ++m) {
+        for (int m = 0; m < SUBDAT_FALLBACK_DIM; ++m) {
             frame_sum += (double)row[m];
         }
-        float frame_mean = (float)(frame_sum / (double)RTSUBS_FALLBACK_DIM);
-        for (int m = 0; m < RTSUBS_FALLBACK_DIM; ++m) {
+        float frame_mean = (float)(frame_sum / (double)SUBDAT_FALLBACK_DIM);
+        for (int m = 0; m < SUBDAT_FALLBACK_DIM; ++m) {
             acc[m] += (double)(row[m] - frame_mean);
         }
     }
 
     free(feats);
 
-    for (int m = 0; m < RTSUBS_FALLBACK_DIM; ++m) {
+    for (int m = 0; m < SUBDAT_FALLBACK_DIM; ++m) {
         out_emb[m] = (float)(acc[m] / (double)extracted);
     }
 
-    *out_dim = RTSUBS_FALLBACK_DIM;
+    *out_dim = SUBDAT_FALLBACK_DIM;
     float norm = l2_normalize(out_emb, *out_dim);
     return norm > 1e-8f ? 1 : 0;
 }
 
-static int compute_embedding_with_mask(rtsubs_diarizer *d,
+static int compute_embedding_with_mask(subdat_diarizer *d,
                                        const float *pcm,
                                        size_t count,
                                        const uint8_t *frame_mask,
@@ -1492,7 +1492,7 @@ static int compute_embedding_with_mask(rtsubs_diarizer *d,
  * Speaker Clustering State (Multi-Exemplar, Relaxation, LRU, Online Merge)
  * ============================================================================ */
 
-static int cluster_active_count(const rtsubs_cluster_state *st) {
+static int cluster_active_count(const subdat_cluster_state *st) {
     int n = 0;
     for (int i = 0; i < st->max_speakers; ++i) {
         if (st->clusters[i].active) {
@@ -1502,7 +1502,7 @@ static int cluster_active_count(const rtsubs_cluster_state *st) {
     return n;
 }
 
-static int cluster_first_free_slot(const rtsubs_cluster_state *st) {
+static int cluster_first_free_slot(const subdat_cluster_state *st) {
     for (int i = 0; i < st->max_speakers; ++i) {
         if (!st->clusters[i].active) {
             return i;
@@ -1511,7 +1511,7 @@ static int cluster_first_free_slot(const rtsubs_cluster_state *st) {
     return -1;
 }
 
-static int cluster_find_lru_slot(const rtsubs_cluster_state *st) {
+static int cluster_find_lru_slot(const subdat_cluster_state *st) {
     int lru_id = 0;
     uint64_t min_seq = UINT64_MAX;
     for (int i = 0; i < st->max_speakers; ++i) {
@@ -1523,7 +1523,7 @@ static int cluster_find_lru_slot(const rtsubs_cluster_state *st) {
     return lru_id;
 }
 
-static float cluster_score_embedding(const rtsubs_speaker_cluster *c,
+static float cluster_score_embedding(const subdat_speaker_cluster *c,
                                      const float *emb,
                                      int dim) {
     float c_cos = dot_product(c->centroid, emb, dim);
@@ -1541,16 +1541,16 @@ static float cluster_score_embedding(const rtsubs_speaker_cluster *c,
 }
 
 static float compute_duration_relaxed_threshold(float base_thresh, float clean_sec) {
-    if (clean_sec >= RTSUBS_DUR_RELAX_HIGH_SEC) {
+    if (clean_sec >= SUBDAT_DUR_RELAX_HIGH_SEC) {
         return base_thresh;
     }
-    float clamped = clean_sec < RTSUBS_DUR_RELAX_LOW_SEC ? RTSUBS_DUR_RELAX_LOW_SEC : clean_sec;
-    float frac = (RTSUBS_DUR_RELAX_HIGH_SEC - clamped) /
-                 (RTSUBS_DUR_RELAX_HIGH_SEC - RTSUBS_DUR_RELAX_LOW_SEC);
-    return base_thresh - RTSUBS_DUR_RELAX_MAX * frac;
+    float clamped = clean_sec < SUBDAT_DUR_RELAX_LOW_SEC ? SUBDAT_DUR_RELAX_LOW_SEC : clean_sec;
+    float frac = (SUBDAT_DUR_RELAX_HIGH_SEC - clamped) /
+                 (SUBDAT_DUR_RELAX_HIGH_SEC - SUBDAT_DUR_RELAX_LOW_SEC);
+    return base_thresh - SUBDAT_DUR_RELAX_MAX * frac;
 }
 
-static void cluster_init_slot(rtsubs_speaker_cluster *c,
+static void cluster_init_slot(subdat_speaker_cluster *c,
                               const float *emb,
                               int dim,
                               float clean_sec,
@@ -1565,7 +1565,7 @@ static void cluster_init_slot(rtsubs_speaker_cluster *c,
     memcpy(c->exemplars[0], emb, (size_t)dim * sizeof(float));
 }
 
-static void cluster_add_diverse_exemplar(rtsubs_speaker_cluster *c,
+static void cluster_add_diverse_exemplar(subdat_speaker_cluster *c,
                                          const float *emb,
                                          int dim) {
     float max_ex = -2.0f;
@@ -1575,24 +1575,24 @@ static void cluster_add_diverse_exemplar(rtsubs_speaker_cluster *c,
             max_ex = ex_cos;
         }
     }
-    if (max_ex >= RTSUBS_EXEMPLAR_DIV_THRESH) {
+    if (max_ex >= SUBDAT_EXEMPLAR_DIV_THRESH) {
         return;
     }
-    if (c->num_exemplars < RTSUBS_MAX_EXEMPLARS) {
+    if (c->num_exemplars < SUBDAT_MAX_EXEMPLARS) {
         memcpy(c->exemplars[c->num_exemplars], emb, (size_t)dim * sizeof(float));
         c->num_exemplars++;
     } else {
         /* Keep exemplar[0] as anchor, cycle slots 1..MAX-1 */
         int slot = c->next_exemplar_slot;
-        if (slot <= 0 || slot >= RTSUBS_MAX_EXEMPLARS) {
+        if (slot <= 0 || slot >= SUBDAT_MAX_EXEMPLARS) {
             slot = 1;
         }
         memcpy(c->exemplars[slot], emb, (size_t)dim * sizeof(float));
-        c->next_exemplar_slot = (slot + 1 < RTSUBS_MAX_EXEMPLARS) ? (slot + 1) : 1;
+        c->next_exemplar_slot = (slot + 1 < SUBDAT_MAX_EXEMPLARS) ? (slot + 1) : 1;
     }
 }
 
-static void cluster_update_matched(rtsubs_speaker_cluster *c,
+static void cluster_update_matched(subdat_speaker_cluster *c,
                                    const float *emb,
                                    int dim,
                                    float sim,
@@ -1604,21 +1604,21 @@ static void cluster_update_matched(rtsubs_speaker_cluster *c,
     }
     c->clean_sec += clean_sec;
 
-    if (sim >= eff_thresh + RTSUBS_EMA_CONF_MARGIN) {
+    if (sim >= eff_thresh + SUBDAT_EMA_CONF_MARGIN) {
         float *cent = c->centroid;
         for (int j = 0; j < dim; ++j) {
-            cent[j] = RTSUBS_EMA_OLD * cent[j] + RTSUBS_EMA_NEW * emb[j];
+            cent[j] = SUBDAT_EMA_OLD * cent[j] + SUBDAT_EMA_NEW * emb[j];
         }
         (void)l2_normalize(cent, dim);
         cluster_add_diverse_exemplar(c, emb, dim);
     }
 }
 
-static void cluster_run_online_merge(rtsubs_cluster_state *st,
+static void cluster_run_online_merge(subdat_cluster_state *st,
                                      int use_ort,
-                                     rtsubs_subturn *turns,
+                                     subdat_subturn *turns,
                                      size_t num_turns) {
-    float merge_thresh = use_ort ? RTSUBS_MERGE_COS_ORT : RTSUBS_MERGE_COS_FB;
+    float merge_thresh = use_ort ? SUBDAT_MERGE_COS_ORT : SUBDAT_MERGE_COS_FB;
     if (st->sim_threshold + 0.10f > merge_thresh) {
         merge_thresh = st->sim_threshold + 0.10f;
     }
@@ -1634,7 +1634,7 @@ static void cluster_run_online_merge(rtsubs_cluster_state *st,
                 float min_sec = st->clusters[a].clean_sec < st->clusters[b].clean_sec
                                     ? st->clusters[a].clean_sec
                                     : st->clusters[b].clean_sec;
-                if (min_sec >= RTSUBS_MERGE_MAX_CLEAN_SEC) {
+                if (min_sec >= SUBDAT_MERGE_MAX_CLEAN_SEC) {
                     continue;
                 }
 
@@ -1646,8 +1646,8 @@ static void cluster_run_online_merge(rtsubs_cluster_state *st,
                 int keep = (st->clusters[a].clean_sec >= st->clusters[b].clean_sec) ? a : b;
                 int drop = (keep == a) ? b : a;
 
-                rtsubs_speaker_cluster *ck = &st->clusters[keep];
-                rtsubs_speaker_cluster *cd = &st->clusters[drop];
+                subdat_speaker_cluster *ck = &st->clusters[keep];
+                subdat_speaker_cluster *cd = &st->clusters[drop];
 
                 float wk = ck->clean_sec > 0.25f ? ck->clean_sec : 0.25f;
                 float wd = cd->clean_sec > 0.25f ? cd->clean_sec : 0.25f;
@@ -1690,7 +1690,7 @@ static void cluster_run_online_merge(rtsubs_cluster_state *st,
  * Sub-Turn Segmentation Integration Helpers
  * ============================================================================ */
 
-static int seg_dominant_speaker_for_span(const rtsubs_seg_result *seg,
+static int seg_dominant_speaker_for_span(const subdat_seg_result *seg,
                                          double start_sec,
                                          double end_sec,
                                          double total_dur_sec,
@@ -1704,7 +1704,7 @@ static int seg_dominant_speaker_for_span(const rtsubs_seg_result *seg,
     double s0 = start_sec < 0.0 ? 0.0 : (start_sec > total_dur_sec ? total_dur_sec : start_sec);
     double s1 = end_sec < s0 ? s0 : (end_sec > total_dur_sec ? total_dur_sec : end_sec);
 
-    double mass[RTSUBS_SEG_NUM_SPK] = { 0.0, 0.0, 0.0 };
+    double mass[SUBDAT_SEG_NUM_SPK] = { 0.0, 0.0, 0.0 };
     double dur_acc = 0.0;
 
     long long f_start_ll = (long long)floor(s0 / step);
@@ -1718,14 +1718,14 @@ static int seg_dominant_speaker_for_span(const rtsubs_seg_result *seg,
             double f1 = f0 + step;
             double ov = (s1 < f1 ? s1 : f1) - (s0 > f0 ? s0 : f0);
             if (ov > 0.0) {
-                for (int k = 0; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+                for (int k = 0; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
                     mass[k] += ov * (double)seg->probs[f][k];
                 }
                 dur_acc += ov;
             }
         }
     } else if (f_start_ll < (long long)seg->num_frames) {
-        for (int k = 0; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+        for (int k = 0; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
             mass[k] = (double)seg->probs[f_start_ll][k];
         }
         dur_acc = 1.0;
@@ -1739,7 +1739,7 @@ static int seg_dominant_speaker_for_span(const rtsubs_seg_result *seg,
         if (mass[1] > mass[best_k]) best_k = 1;
         if (mass[2] > mass[best_k]) best_k = 2;
         double second_m = 0.0;
-        for (int k = 0; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+        for (int k = 0; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
             if (k != best_k && mass[k] > second_m) second_m = mass[k];
         }
         if (out_margin) {
@@ -1766,7 +1766,7 @@ static int seg_dominant_speaker_for_span(const rtsubs_seg_result *seg,
     for (long long f = sf0; f <= sf1; ++f) {
         float frame_max = 0.0f;
         int frame_k = 0;
-        for (int k = 0; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+        for (int k = 0; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
             if (seg->probs[f][k] > frame_max) {
                 frame_max = seg->probs[f][k];
                 frame_k = k;
@@ -1776,7 +1776,7 @@ static int seg_dominant_speaker_for_span(const rtsubs_seg_result *seg,
             continue;
         }
         float frame_sec = 0.0f;
-        for (int k = 0; k < (int)RTSUBS_SEG_NUM_SPK; ++k) {
+        for (int k = 0; k < (int)SUBDAT_SEG_NUM_SPK; ++k) {
             if (k != frame_k && seg->probs[f][k] > frame_sec) {
                 frame_sec = seg->probs[f][k];
             }
@@ -1798,30 +1798,30 @@ static int seg_dominant_speaker_for_span(const rtsubs_seg_result *seg,
     return best_k;
 }
 
-static size_t seg_fbank_frame_idx(const rtsubs_seg_result *seg,
+static size_t seg_fbank_frame_idx(const subdat_seg_result *seg,
                                   size_t slice_start_sample,
                                   size_t fbank_t) {
     double center_sec = ((double)slice_start_sample +
-                         (double)fbank_t * (double)RTSUBS_FRAME_SHIFT +
-                         0.5 * (double)RTSUBS_FRAME_LEN) / RTSUBS_SAMPLE_RATE;
+                         (double)fbank_t * (double)SUBDAT_FRAME_SHIFT +
+                         0.5 * (double)SUBDAT_FRAME_LEN) / SUBDAT_SAMPLE_RATE;
     long long sf = (long long)floor(center_sec / seg->step_sec);
     if (sf < 0) sf = 0;
     if (sf >= (long long)seg->num_frames) sf = (long long)seg->num_frames - 1;
     return (size_t)sf;
 }
 
-static int turns_in_same_window(const rtsubs_subturn *a, const rtsubs_subturn *b) {
+static int turns_in_same_window(const subdat_subturn *a, const subdat_subturn *b) {
     double min_s = a->start_sec < b->start_sec ? a->start_sec : b->start_sec;
     double max_e = a->end_sec > b->end_sec ? a->end_sec : b->end_sec;
-    return (max_e - min_s) <= RTSUBS_SAME_WINDOW_SEC;
+    return (max_e - min_s) <= SUBDAT_SAME_WINDOW_SEC;
 }
 
 /* ============================================================================
  * Public C API
  * ============================================================================ */
 
-rtsubs_diarizer *rtsubs_diarizer_create_ex(const rtsubs_diarizer_config *cfg) {
-    rtsubs_diarizer *d = (rtsubs_diarizer *)calloc(1, sizeof(*d));
+subdat_diarizer *subdat_diarizer_create_ex(const subdat_diarizer_config *cfg) {
+    subdat_diarizer *d = (subdat_diarizer *)calloc(1, sizeof(*d));
     if (!d) {
         return NULL;
     }
@@ -1842,15 +1842,15 @@ rtsubs_diarizer *rtsubs_diarizer_create_ex(const rtsubs_diarizer_config *cfg) {
     return d;
 }
 
-rtsubs_diarizer *rtsubs_diarizer_create(const char *model_path, const char *ort_lib_path) {
-    rtsubs_diarizer_config cfg;
+subdat_diarizer *subdat_diarizer_create(const char *model_path, const char *ort_lib_path) {
+    subdat_diarizer_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.embedding_model_path = model_path;
     cfg.ort_lib_path = ort_lib_path;
-    return rtsubs_diarizer_create_ex(&cfg);
+    return subdat_diarizer_create_ex(&cfg);
 }
 
-void rtsubs_diarizer_destroy(rtsubs_diarizer *d) {
+void subdat_diarizer_destroy(subdat_diarizer *d) {
     if (!d) {
         return;
     }
@@ -1860,7 +1860,7 @@ void rtsubs_diarizer_destroy(rtsubs_diarizer *d) {
     free(d);
 }
 
-const char *rtsubs_diarizer_backend(const rtsubs_diarizer *d) {
+const char *subdat_diarizer_backend(const subdat_diarizer *d) {
     if (!d || !d->use_ort) {
         return "acoustic-fallback";
     }
@@ -1870,14 +1870,14 @@ const char *rtsubs_diarizer_backend(const rtsubs_diarizer *d) {
     return d->is_resnet34 ? "wespeaker-resnet34" : "wespeaker-cam++";
 }
 
-rtsubs_diarizer_session *rtsubs_diarizer_session_create(rtsubs_diarizer *d,
+subdat_diarizer_session *subdat_diarizer_session_create(subdat_diarizer *d,
                                                         int max_speakers,
                                                         float sim_threshold) {
     if (!d) {
         return NULL;
     }
 
-    rtsubs_diarizer_session *s = (rtsubs_diarizer_session *)calloc(1, sizeof(*s));
+    subdat_diarizer_session *s = (subdat_diarizer_session *)calloc(1, sizeof(*s));
     if (!s) {
         return NULL;
     }
@@ -1889,35 +1889,35 @@ rtsubs_diarizer_session *rtsubs_diarizer_session_create(rtsubs_diarizer *d,
 
     s->diarizer = d;
     if (max_speakers <= 0) {
-        max_speakers = RTSUBS_DEFAULT_MAX_SPK;
+        max_speakers = SUBDAT_DEFAULT_MAX_SPK;
     }
-    if (max_speakers > RTSUBS_MAX_SPEAKERS_CAP) {
-        max_speakers = RTSUBS_MAX_SPEAKERS_CAP;
+    if (max_speakers > SUBDAT_MAX_SPEAKERS_CAP) {
+        max_speakers = SUBDAT_MAX_SPEAKERS_CAP;
     }
     s->state.max_speakers = max_speakers;
 
     if (sim_threshold <= 0.0f) {
         if (!d->use_ort) {
-            s->state.sim_threshold = RTSUBS_DEFAULT_SIM_FB;
+            s->state.sim_threshold = SUBDAT_DEFAULT_SIM_FB;
         } else {
             s->state.sim_threshold = d->is_resnet34
-                                         ? RTSUBS_DEFAULT_SIM_RESNET
-                                         : RTSUBS_DEFAULT_SIM_CAMPP;
+                                         ? SUBDAT_DEFAULT_SIM_RESNET
+                                         : SUBDAT_DEFAULT_SIM_CAMPP;
         }
     } else {
         s->state.sim_threshold = sim_threshold;
     }
 
     s->state.emb_dim = d->use_ort
-                           ? (d->emb_dim > 0 ? d->emb_dim : RTSUBS_MAX_EMB_DIM)
-                           : RTSUBS_FALLBACK_DIM;
+                           ? (d->emb_dim > 0 ? d->emb_dim : SUBDAT_MAX_EMB_DIM)
+                           : SUBDAT_FALLBACK_DIM;
     s->state.last_speaker_id = 0;
     s->state.seq_counter = 0;
 
     return s;
 }
 
-void rtsubs_diarizer_session_reset(rtsubs_diarizer_session *s) {
+void subdat_diarizer_session_reset(subdat_diarizer_session *s) {
     if (!s) {
         return;
     }
@@ -1928,7 +1928,7 @@ void rtsubs_diarizer_session_reset(rtsubs_diarizer_session *s) {
     pthread_mutex_unlock(&s->mutex);
 }
 
-void rtsubs_diarizer_session_destroy(rtsubs_diarizer_session *s) {
+void subdat_diarizer_session_destroy(subdat_diarizer_session *s) {
     if (!s) {
         return;
     }
@@ -1936,10 +1936,10 @@ void rtsubs_diarizer_session_destroy(rtsubs_diarizer_session *s) {
     free(s);
 }
 
-int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
+int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
                                   const float *pcm,
                                   size_t count,
-                                  rtsubs_word_span *words,
+                                  subdat_word_span *words,
                                   size_t num_words,
                                   int read_only,
                                   float *out_sim) {
@@ -1962,11 +1962,11 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
         return 0;
     }
 
-    rtsubs_diarizer *d = s->diarizer;
-    double dur_sec = (double)count / RTSUBS_SAMPLE_RATE;
+    subdat_diarizer *d = s->diarizer;
+    double dur_sec = (double)count / SUBDAT_SAMPLE_RATE;
 
     /* 1. Run Pyannote Segmentation 3.0 outside s->mutex */
-    rtsubs_seg_result seg;
+    subdat_seg_result seg;
     memset(&seg, 0, sizeof(seg));
     int has_seg = 0;
     if (d->use_seg) {
@@ -1976,7 +1976,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
     /* 2. Per-word dominant Pyannote local speaker */
     int *word_local = (int *)malloc(num_words * sizeof(int));
     float *word_margin = (float *)calloc(num_words, sizeof(float));
-    rtsubs_subturn *turns = (rtsubs_subturn *)calloc(num_words, sizeof(*turns));
+    subdat_subturn *turns = (subdat_subturn *)calloc(num_words, sizeof(*turns));
     size_t *order = (size_t *)malloc(num_words * sizeof(size_t));
     if (!word_local || !word_margin || !turns || !order) {
         free(word_local);
@@ -2004,7 +2004,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
         int split = (i == num_words);
         if (!split) {
             double gap = words[i].start_sec - words[i - 1].end_sec;
-            int sent_end = ((words[i - 1].flags & RTSUBS_WORD_FLAG_SENTENCE_END) != 0);
+            int sent_end = ((words[i - 1].flags & SUBDAT_WORD_FLAG_SENTENCE_END) != 0);
             int strong_seg_switch = (word_local[i] >= 0 && word_local[i - 1] >= 0 &&
                                      word_local[i] != word_local[i - 1] &&
                                      (gap >= 0.015 || gap < -0.015 ||
@@ -2017,7 +2017,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
             }
         }
         if (split) {
-            rtsubs_subturn *t = &turns[num_turns++];
+            subdat_subturn *t = &turns[num_turns++];
             t->word_start = t_start;
             t->word_end = i;
             double mn = words[t_start].start_sec;
@@ -2032,7 +2032,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
             if (mx > dur_sec) mx = dur_sec;
             t->start_sec = mn;
             t->end_sec = mx;
-            t->ends_with_sentence = ((words[i - 1].flags & RTSUBS_WORD_FLAG_SENTENCE_END) != 0);
+            t->ends_with_sentence = ((words[i - 1].flags & SUBDAT_WORD_FLAG_SENTENCE_END) != 0);
             float t_margin = 0.0f;
             t->local_k = has_seg
                              ? seg_dominant_speaker_for_span(&seg, t->start_sec, t->end_sec, dur_sec, &t_margin)
@@ -2045,11 +2045,11 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
     if (num_turns > 1) {
         size_t write_idx = 0;
         for (size_t r = 0; r < num_turns; ++r) {
-            rtsubs_subturn cur = turns[r];
+            subdat_subturn cur = turns[r];
             double cur_dur = cur.end_sec - cur.start_sec;
 
             if (cur_dur < 0.25 && !cur.ends_with_sentence && r + 1 < num_turns) {
-                rtsubs_subturn *nxt = &turns[r + 1];
+                subdat_subturn *nxt = &turns[r + 1];
                 double gap = nxt->start_sec - cur.end_sec;
                 int compat = (cur.local_k < 0 || nxt->local_k < 0 || cur.local_k == nxt->local_k);
                 if (gap < 0.35 && compat) {
@@ -2062,7 +2062,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
             }
 
             if (cur_dur < 0.25 && write_idx > 0) {
-                rtsubs_subturn *prv = &turns[write_idx - 1];
+                subdat_subturn *prv = &turns[write_idx - 1];
                 double gap = cur.start_sec - prv->end_sec;
                 int compat = !prv->ends_with_sentence &&
                              (cur.local_k < 0 || prv->local_k < 0 || cur.local_k == prv->local_k);
@@ -2086,9 +2086,9 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
     size_t emb_start_ti = (read_only && num_turns > 6u) ? (num_turns - 6u) : 0u;
     size_t num_emb = 0;
     for (size_t ti = emb_start_ti; ti < num_turns; ++ti) {
-        rtsubs_subturn *t = &turns[ti];
-        long long s0_ll = llround(t->start_sec * RTSUBS_SAMPLE_RATE);
-        long long s1_ll = llround(t->end_sec * RTSUBS_SAMPLE_RATE);
+        subdat_subturn *t = &turns[ti];
+        long long s0_ll = llround(t->start_sec * SUBDAT_SAMPLE_RATE);
+        long long s1_ll = llround(t->end_sec * SUBDAT_SAMPLE_RATE);
         if (s0_ll < 0) s0_ll = 0;
         if (s1_ll < s0_ll) s1_ll = s0_ll;
         size_t s0 = (size_t)s0_ll;
@@ -2097,11 +2097,11 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
         if (s1 > count) s1 = count;
         size_t slice_len = s1 - s0;
 
-        if (slice_len < RTSUBS_SUBTURN_MIN_SAMPLES) {
+        if (slice_len < SUBDAT_SUBTURN_MIN_SAMPLES) {
             continue;
         }
 
-        size_t num_fbank = (slice_len - (size_t)RTSUBS_FRAME_LEN) / (size_t)RTSUBS_FRAME_SHIFT + 1;
+        size_t num_fbank = (slice_len - (size_t)SUBDAT_FRAME_LEN) / (size_t)SUBDAT_FRAME_SHIFT + 1;
         uint8_t *mask = NULL;
         int use_voiced_fb = 1;
         size_t n_clean_fbank = 0;
@@ -2145,8 +2145,8 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
                 }
 
                 /* Only apply Pyannote clean mask when overlap/competing speech exists OR >= 75% of frames are clean */
-                if ((n_ov_fbank >= 6u && n_clean_fbank >= RTSUBS_MIN_MASK_FRAMES) ||
-                    (n_clean_fbank >= RTSUBS_MIN_MASK_FRAMES && n_clean_fbank * 4u >= num_fbank * 3u)) {
+                if ((n_ov_fbank >= 6u && n_clean_fbank >= SUBDAT_MIN_MASK_FRAMES) ||
+                    (n_clean_fbank >= SUBDAT_MIN_MASK_FRAMES && n_clean_fbank * 4u >= num_fbank * 3u)) {
                     apply_seg_mask = 1;
                 } else if (n_ov_fbank >= 6u) {
                     for (size_t f = 0; f < num_fbank; ++f) {
@@ -2155,7 +2155,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
                         mask[f] = keep;
                         n_prob_fbank += keep;
                     }
-                    if (n_prob_fbank >= RTSUBS_MIN_MASK_FRAMES) {
+                    if (n_prob_fbank >= SUBDAT_MIN_MASK_FRAMES) {
                         apply_seg_mask = 1;
                     }
                 }
@@ -2173,15 +2173,15 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
         if (ok && t->emb_dim > 0) {
             t->has_emb = 1;
             float span_dur = (float)(t->end_sec - t->start_sec);
-            float kept_sec = (float)kept_frames * ((float)RTSUBS_FRAME_SHIFT / (float)RTSUBS_SAMPLE_RATE);
+            float kept_sec = (float)kept_frames * ((float)SUBDAT_FRAME_SHIFT / (float)SUBDAT_SAMPLE_RATE);
             if (kept_sec > span_dur) kept_sec = span_dur;
 
             if (has_seg && t->local_k >= 0) {
-                if (n_clean_fbank >= RTSUBS_MIN_MASK_FRAMES &&
+                if (n_clean_fbank >= SUBDAT_MIN_MASK_FRAMES &&
                     (apply_seg_mask || n_clean_fbank * 2u >= num_fbank)) {
                     t->used_clean_mask = 1;
                     t->clean_sec = kept_sec;
-                } else if (n_prob_fbank >= RTSUBS_MIN_MASK_FRAMES && apply_seg_mask) {
+                } else if (n_prob_fbank >= SUBDAT_MIN_MASK_FRAMES && apply_seg_mask) {
                     t->used_clean_mask = 0;
                     t->clean_sec = 0.75f * kept_sec;
                 } else {
@@ -2217,12 +2217,12 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
     }
 
     /* 7. Cluster matching / registration / online merge (clone state if read_only) */
-    rtsubs_cluster_state *scratch = NULL;
-    rtsubs_cluster_state *state = NULL;
+    subdat_cluster_state *scratch = NULL;
+    subdat_cluster_state *state = NULL;
     int snap_last_spk = 0;
 
     if (read_only) {
-        scratch = (rtsubs_cluster_state *)malloc(sizeof(*scratch));
+        scratch = (subdat_cluster_state *)malloc(sizeof(*scratch));
         if (!scratch) {
             free(word_local);
             free(word_margin);
@@ -2248,9 +2248,9 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
 
     for (size_t p = 0; p < num_emb; ++p) {
         size_t ti = order[p];
-        rtsubs_subturn *cur = &turns[ti];
+        subdat_subturn *cur = &turns[ti];
         int dim = cur->emb_dim < state->emb_dim ? cur->emb_dim : state->emb_dim;
-        if (state->emb_dim > RTSUBS_MAX_EMB_DIM || cluster_active_count(state) == 0) {
+        if (state->emb_dim > SUBDAT_MAX_EMB_DIM || cluster_active_count(state) == 0) {
             state->emb_dim = cur->emb_dim;
             dim = cur->emb_dim;
         }
@@ -2278,7 +2278,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
             int blocked = 0;
             if (has_seg && cur->used_clean_mask && cur->local_k >= 0 && cur->clean_sec >= 0.45f) {
                 for (size_t q = 0; q < p; ++q) {
-                    const rtsubs_subturn *other = &turns[order[q]];
+                    const subdat_subturn *other = &turns[order[q]];
                     if (!other->assigned || !other->has_emb || other->speaker_id != c) {
                         continue;
                     }
@@ -2287,7 +2287,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
                         other->local_k != cur->local_k &&
                         turns_in_same_window(cur, other)) {
                         float pair_cos = dot_product(cur->emb, other->emb, dim);
-                        if (pair_cos < RTSUBS_PAIR_SAME_SPK_COS) {
+                        if (pair_cos < SUBDAT_PAIR_SAME_SPK_COS) {
                             blocked = 1;
                             break;
                         }
@@ -2312,7 +2312,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
             int diff_local_exists = 0;
             int best_id_has_same_local = 0;
             for (size_t q = 0; q < p; ++q) {
-                const rtsubs_subturn *other = &turns[order[q]];
+                const subdat_subturn *other = &turns[order[q]];
                 if (!other->assigned || !other->used_clean_mask || other->local_k < 0) continue;
                 if (!turns_in_same_window(cur, other)) continue;
                 if (other->local_k != cur->local_k) {
@@ -2361,7 +2361,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
                 }
                 assigned = slot;
                 cluster_init_slot(&state->clusters[assigned], cur->emb, dim, cur->clean_sec, turn_seq);
-            } else if (best_id >= 0 && best_sim >= eff_thresh - RTSUBS_SHORT_MATCH_MARGIN) {
+            } else if (best_id >= 0 && best_sim >= eff_thresh - SUBDAT_SHORT_MATCH_MARGIN) {
                 assigned = best_id;
             } else if (best_id >= 0 && active_n == 1) {
                 assigned = best_id;
@@ -2452,7 +2452,7 @@ int rtsubs_diarizer_diarize_words(rtsubs_diarizer_session *s,
     return 0;
 }
 
-int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
+int subdat_diarizer_identify(subdat_diarizer_session *s,
                              const float *pcm,
                              size_t count,
                              float *out_sim) {
@@ -2462,7 +2462,7 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
     }
 
     /* Guard against tiny noisy clips (< 0.30 s) */
-    if (!pcm || count < RTSUBS_MIN_SAMPLES) {
+    if (!pcm || count < SUBDAT_MIN_SAMPLES) {
         pthread_mutex_lock(&s->mutex);
         int id = s->state.last_speaker_id;
         pthread_mutex_unlock(&s->mutex);
@@ -2470,7 +2470,7 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
         return id;
     }
 
-    float emb[RTSUBS_MAX_EMB_DIM];
+    float emb[SUBDAT_MAX_EMB_DIM];
     int emb_dim = 0;
     size_t kept_frames = 0;
     int ok = compute_embedding_with_mask(
@@ -2485,18 +2485,18 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
         return id;
     }
 
-    float clean_sec = (float)kept_frames * ((float)RTSUBS_FRAME_SHIFT / (float)RTSUBS_SAMPLE_RATE);
+    float clean_sec = (float)kept_frames * ((float)SUBDAT_FRAME_SHIFT / (float)SUBDAT_SAMPLE_RATE);
     if (clean_sec <= 0.0f) {
-        clean_sec = (float)count / (float)RTSUBS_SAMPLE_RATE;
+        clean_sec = (float)count / (float)SUBDAT_SAMPLE_RATE;
     }
 
     pthread_mutex_lock(&s->mutex);
-    rtsubs_cluster_state *st = &s->state;
+    subdat_cluster_state *st = &s->state;
     uint64_t seq = ++st->seq_counter;
 
     int active_n = cluster_active_count(st);
     if (active_n == 0) {
-        if (count < RTSUBS_MIN_NEW_SPEAKER_SAMPLES) {
+        if (count < SUBDAT_MIN_NEW_SPEAKER_SAMPLES) {
             int id = st->last_speaker_id;
             pthread_mutex_unlock(&s->mutex);
             if (out_sim) *out_sim = 0.0f;
@@ -2530,7 +2530,7 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
         cluster_update_matched(
             &st->clusters[assigned], emb, dim, best_sim, eff_thresh, clean_sec, seq
         );
-    } else if (count >= RTSUBS_MIN_NEW_SPEAKER_SAMPLES) {
+    } else if (count >= SUBDAT_MIN_NEW_SPEAKER_SAMPLES) {
         int slot = cluster_first_free_slot(st);
         if (slot < 0) {
             slot = cluster_find_lru_slot(st);
@@ -2538,7 +2538,7 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
         assigned = slot;
         cluster_init_slot(&st->clusters[assigned], emb, dim, clean_sec, seq);
     } else {
-        if (best_sim >= eff_thresh - RTSUBS_SHORT_MATCH_MARGIN) {
+        if (best_sim >= eff_thresh - SUBDAT_SHORT_MATCH_MARGIN) {
             assigned = best_id;
         } else {
             assigned = st->last_speaker_id;
@@ -2556,7 +2556,7 @@ int rtsubs_diarizer_identify(rtsubs_diarizer_session *s,
     return assigned;
 }
 
-int rtsubs_diarizer_predict(rtsubs_diarizer_session *s,
+int subdat_diarizer_predict(subdat_diarizer_session *s,
                             const float *pcm,
                             size_t count,
                             int current_speaker_id,
@@ -2578,7 +2578,7 @@ int rtsubs_diarizer_predict(rtsubs_diarizer_session *s,
         return current_speaker_id >= 0 ? current_speaker_id : 0;
     }
 
-    float emb[RTSUBS_MAX_EMB_DIM];
+    float emb[SUBDAT_MAX_EMB_DIM];
     int emb_dim = 0;
     size_t kept_frames = 0;
     int ok = compute_embedding_with_mask(
@@ -2591,7 +2591,7 @@ int rtsubs_diarizer_predict(rtsubs_diarizer_session *s,
     }
 
     pthread_mutex_lock(&s->mutex);
-    rtsubs_cluster_state *st = &s->state;
+    subdat_cluster_state *st = &s->state;
     if (cluster_active_count(st) <= 0) {
         pthread_mutex_unlock(&s->mutex);
         if (out_sim) *out_sim = 0.0f;
@@ -2615,9 +2615,9 @@ int rtsubs_diarizer_predict(rtsubs_diarizer_session *s,
         }
     }
 
-    float clean_sec = (float)kept_frames * ((float)RTSUBS_FRAME_SHIFT / (float)RTSUBS_SAMPLE_RATE);
+    float clean_sec = (float)kept_frames * ((float)SUBDAT_FRAME_SHIFT / (float)SUBDAT_SAMPLE_RATE);
     if (clean_sec <= 0.0f) {
-        clean_sec = (float)count / (float)RTSUBS_SAMPLE_RATE;
+        clean_sec = (float)count / (float)SUBDAT_SAMPLE_RATE;
     }
     float eff_thresh = compute_duration_relaxed_threshold(st->sim_threshold, clean_sec);
     int predicted = current_speaker_id >= 0 ? current_speaker_id : st->last_speaker_id;
