@@ -10,13 +10,15 @@ const speech = (s) => Int16Array.from({ length: sec(s) }, (_, i) => {
   return Math.round(8000 * Math.sin(2 * Math.PI * 220 * t) * (0.6 + 0.4 * Math.abs(Math.sin(2 * Math.PI * 3 * t))));
 });
 
-async function makeEngine({ delayMs = 0 } = {}) {
+async function makeEngine({ delayMs = 0, words } = {}) {
   const calls = [];
+  const opts = [];
   const engine = new BrowserEngine({
-    transcribe: async (samples) => {
+    transcribe: async (samples, o) => {
       calls.push(samples.length / SAMPLE_RATE);
+      opts.push(o);
       if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
-      return { text: 'hello brave new world' };
+      return { text: 'hello brave new world', words };
     }
   });
   const messages = [];
@@ -33,7 +35,7 @@ async function makeEngine({ delayMs = 0 } = {}) {
     await new Promise((r) => setTimeout(r, 5));
   };
   const subtitles = () => messages.filter((m) => m.type === 'subtitle');
-  return { engine, messages, calls, stream, settle, subtitles };
+  return { engine, messages, calls, opts, stream, settle, subtitles };
 }
 
 // ready on open
@@ -72,6 +74,27 @@ async function makeEngine({ delayMs = 0 } = {}) {
   assert.equal(s.words.at(-1).end, s.endSec);
   assert.ok(s.audioSec > 2 && s.audioSec < 2.3);
   assert.ok(s.latencyMs >= 0);
+}
+
+// model word timestamps are used (chunk-relative -> media time); language/mode reach the model
+{
+  const words = [{ text: 'hello', start: 0.2, end: 0.5 }, { text: 'world', start: 0.9, end: 1.4 }];
+  const { stream, settle, subtitles, opts, engine } = await makeEngine({ words });
+  engine.send(JSON.stringify({ type: 'config', language: 'fr', mode: 'clean' }));
+  stream(silence(1));
+  stream(speech(2));
+  stream(silence(1.5));
+  await settle();
+  const [s] = subtitles();
+  assert.deepEqual(opts.at(-1), { language: 'fr', mode: 'clean' });
+  assert.deepEqual(s.words.map((w) => w.text), ['hello', 'world']);
+  assert.ok(Math.abs(s.words[0].start - (s.startSec)) < 1e-9 && Math.abs(s.words[0].start - 101.2) <= 0.11, `start ${s.words[0].start}`);
+  assert.ok(Math.abs(s.words[1].end - s.words[0].start - 1.2) < 0.002);
+  engine.send(JSON.stringify({ type: 'config', language: 'auto', mode: 'bogus' }));
+  stream(speech(2));
+  stream(silence(1.5));
+  await settle();
+  assert.deepEqual(opts.at(-1), { language: null, mode: null });
 }
 
 // 40 s of continuous speech is split into contiguous chunks <= 28 s
