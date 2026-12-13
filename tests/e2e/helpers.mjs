@@ -21,7 +21,9 @@ export const PLAYER_HOST = 'mock-player.test';
 // window.__playerTracks / __playerOffset override the tracks and SourceBuffer.timestampOffset
 // (an HLS live/DVR stream whose media time does not start at 0). window.__playerAhead (s):
 // play after the first segment and keep only that much buffered ahead, like hls.js's
-// maxBufferLength (segments keep arriving during playback).
+// maxBufferLength (segments keep arriving during playback). window.__playerLive: a live
+// stream ('growing' or 'infinity', see liveSetup); otherwise a VOD whose MediaSource duration is
+// known upfront from the playlist/manifest, as hls.js, dash.js and YouTube set it.
 const PLAYER_SCRIPT = `
 window.__startPlayer = async () => {
   const video = document.querySelector('video') || document.body.appendChild(Object.assign(document.createElement('video'), { width: 960, height: 540 }));
@@ -36,6 +38,9 @@ window.__startPlayer = async () => {
     ];
     const offset = window.__playerOffset || 0;
     const ahead = window.__playerAhead || 0;
+    const live = window.__playerLive;
+    if (live === 'infinity') ms.duration = Infinity;
+    else if (!live) ms.duration = offset + 2 * Math.max(...tracks.map((t) => t.segs));
     const room = (sb) => new Promise((resolve) => {
       const check = () => {
         const b = sb.buffered;
@@ -58,13 +63,15 @@ window.__startPlayer = async () => {
         if (ahead) await room(sb);
         await append(sb, await get('/fixtures/' + t.dir + '/seg' + i + '.m4s'));
         state.appended += 1;
+        // hls.js live: duration = playlist end, one segment past the buffered end (ardmediathek.de).
+        if (live === 'growing') try { ms.duration = sb.buffered.end(sb.buffered.length - 1) + 2; } catch {}
         if (ahead && i === 0) {
           if (offset) video.currentTime = offset;
           video.play().catch(() => {});
         }
       }
     }));
-    ms.endOfStream();
+    if (!live) ms.endOfStream();
     if (offset && !ahead) video.currentTime = offset;
     state.done = true;
     await video.play();
@@ -83,6 +90,15 @@ const beepsSetup = (url) =>
   `window.__playerTracks = [{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 12 }];` +
   'window.__playerAhead = 10;' +
   `window.__playerOffset = ${Number(url.searchParams.get('offset')) || 0};`;
+
+// Live stream like ardmediathek.de/live and its live sport events (checked 2026-12-13):
+// hls.js-style fMP4, playhead ~2 h into the DVR window, 1-3 s buffered ahead, segments arriving
+// in real time. ?mode=growing (ARD): finite MediaSource duration that grows with every segment;
+// ?mode=infinity: duration = Infinity (hls.js liveDurationInfinity and other players).
+const liveSetup = (url) =>
+  `window.__playerTracks = [{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 12 }];` +
+  'window.__playerAhead = 3; window.__playerOffset = 7200;' +
+  `window.__playerLive = ${JSON.stringify(url.searchParams.get('mode') === 'infinity' ? 'infinity' : 'growing')};`;
 
 // Like ardmediathek.de under Chrome's default autoplay policy: only a poster until the user
 // clicks it; then the player bundle loads lazily and only then creates the <video> + MSE.
@@ -114,6 +130,7 @@ export async function startMockServer() {
     }
     if (url.pathname === '/page' || url.pathname === '/player') return send(200, 'text/html', playerPage('Mock Mediathek video'));
     if (url.pathname === '/beeps') return send(200, 'text/html', playerPage('Mock beeps video', beepsSetup(url)));
+    if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
     if (url.pathname.startsWith('/fixtures/')) {
