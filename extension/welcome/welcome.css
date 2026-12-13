@@ -1,0 +1,23 @@
+:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0b1120); --card: light-dark(#fff, #131c31); --border: light-dark(#e2e8f0, #25334d); --text: light-dark(#0f172a, #f1f5f9); --muted: light-dark(#475569, #94a3b8); --accent: light-dark(#0f766e, #2dd4bf); --accent-text: light-dark(#fff, #042f2e); --danger: light-dark(#b91c1c, #f87171); --warn: light-dark(#92400e, #fbbf24); --warn-bg: light-dark(#fffbeb, #2c2008); }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 32px 20px; display: grid; gap: 16px; }
+header { display: flex; gap: 12px; align-items: center; }
+h1 { margin: 0; font-size: 22px; }
+h2 { margin: 0 0 8px; font-size: 16px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.muted { color: var(--muted); }
+.row { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button.link { background: none; border: none; color: var(--muted); text-decoration: underline; padding: 0; }
+select { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); }
+code { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 1px 4px; }
+progress { width: 100%; accent-color: var(--accent); }
+.badge { font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); }
+.badge.neutral { border-color: var(--border); color: var(--muted); }
+.badge.off { border-color: var(--warn); color: var(--warn); }
+.warn { color: var(--warn); background: var(--warn-bg); padding: 8px 10px; border-radius: 8px; }
+.error { color: var(--danger); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+[hidden] { display: none !important; }
