@@ -18,6 +18,10 @@ export const PLAYER_HOST = 'mock-player.test';
 
 // A player like hls.js / dash.js: separate fMP4 video and audio SourceBuffers, init segment
 // then 2 s media segments appended one at a time, then play.
+// window.__playerTracks / __playerOffset override the tracks and SourceBuffer.timestampOffset
+// (an HLS live/DVR stream whose media time does not start at 0). window.__playerAhead (s):
+// play after the first segment and keep only that much buffered ahead, like hls.js's
+// maxBufferLength (segments keep arriving during playback).
 const PLAYER_SCRIPT = `
 window.__startPlayer = async () => {
   const video = document.querySelector('video') || document.body.appendChild(Object.assign(document.createElement('video'), { width: 960, height: 540 }));
@@ -26,10 +30,20 @@ window.__startPlayer = async () => {
     const ms = new MediaSource();
     video.src = URL.createObjectURL(ms);
     await new Promise((r) => ms.addEventListener('sourceopen', r, { once: true }));
-    const tracks = [
+    const tracks = window.__playerTracks || [
       { dir: 'video', mime: 'video/mp4; codecs="avc1.42c01e"', segs: 6 },
       { dir: 'audio', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 7 }
     ];
+    const offset = window.__playerOffset || 0;
+    const ahead = window.__playerAhead || 0;
+    const room = (sb) => new Promise((resolve) => {
+      const check = () => {
+        const b = sb.buffered;
+        if (!b.length || b.end(b.length - 1) - video.currentTime < ahead) resolve();
+        else setTimeout(check, 100);
+      };
+      check();
+    });
     const append = (sb, buf) => new Promise((resolve, reject) => {
       sb.addEventListener('updateend', resolve, { once: true });
       sb.addEventListener('error', reject, { once: true });
@@ -38,13 +52,20 @@ window.__startPlayer = async () => {
     const get = async (url) => (await fetch(url)).arrayBuffer();
     await Promise.all(tracks.map(async (t) => {
       const sb = ms.addSourceBuffer(t.mime);
+      sb.timestampOffset = offset;
       await append(sb, await get('/fixtures/' + t.dir + '/init.mp4'));
       for (let i = 0; i < t.segs; i += 1) {
+        if (ahead) await room(sb);
         await append(sb, await get('/fixtures/' + t.dir + '/seg' + i + '.m4s'));
         state.appended += 1;
+        if (ahead && i === 0) {
+          if (offset) video.currentTime = offset;
+          video.play().catch(() => {});
+        }
       }
     }));
     ms.endOfStream();
+    if (offset && !ahead) video.currentTime = offset;
     state.done = true;
     await video.play();
   } catch (err) {
@@ -52,10 +73,16 @@ window.__startPlayer = async () => {
   }
 };`;
 
-const playerPage = (title) => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>
+const playerPage = (title, setup = '') => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>
 <body style="margin:0;background:#111">
 <video width="960" height="540" playsinline></video>
-<script>${PLAYER_SCRIPT}; __startPlayer();</script></body></html>`;
+<script>${setup}${PLAYER_SCRIPT}; __startPlayer();</script></body></html>`;
+
+// Audio-only beeps (fixtures/beeps, 12 segments) buffered 10 s ahead, optional ?offset=<sec> timestampOffset.
+const beepsSetup = (url) =>
+  `window.__playerTracks = [{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 12 }];` +
+  'window.__playerAhead = 10;' +
+  `window.__playerOffset = ${Number(url.searchParams.get('offset')) || 0};`;
 
 // Like ardmediathek.de under Chrome's default autoplay policy: only a poster until the user
 // clicks it; then the player bundle loads lazily and only then creates the <video> + MSE.
@@ -86,6 +113,7 @@ export async function startMockServer() {
       return send(200, 'application/json', JSON.stringify({ status: 'ok', backend: 'cohere', engine: 'mock', models: { nano: true } }));
     }
     if (url.pathname === '/page' || url.pathname === '/player') return send(200, 'text/html', playerPage('Mock Mediathek video'));
+    if (url.pathname === '/beeps') return send(200, 'text/html', playerPage('Mock beeps video', beepsSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
     if (url.pathname.startsWith('/fixtures/')) {
