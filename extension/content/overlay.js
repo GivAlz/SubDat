@@ -128,6 +128,7 @@
   let suppressSeekTarget = null;
   let lastSentViewerTime = null;
   let mseDecodeCtx = null;
+  let mseForwardChain = Promise.resolve();
   let mseProbeSeq = 0;
   const mseProbePending = new Map();
   const mseProcessedKeys = new Set();
@@ -459,7 +460,8 @@
     return new Uint8Array(pcm16.buffer);
   }
 
-  async function decodeAndForwardMseSegment(msg) {
+  // The MSE_DECODED_SEGMENT message for one hooked segment, or null to skip it.
+  async function decodeMseSegment(msg) {
     if (!state.msePreload || !state.visible) return;
     const rawBuffer = msg.initAndMediaBuffer;
     const startSec = Number(msg.startSec);
@@ -502,14 +504,14 @@
       const pcmBytes = downsampleAudioBufferToPcm16(decoded, 16000);
       if (pcmBytes.byteLength < 640) return;
 
-      await sendRuntimeMessage({
+      return {
         type: 'MSE_DECODED_SEGMENT',
         startSec: Math.max(0, startSec),
         durationSec,
         pcmBase64: bytesToBase64(pcmBytes)
-      });
+      };
     } catch {
-      // Ignore corrupt or unsupported partial segments
+      return null; // corrupt or unsupported partial segment
     }
   }
 
@@ -581,7 +583,13 @@
 
     if (msg.type === 'MSE_SEGMENT') {
       if (state.msePreload && state.visible) {
-        decodeAndForwardMseSegment(msg);
+        // Decoded in parallel, forwarded in append order: decodes of a replayed ring finish out
+        // of order, and every out-of-order segment cuts the server window (flush + seek).
+        const decoded = decodeMseSegment(msg);
+        mseForwardChain = mseForwardChain
+          .then(() => decoded)
+          .then((m) => m && state.msePreload && state.visible && sendRuntimeMessage(m))
+          .catch(() => {});
       }
     }
   });

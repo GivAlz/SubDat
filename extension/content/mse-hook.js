@@ -9,7 +9,9 @@
  * or video.mediaKeys != null) and leaves video/* SourceBuffers untouched.
  */
 (() => {
-  const MAX_RING_SEGMENTS = 8;
+  // hls.js keeps 30-80 s of 2 s segments ahead (ardmediathek.de, also seeked back in a live
+  // stream): keep all of it, the byte cap bounds memory.
+  const MAX_RING_SEGMENTS = 60;
   const MAX_RING_BYTES = 6 * 1024 * 1024; // 6 MB cap for audio-only tracks
   const MAX_MUXED_RING_SEGMENTS = 6;
   const MAX_MUXED_RING_BYTES = 24 * 1024 * 1024; // 24 MB cap for muxed A/V tracks
