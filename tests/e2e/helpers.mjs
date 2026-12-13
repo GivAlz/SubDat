@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
+import { WebSocketServer } from 'ws';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const EXTENSION_DIR = path.resolve(here, '../../extension');
@@ -22,8 +23,8 @@ export const PLAYER_HOST = 'mock-player.test';
 // (an HLS live/DVR stream whose media time does not start at 0). window.__playerAhead (s):
 // play after the first segment and keep only that much buffered ahead, like hls.js's
 // maxBufferLength (segments keep arriving during playback). window.__playerLive: a live
-// stream ('growing' or 'infinity', see liveSetup); otherwise a VOD whose MediaSource duration is
-// known upfront from the playlist/manifest, as hls.js, dash.js and YouTube set it.
+// stream ('growing' or 'infinity', see liveSetup and playLive); otherwise a VOD whose MediaSource
+// duration is known upfront from the playlist/manifest, as hls.js, dash.js and YouTube set it.
 const PLAYER_SCRIPT = `
 window.__startPlayer = async () => {
   const video = document.querySelector('video') || document.body.appendChild(Object.assign(document.createElement('video'), { width: 960, height: 540 }));
@@ -55,6 +56,50 @@ window.__startPlayer = async () => {
       sb.appendBuffer(buf);
     });
     const get = async (url) => (await fetch(url)).arrayBuffer();
+    // Live with a DVR window from 0 (ardmediathek.de): one 2 s segment published every 2 s
+    // (live edge = 2 s x published, starting at the offset), the fixture looping every
+    // 2 s x segs (timestampOffset; beeps: 11 segments = 22 s, without the 23 ms seg11). Starts 2 segments behind the edge, so only what exists is
+    // buffered (0-4 s ahead); seeking back re-fetches from there up to __playerAhead ahead and,
+    // once full, tops up __playerBurst segments at a time (hls.js on a slow link).
+    const playLive = async (t) => {
+      const sb = ms.addSourceBuffer(t.mime);
+      const t0 = performance.now();
+      const first = Math.round(offset / 2);
+      const published = () => first + Math.floor((performance.now() - t0) / 2000);
+      const burst = window.__playerBurst || 1;
+      await append(sb, await get('/fixtures/' + t.dir + '/init.mp4'));
+      let next = first - 2;
+      let full = false;
+      let seekTo = null;
+      video.addEventListener('seeking', () => { seekTo = Math.floor(video.currentTime / 2); });
+      for (;;) {
+        if (seekTo !== null) [next, seekTo, full] = [seekTo, null, false];
+        const edge = 2 * published();
+        // MSE turns a NaN duration into Infinity on the first init segment.
+        if (live === 'infinity') ms.setLiveSeekableRange(0, edge);
+        else if (!(ms.duration >= edge) || ms.duration === Infinity) ms.duration = edge;
+        const b = sb.buffered;
+        let end = video.currentTime;
+        for (let i = 0; i < b.length; i += 1) if (b.start(i) <= video.currentTime + 0.5 && b.end(i) > end) end = b.end(i);
+        if (end > Math.max(video.currentTime, 2 * next) + 0.5) next = Math.round(end / 2);
+        const aheadSec = end - video.currentTime;
+        if (aheadSec >= ahead) full = true;
+        if (next < published() && aheadSec < (full ? ahead - 2 * burst : ahead)) {
+          full = false;
+          sb.timestampOffset = 2 * t.segs * Math.floor(next / t.segs);
+          await append(sb, await get('/fixtures/' + t.dir + '/seg' + (next % t.segs) + '.m4s'));
+          next += 1;
+          state.appended += 1;
+          if (state.appended === 1) {
+            video.currentTime = 2 * (next - 1);
+            video.play().catch(() => {});
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+    };
+    if (live) return await playLive(tracks[0]);
     await Promise.all(tracks.map(async (t) => {
       const sb = ms.addSourceBuffer(t.mime);
       sb.timestampOffset = offset;
@@ -63,15 +108,13 @@ window.__startPlayer = async () => {
         if (ahead) await room(sb);
         await append(sb, await get('/fixtures/' + t.dir + '/seg' + i + '.m4s'));
         state.appended += 1;
-        // hls.js live: duration = playlist end, one segment past the buffered end (ardmediathek.de).
-        if (live === 'growing') try { ms.duration = sb.buffered.end(sb.buffered.length - 1) + 2; } catch {}
         if (ahead && i === 0) {
           if (offset) video.currentTime = offset;
           video.play().catch(() => {});
         }
       }
     }));
-    if (!live) ms.endOfStream();
+    ms.endOfStream();
     if (offset && !ahead) video.currentTime = offset;
     state.done = true;
     await video.play();
@@ -92,12 +135,13 @@ const beepsSetup = (url) =>
   `window.__playerOffset = ${Number(url.searchParams.get('offset')) || 0};`;
 
 // Live stream like ardmediathek.de/live and its live sport events (checked 2026-12-13):
-// hls.js-style fMP4, playhead ~2 h into the DVR window, 1-3 s buffered ahead, segments arriving
-// in real time. ?mode=growing (ARD): finite MediaSource duration that grows with every segment;
-// ?mode=infinity: duration = Infinity (hls.js liveDurationInfinity and other players).
+// hls.js-style fMP4, playhead ~2 h into a DVR window from 0, 1-3 s buffered ahead at the edge,
+// segments arriving in real time. Seeked back 5 min, ARD's player buffered 40-80 s ahead.
+// ?mode=growing (ARD): finite MediaSource duration = live edge, growing with every segment;
+// ?mode=infinity: duration = Infinity, live seekable range (hls.js liveDurationInfinity).
 const liveSetup = (url) =>
-  `window.__playerTracks = [{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 12 }];` +
-  'window.__playerAhead = 3; window.__playerOffset = 7200;' +
+  `window.__playerTracks = [{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 11 }];` +
+  'window.__playerAhead = 45; window.__playerBurst = 3; window.__playerOffset = 7200;' +
   `window.__playerLive = ${JSON.stringify(url.searchParams.get('mode') === 'infinity' ? 'infinity' : 'growing')};`;
 
 // Like ardmediathek.de under Chrome's default autoplay policy: only a poster until the user
@@ -227,4 +271,193 @@ export async function waitForPlayerBuffered(frame) {
     'mock player to buffer and play',
     20000
   );
+}
+
+export const BEEPS = [
+  { n: 1, sec: 3.0, hz: 500 },
+  { n: 2, sec: 7.5, hz: 900 },
+  { n: 3, sec: 12.5, hz: 1300 },
+  { n: 4, sec: 18.5, hz: 1700 }
+];
+// The overlay shows ASR cues CUE_LEAD_IN_SEC (0.30 s) before speech on purpose; the
+// sampler polls every ~50 ms. Anything earlier than this is a timing bug.
+export const EARLIEST = -0.4;
+export const LATEST = 1.0;
+const RATE = 16000;
+
+// Fake ASR server on the mock site's /ws (README "WebSocket / HTTP protocol"): hears each beep
+// in the streamed PCM, names it by its pitch and stamps it with the native servers' timeline
+// math (TranscriberSession.swift sampleToTimeSec + mediaSync/seek/reset rules).
+
+export function attachFakeAsr(httpServer) {
+  const log = [];
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  wss.on('connection', (ws) => {
+    const s = { total: 0, base: null, baseSample: 0, rate: 1, paused: false, tone: null, quiet: 0, frame: [], id: 0 };
+    const send = (o) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(o));
+    // TranscriberSession.swift sampleToTimeSec / rtsubs_server.c session_sample_to_sec
+    const toSec = (sample) =>
+      s.base === null ? sample / RATE : Math.max(0, s.base + ((sample - s.baseSample) / RATE) * s.rate);
+    const finishTone = () => {
+      const t = s.tone;
+      s.tone = null;
+      if (!t || t.n < RATE * 0.1) return;
+      const hz = t.zc / 2 / (t.n / RATE);
+      const beep = BEEPS.reduce((a, b) => (Math.abs(b.hz - hz) < Math.abs(a.hz - hz) ? b : a));
+      const startSec = Math.round(t.startSec * 1000) / 1000;
+      const endSec = Math.round(toSec(t.endSample) * 1000) / 1000;
+      const text = `beep ${beep.n}`;
+      log.push({ heard: text, hz: Math.round(hz), startSec, endSec });
+      send({
+        type: 'subtitle', id: ++s.id, text, confirmedText: text, liveText: '', tier: 'studio', modelTier: 'mock',
+        isFinal: true, startSec, endSec, speakerId: 0, latencyMs: 1, audioSec: t.n / RATE,
+        words: [
+          { text: 'beep', start: startSec, end: startSec + 0.2, speakerId: 0 },
+          { text: String(beep.n), start: startSec + 0.2, end: endSec, speakerId: 0 }
+        ]
+      });
+    };
+    const onFrame = (samples, startSample) => {
+      let sq = 0;
+      for (const v of samples) sq += v * v;
+      const loud = Math.sqrt(sq / samples.length) > 0.05;
+      if (loud) {
+        if (!s.tone) s.tone = { startSec: toSec(startSample), endSample: 0, n: 0, zc: 0, prev: 0 };
+        for (const v of samples) {
+          if ((v >= 0) !== (s.tone.prev >= 0)) s.tone.zc += 1;
+          s.tone.prev = v;
+        }
+        s.tone.n += samples.length;
+        s.tone.endSample = startSample + samples.length;
+        s.quiet = 0;
+      } else if (s.tone && ++s.quiet >= 5) {
+        finishTone();
+      }
+    };
+    send({ type: 'ready', backend: 'mock', engine: 'mock', model: 'mock', qualityMode: 'nano' });
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        for (let i = 0; i + 1 < data.length; i += 2) {
+          s.frame.push(data.readInt16LE(i) / 32768);
+          if (s.frame.length === 160) {
+            onFrame(s.frame, s.total + 1 - 160);
+            s.frame = [];
+          }
+          s.total += 1;
+        }
+        return;
+      }
+      const msg = JSON.parse(String(data));
+      msg.receivedSec = +(s.total / RATE).toFixed(2); // audio received so far
+      if (msg.type !== 'config') log.push(msg);
+      if (msg.type === 'flush') {
+        finishTone();
+        send({ type: 'flushed' });
+      } else if (msg.type === 'seek') {
+        s.tone = null; // the window is dropped, not committed
+        s.base = Math.max(0, msg.currentTime);
+        s.baseSample = s.total;
+      } else if (msg.type === 'reset') {
+        Object.assign(s, { total: 0, base: null, baseSample: 0, rate: 1, paused: false, tone: null, frame: [] });
+      } else if (msg.type === 'mediaSync' && !Number.isFinite(msg.playheadSec)) {
+        const rate = Number.isFinite(msg.playbackRate) ? Math.max(0.25, Math.min(4, msg.playbackRate)) : s.rate;
+        const t = Number.isFinite(msg.currentTime) ? Math.max(0, msg.currentTime) : null;
+        if (t !== null && s.base !== null) msg.driftSec = +(toSec(s.total) - t).toFixed(4);
+        const reanchor = msg.paused || s.base === null || s.paused || Math.abs(rate - s.rate) > 0.01 ||
+          (t !== null && Math.abs(toSec(s.total) - t) > 0.6);
+        s.paused = Boolean(msg.paused);
+        s.rate = rate;
+        if (t !== null && reanchor) {
+          s.base = t;
+          s.baseSample = s.total;
+        }
+      }
+    });
+  });
+  return { log, close: () => wss.close() };
+}
+
+export const session = (worker) =>
+  worker.evaluate(() => chrome.storage.session.get(['captureState', 'captureMode', 'transcript', 'lastError']));
+
+// Clicks the popup's main button once it reads `label`, then waits for `mode` to be capturing.
+export async function clickPopup(ctx, label, mode) {
+  await ctx.page.bringToFront();
+  const popup = await openPopup(ctx.browser, ctx.worker);
+  try {
+    const text = () => popup.$eval('#toggle-btn', (b) => b.textContent.trim());
+    await waitFor(async () => (await text()) === label, `popup "${label}"`, 15000).catch(async (err) => {
+      throw new Error(`${err.message}; toggle="${await text()}"`);
+    });
+    await popup.click('#toggle-btn');
+    await waitFor(async () => {
+      const s = await session(ctx.worker);
+      return mode ? s.captureState === 'capturing' && s.captureMode === mode : s.captureState === 'idle';
+    }, `session ${mode || 'idle'}`);
+  } finally {
+    await popup.close();
+  }
+}
+
+// Plays from where the video is and records, for each beep, the video time at which its
+// cue first shows in any overlay caption box (closed shadow roots, read through CDP pierce).
+// period (s): the beeps repeat (looping live fixture); keys are then "<beep>@<loop>".
+export async function measure(page, untilSec, { period = 0 } = {}) {
+  const cdp = await page.createCDPSession();
+  const firstSeen = {};
+  let roots = [];
+  let rootsAt = 0;
+  const findRoots = async () => {
+    const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+    const found = [];
+    const walk = (node) => {
+      if (node.nodeName === '#document-fragment' && node.shadowRootType === 'closed') found.push(node);
+      for (const child of [...(node.children || []), ...(node.shadowRoots || [])]) walk(child);
+    };
+    walk(root);
+    roots = await Promise.all(
+      found.map(async (n) => (await cdp.send('DOM.resolveNode', { backendNodeId: n.backendNodeId })).object.objectId)
+    );
+    rootsAt = Date.now();
+  };
+  try {
+    await page.evaluate(() => document.querySelector('video').play());
+    const deadline = Date.now() + (untilSec + 20) * 1000;
+    while (Date.now() < deadline) {
+      if (Date.now() - rootsAt > 500) await findRoots();
+      let t = null;
+      const texts = [];
+      for (const objectId of roots) {
+        const { result } = await cdp
+          .send('Runtime.callFunctionOn', {
+            objectId,
+            returnByValue: true,
+            functionDeclaration: `function () {
+              const box = this.querySelector('.caption-box');
+              const connected = this.host.isConnected;
+              return { t: document.querySelector('video').currentTime, connected, text: box && connected ? box.textContent : '' };
+            }`
+          })
+          .catch(() => ({ result: { value: null } }));
+        if (result.value) {
+          t = result.value.t;
+          texts.push(result.value.text);
+        }
+        if (!result.value?.connected) {
+          rootsAt = 0; // the overlay host was replaced: look again next round
+          firstSeen.hostSwaps = (firstSeen.hostSwaps || 0) + 1;
+        }
+      }
+      if (t === null) t = await page.evaluate(() => document.querySelector('video').currentTime);
+      for (const m of texts.join(' ').matchAll(/beep (\d)/g)) {
+        const key = period ? `${m[1]}@${Math.round((t - BEEPS[m[1] - 1].sec) / period)}` : m[1];
+        if (!(key in firstSeen)) firstSeen[key] = +t.toFixed(2);
+      }
+      if (t >= untilSec) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  } finally {
+    await cdp.detach();
+  }
+  return firstSeen;
 }

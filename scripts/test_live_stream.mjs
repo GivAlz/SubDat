@@ -20,4 +20,9 @@ assert.equal(live({ duration: 24, samples: series(12, 50, 2, 2) }), false, 'fast
 assert.equal(live({ duration: 7210, samples: series(6, 2000, 7200, 2), bufferedAhead: 60 }), false, 'a minute buffered ahead');
 assert.equal(live({ duration: NaN }), false);
 
+// Delayed live: seeked 5 min back, the player buffers a minute ahead; the edge keeps growing.
+assert.equal(live({ duration: 7500, samples: series(6, 2000, 7490, 2), bufferedAhead: 60, behindSec: 300 }), true, 'behind the live edge');
+// A VOD player growing the duration as it appends, a minute ahead: the duration hugs the buffered end.
+assert.equal(live({ duration: 7210, samples: series(6, 2000, 7200, 2), bufferedAhead: 60, behindSec: 62 }), false, 'VOD appending as it goes');
+
 console.log('live-stream: all checks passed');
