@@ -572,6 +572,7 @@
           encrypted: Boolean(msg.encrypted) || hasDrmOnPage(),
           bufferedCount: Number.isFinite(Number(msg.bufferedCount)) ? Number(msg.bufferedCount) : 0,
           mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : '',
+          audioLanguage: typeof msg.audioLanguage === 'string' ? msg.audioLanguage.slice(0, 16) : null,
           live: Boolean(msg.live)
         });
       }
