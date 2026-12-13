@@ -478,7 +478,7 @@ async function handleAudioLanguageUpdate(
         extra: {
           ...(isCacheOnly ? { cacheOnly: true } : {}),
           ...(isLookahead ? { lookaheadViewer: true } : {}),
-          ...(isMsePreload ? { msePreload: true, resetMse: true } : {})
+          ...(isMsePreload ? { msePreload: true } : {})
         }
       });
     }
@@ -488,8 +488,14 @@ async function handleAudioLanguageUpdate(
         type: 'OFFSCREEN_UPDATE_CONFIG',
         config: buildOffscreenConfig(settings, isLookahead || isMsePreload, isDrm, nextEff.asrLanguage)
       });
+    }
+    // Buffer mode keeps its queue and server window: they hold audio the player appended
+    // once and will not append again, and the MSE hook can only replay its last 8 segments.
+    // Resetting here (text-LID fires after ~2 sentences on auto) left a gap up to the
+    // player's buffer-ahead. The new ASR language applies from the next commit.
+    if (!isCacheOnly && !isMsePreload) {
       await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
-      if (!isMsePreload && !isLookahead) {
+      if (!isLookahead) {
         await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
       }
     }
