@@ -515,6 +515,7 @@ async function probeActiveTabCache() {
       mseHookInstalled: Boolean(mediaInfo?.mseHookInstalled),
       mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
       mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0,
+      isLive: Boolean(mediaInfo?.isLive),
       videoStarted: Boolean(mediaInfo?.hasVideo) && mediaInfo.currentTime > 0
     };
     renderSession();
@@ -527,6 +528,7 @@ async function probeActiveTabCache() {
 // Click-to-play players (e.g. ardmediathek.de) create their MSE audio only after the user starts
 // the video, often while the popup is already open: re-read the cheap probe (no script injection)
 // until buffered audio shows up, then run the full probe once to switch the offer to Buffer.
+// A live stream is recognised only after a few seconds of playback: keep polling until then.
 let msePollGen = 0;
 function pollUntilMseAvailable(ticksLeft = 120) {
   const gen = ++msePollGen;
@@ -538,7 +540,7 @@ function pollUntilMseAvailable(ticksLeft = 120) {
       ticksLeft-- <= 0 ||
       (state && state !== 'idle') ||
       !probed?.tabId ||
-      probed.mseAvailable ||
+      probed.isLive ||
       probed.hasDrm ||
       !(probed.hasHostPermission || probed.mseHookInstalled)
     ) {
@@ -547,7 +549,8 @@ function pollUntilMseAvailable(ticksLeft = 120) {
     const info = await probeTabMediaInfo(probed.tabId);
     if (
       info &&
-      (info.mseAvailable ||
+      (Boolean(info.mseAvailable) !== probed.mseAvailable ||
+        Boolean(info.isLive) !== probed.isLive ||
         Boolean(info.mseHookInstalled) !== probed.mseHookInstalled ||
         (Boolean(info.hasVideo) && info.currentTime > 0) !== probed.videoStarted)
     ) {
@@ -756,7 +759,7 @@ function renderSession() {
   const wholeCached = isWholeVideoCached(probed);
   const showServerOff = !isCapturing && !isBusy && serverOffline && !wholeCached;
   const showOfflinePlayPrimary = !isCapturing && !isBusy && serverOffline && wholeCached;
-  const canUseMseBuffer = !drmContext && Boolean(probed.mseAvailable);
+  const canUseMseBuffer = !drmContext && Boolean(probed.mseAvailable) && !probed.isLive;
   const canShowDrmLookahead = !isCapturing && !isBusy && !serverOffline && drmContext && !isNetflixContext();
   const needsSiteBufferGrant =
     !isCapturing &&
@@ -964,6 +967,8 @@ function renderSession() {
     !isYoutubeUrl(probed.url)
   ) {
     els.statusBanner.textContent = 'Start the video to enable Buffer Transcribe';
+  } else if (!isBusy && !drmContext && probed.isLive) {
+    els.statusBanner.textContent = 'Live stream: using live transcription';
   } else {
     els.statusBanner.textContent = '';
   }
@@ -1206,7 +1211,8 @@ async function handleToggleCapture() {
     }
   }
 
-  const useMseBuffer = !isCurrentContextDrm() && Boolean(currentState.probedTab?.mseAvailable);
+  const useMseBuffer =
+    !isCurrentContextDrm() && Boolean(currentState.probedTab?.mseAvailable) && !currentState.probedTab?.isLive;
 
   els.errorBanner.hidden = true;
   els.toggleBtn.disabled = true;
