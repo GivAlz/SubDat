@@ -34,7 +34,6 @@
   if (globalThis.__rtsubsCreateRenderer) return;
 
   const HOST_ID = 'rtsubs-overlay-host';
-  const MIN_SENTENCE_BREAK_CHARS = 26;
 
   const SPEAKER_PALETTE = [
     '#FFFFFF',
@@ -244,25 +243,27 @@
       const isFirstLine = lines.length === 0;
       const budget = isFirstLine ? firstLineMaxChars : maxChars;
 
-      // Greedy forward word wrapping: words fill the current line up to budget
-      // and stay put as later words append onto the next line. If a sentence
-      // ends (. ? !) after >= MIN_SENTENCE_BREAK_CHARS, start the next sentence
-      // cleanly on a new line without reshuffling earlier words.
+      // Greedy forward word wrapping: words fill the current line up to budget;
+      // earlier lines stay put as later words arrive. Sentences share a line while
+      // they fit. When a line overflows, break after its last sentence end (else
+      // clause punctuation) if that keeps the line >= 60% full; otherwise at a word.
       let end = cursor;
       let lineLen = 0;
+      let sentenceEnd = null; // { end, len } of the line's last sentence / clause end
+      let clauseEnd = null;
 
       while (end < tokens.length) {
         const nextLen =
           end === cursor ? tokens[end].text.length : lineLen + 1 + tokens[end].text.length;
-        if (nextLen > budget && end > cursor) break;
-        lineLen = nextLen;
-        end += 1;
-        if (
-          lineLen >= MIN_SENTENCE_BREAK_CHARS &&
-          isSentenceEnd(tokens[end - 1].text)
-        ) {
+        if (nextLen > budget && end > cursor) {
+          const balanced = (b) => b && b.len >= budget * 0.6;
+          end = balanced(sentenceEnd) ? sentenceEnd.end : balanced(clauseEnd) ? clauseEnd.end : end;
           break;
         }
+        lineLen = nextLen;
+        end += 1;
+        if (isSentenceEnd(tokens[end - 1].text)) sentenceEnd = clauseEnd = { end, len: lineLen };
+        else if (/[,;:]["')\]]*$/.test(tokens[end - 1].text)) clauseEnd = { end, len: lineLen };
       }
 
       const chosenEnd = Math.max(cursor + 1, end);
