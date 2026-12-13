@@ -636,7 +636,8 @@ function syncQualityAvailability() {
 
     if (!has2b) {
       effectiveMode = savedMode === 'hybrid' || savedMode === '2b' ? 'nano' : savedMode;
-      suffix = ' Run ./setup.sh --with-2b to enable 2B.';
+      const onBrowserEngine = currentState.serverStatus === 'browser' || currentState.session?.activeEngine === 'browser';
+      suffix = onBrowserEngine ? ' The browser engine runs Nano only.' : ' Run ./setup.sh --with-2b to enable 2B.';
     } else {
       suffix = loaded2b ? ' (2B loaded on GPU)' : ' (2B loads on demand)';
     }
