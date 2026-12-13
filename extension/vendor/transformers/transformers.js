@@ -17676,6 +17676,9 @@ var processors_exports = {};
 __export(processors_exports, {
   ChatterboxProcessor: () => ChatterboxProcessor,
   CohereAsrProcessor: () => CohereAsrProcessor,
+  // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+  CohereAsrV2Processor: () => CohereAsrV2Processor,
+  // RTSUBS PATCH cohere_asr_v2 END
   EmbeddingGemma2Processor: () => EmbeddingGemma2Processor,
   EmbeddingGemma2VideoProcessor: () => EmbeddingGemma2VideoProcessor,
   Florence2Processor: () => Florence2Processor,
@@ -19603,6 +19606,315 @@ var CohereAsrProcessor = class extends Processor {
     return await this.feature_extractor(audio);
   }
 };
+// RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+// src/models/cohere_asr_v2/alignment.js
+function compactRow({ word_timestamp_logits, word_boundary_logits }, classes) {
+  const [, count, vocab] = word_timestamp_logits.dims;
+  const data = word_timestamp_logits.to("float32").data;
+  const frames = Array.from({ length: count }, (_, t) => Float32Array.from(classes, (id) => data[t * vocab + id]));
+  const boundary = Float32Array.from(word_boundary_logits.to("float32").data);
+  return { frames, boundary };
+}
+function minFrames(labels) {
+  return labels.length + labels.filter((id, i) => id === labels[i - 1]).length;
+}
+function alignFrames(frames, labels, blank, openEnd = false) {
+  const path = new Int32Array(frames.length);
+  trace(0, frames.length, 0, 2 * labels.length, 0, true);
+  return path;
+  function trace(start, end, low, high, initialScore, chooseEnd) {
+    const count = end - start;
+    const states = high - low + 1;
+    const mid = start + Math.floor(count / 2);
+    const small = count === 1 || count * states <= 8192;
+    const steps = small ? new Uint8Array(count * states) : null;
+    let ancestors = small ? null : new Int32Array(states);
+    let midpointScores;
+    let previous = new Float32Array(states).fill(-Infinity);
+    let current = new Float32Array(states);
+    previous[0] = initialScore;
+    for (let t = start; t < end; ++t) {
+      for (let s2 = states - 1; s2 >= 0; --s2) {
+        const state = low + s2;
+        const id = state % 2 ? labels[state >> 1] : blank;
+        let step = 0;
+        if (s2 && previous[s2 - 1] > previous[s2]) step = 1;
+        if (s2 > 1 && id !== blank && id !== labels[(state >> 1) - 1] && previous[s2 - 2] > previous[s2 - step])
+          step = 2;
+        current[s2] = previous[s2 - step] + frames[t][id];
+        if (steps) steps[(t - start) * states + s2] = step;
+        else if (t === mid - 1) ancestors[s2] = s2;
+        else if (t >= mid) ancestors[s2] = ancestors[s2 - step];
+      }
+      [previous, current] = [current, previous];
+      if (!steps && t === mid - 1) midpointScores = previous.slice();
+    }
+    let s = states - 1;
+    if (chooseEnd && openEnd) {
+      s = 0;
+      for (let i = 1; i < states; ++i) if (previous[i] >= previous[s]) s = i;
+    } else if (chooseEnd && previous[s - 1] >= previous[s]) {
+      --s;
+    }
+    if (steps) {
+      for (let t = end - 1; t >= start; --t) {
+        const state = low + s;
+        path[t] = state % 2 ? labels[state >> 1] : blank;
+        s -= steps[(t - start) * states + s];
+      }
+      return;
+    }
+    const split = low + ancestors[s];
+    const score = midpointScores[ancestors[s]];
+    previous = current = midpointScores = ancestors = null;
+    trace(start, mid, low, split, initialScore, false);
+    trace(mid, end, split, low + s, score, false);
+  }
+}
+function spansFromPath(path, end, blank) {
+  const spans = [];
+  for (let i = 0; i < end; ) {
+    const start = i++;
+    while (i < end && path[i] === path[start]) ++i;
+    if (path[start] !== blank) spans.push([start, i]);
+  }
+  return spans;
+}
+function alignChunks(chunks, labels, blank) {
+  if (chunks.length === 1) {
+    let frames = chunks[0];
+    const required = minFrames(labels);
+    const split = frames.length < required ? 2 : 1;
+    if (frames.length * split < required) return [];
+    if (split === 2) frames = frames.flatMap((frame) => [frame, frame]);
+    return spansFromPath(alignFrames(frames, labels, blank), frames.length, blank).map(([s, e]) => [s / split, e / split]);
+  }
+  const spans = [];
+  let first = 0;
+  let offset = 0;
+  for (let cut = 1; cut <= chunks.length && spans.length < labels.length; ++cut) {
+    if (cut - first > 2) cut = chunks.length;
+    const last = Math.min(cut + 2, chunks.length);
+    const frames = chunks.slice(first, last).flat();
+    let stop = spans.length;
+    let required = 0;
+    while (stop < labels.length) {
+      required += stop > spans.length && labels[stop] === labels[stop - 1] ? 2 : 1;
+      if (required > frames.length) break;
+      ++stop;
+    }
+    const targets = labels.slice(spans.length, stop);
+    const path = alignFrames(frames, targets, blank, last < chunks.length || stop < labels.length);
+    const end = chunks.slice(first, cut).reduce((sum2, chunk) => sum2 + chunk.length, 0);
+    if (cut < chunks.length && (path[end - 1] !== blank || path[end] !== blank)) continue;
+    for (const [s, e] of spansFromPath(path, end, blank)) spans.push([offset + s, offset + e]);
+    offset += end;
+    first = cut;
+  }
+  return spans;
+}
+function refine(anchors, boundary, config) {
+  const window2 = config.word_boundary_window_frames;
+  const length = boundary.length / 2;
+  let previous;
+  let previousLow;
+  const back = [];
+  for (const [i, anchor] of anchors.entries()) {
+    const low = Math.max(0, Math.floor(anchor - window2));
+    const high = Math.min(length, Math.ceil(anchor + window2));
+    const scores = new Float64Array(high - low + 1);
+    const parents = new Int32Array(scores.length);
+    const gap = i % 2 ? config.word_boundary_min_duration_frames : 0;
+    let best = previous ? -Infinity : 0;
+    let parent = -1;
+    let candidate = previousLow;
+    for (let p = low; p <= high; ++p) {
+      while (previous && candidate <= p - gap && candidate < previousLow + previous.length) {
+        const score = previous[candidate - previousLow];
+        if (score >= best) {
+          best = score;
+          parent = candidate;
+        }
+        ++candidate;
+      }
+      const x = boundary[2 * Math.min(p, length - 1) + i % 2];
+      const logSigmoid = Math.min(x, 0) - Math.log1p(Math.exp(-Math.abs(x)));
+      scores[p - low] = best + logSigmoid - config.word_boundary_penalty * Math.abs(p - anchor);
+      parents[p - low] = parent;
+    }
+    if (scores.every((x) => x === -Infinity)) return null;
+    previous = scores;
+    previousLow = low;
+    back.push({ low, parents });
+  }
+  let position = previousLow + max(previous)[1];
+  const result = [];
+  for (let i = back.length - 1; i >= 0; --i) {
+    result[i] = position;
+    position = back[i].parents[position - back[i].low];
+  }
+  return result;
+}
+function timeWords({ words, labels }, rows, config, secondsPerFrame, refineBoundaries) {
+  const timedWords = [];
+  if (!labels.length) return { chunks: [] };
+  const spans = alignChunks(rows.map((row) => row.frames), labels, 0);
+  const starts = [];
+  const ends = [];
+  let length = 0;
+  const stride = config.subsampling_factor;
+  for (const row of rows) {
+    const end = length + row.boundary.length / 2;
+    for (let t = 0; t < row.frames.length; ++t) {
+      starts.push(length + t * stride);
+      ends.push(Math.min(end, length + (t + 1) * stride));
+    }
+    length = end;
+  }
+  const anchors = [];
+  const unaligned = [];
+  let index = 0;
+  for (const { text, labels: labels2 } of words) {
+    if (!labels2.length) continue;
+    const first = spans[index];
+    index += labels2.length;
+    const last = spans[index - 1];
+    if (!last) {
+      unaligned.push({ text, index: timedWords.length + unaligned.length });
+      continue;
+    }
+    const [s] = first;
+    const e = last[1];
+    anchors.push(
+      Math.min(ends[Math.floor(s)], starts[Math.floor(s)] + s % 1 * stride),
+      Math.min(ends[Math.ceil(e) - 1], starts[Math.ceil(e) - 1] + (e % 1 || 1) * stride)
+    );
+    timedWords.push(text);
+  }
+  let positions = anchors;
+  const errors = [];
+  if (unaligned.length) errors.push(`Could not align ${unaligned.length} words to the audio.`);
+  if (refineBoundaries && anchors.length) {
+    const boundary = new Float32Array(length * 2);
+    let offset = 0;
+    for (const row of rows) {
+      const data = row.boundary;
+      boundary.set(data, offset);
+      offset += data.length;
+    }
+    const refined = refine(anchors, boundary, config);
+    if (refined) positions = refined;
+    else errors.push("Infeasible word boundary placement; using CTC times.");
+  }
+  const chunks = timedWords.map((text, i) => ({
+    text,
+    timestamp: [positions[2 * i] * secondsPerFrame, positions[2 * i + 1] * secondsPerFrame]
+  }));
+  return {
+    chunks,
+    ...unaligned.length && { unaligned_words: unaligned },
+    ...errors.length && { alignment_error: errors.join(" ") }
+  };
+}
+
+// src/models/cohere_asr_v2/processing_cohere_asr_v2.js
+function usesNoSpaces(text, language) {
+  if (language != null) return language === "ja" || language === "zh";
+  const letters = text.match(/\p{L}/gu) ?? [];
+  const cjk = letters.filter(
+    (c) => /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}]/u.test(c)
+  );
+  return 2 * cjk.length > letters.length;
+}
+var CohereAsrV2Processor = class extends CohereAsrProcessor {
+  loadAlignmentTokenizer;
+  alignmentTokenizer;
+  static async from_pretrained(path, options = {}) {
+    const processor = await super.from_pretrained(path, options);
+    if (options.progress_callback instanceof DefaultProgressCallback) {
+      options = { ...options, progress_callback: options.progress_callback.callback };
+    }
+    processor.loadAlignmentTokenizer = async () => {
+      const [json, config] = await Promise.all(
+        ["tokenizer.json", "tokenizer_config.json"].map(
+          (file) => getModelJSON(path, `alignment_tokenizer/${file}`, true, options)
+        )
+      );
+      return new PreTrainedTokenizer(json, config);
+    };
+    return processor;
+  }
+  get_decoder_prompt_ids(language = null, transcript_mode = null) {
+    const { prompt_template, prompt_slots } = this.config;
+    const values = { language, transcript_mode };
+    const tokens = prompt_template.map(
+      (token) => token.replace(/\{(\w+)\}/g, (_, name) => {
+        const slot = prompt_slots[name];
+        const value = values[name] ?? slot.default;
+        if (value == null && slot.auto) return slot.auto;
+        if (!slot.values.includes(value)) throw new Error(`Unsupported ${name}: ${value}`);
+        return value;
+      })
+    );
+    return this.tokenizer.convert_tokens_to_ids(tokens);
+  }
+  async _call(audio, { language = null, transcript_mode = null } = {}) {
+    const { input_features, attention_mask } = await this.feature_extractor(audio);
+    const prompt = this.get_decoder_prompt_ids(language, transcript_mode);
+    return {
+      input_features: input_features.slice(null, [0, Number(attention_mask.sum().item())], null),
+      decoder_input_ids: new Tensor3("int64", BigInt64Array.from(prompt, BigInt), [1, prompt.length])
+    };
+  }
+  static join_chunks(texts, language = null) {
+    const separator = usesNoSpaces(texts.join(""), language) ? "" : " ";
+    return texts.map((text) => text.trim()).filter(Boolean).join(separator);
+  }
+  async _alignment_targets(text, language) {
+    this.alignmentTokenizer ??= this.loadAlignmentTokenizer().catch((error) => {
+      this.alignmentTokenizer = null;
+      throw error;
+    });
+    const tokenizer = await this.alignmentTokenizer;
+    const blank = tokenizer.convert_tokens_to_ids("▁");
+    const backend = this.tokenizer._tokenizer;
+    const normalized = backend.normalizer?.normalize(text) ?? text;
+    const pieces = usesNoSpaces(text, language) ? this.tokenizer.tokenize(text) : normalized.split(/[▁ ]+/u).filter(Boolean);
+    const words = pieces.map((piece) => backend.decoder.decode([piece])).map((text2) => ({
+      text: text2,
+      labels: tokenizer.encode(text2, { add_special_tokens: false }).filter((id) => id !== blank)
+    }));
+    const labels = words.flatMap((word) => word.labels);
+    const classes = [.../* @__PURE__ */ new Set([blank, ...labels])];
+    const indices = new Map(classes.map((id, i) => [id, i]));
+    return { words, classes, labels: labels.map((id) => indices.get(id)) };
+  }
+  async align_word_timestamps(text, rows, language = null, refineBoundaries = true) {
+    const targets = await this._alignment_targets(text, language);
+    return this._time_words(targets, rows.map((row) => compactRow(row, targets.classes)), refineBoundaries);
+  }
+  _time_words(targets, rows, refineBoundaries) {
+    const { hop_length, sampling_rate } = this.feature_extractor.config;
+    return timeWords(targets, rows, this.config, hop_length / sampling_rate, refineBoundaries);
+  }
+  async align(model, audio, text, { language = null, refine_boundaries = true } = {}) {
+    const extractor = this.feature_extractor;
+    const targets = await this._alignment_targets(text, language);
+    if (!targets.labels.length) return { chunks: [] };
+    const rows = [];
+    for (const chunk2 of extractor.split_audio(audio)) {
+      if (chunk2.length < extractor.config.hop_length) continue;
+      const encoded = await model.encode(await this(chunk2));
+      try {
+        rows.push(compactRow(encoded, targets.classes));
+      } finally {
+        for (const tensor of Object.values(encoded)) tensor.dispose();
+      }
+    }
+    return this._time_words(targets, rows, refine_boundaries);
+  }
+};
+// RTSUBS PATCH cohere_asr_v2 END
 
 // ignore-modules:sharp
 var sharp_default = {};
@@ -24207,6 +24519,17 @@ function getNormalizedConfig(config) {
       mapping["num_encoder_heads"] = "encoder_num_key_value_heads";
       mapping["encoder_hidden_size"] = mapping["decoder_hidden_size"] = "hidden_size";
       break;
+    // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+    case "cohere_asr_v2": {
+      const decoder = config.decoder_config;
+      init_normalized_config = {
+        num_decoder_layers: decoder.num_hidden_layers,
+        num_decoder_heads: decoder.num_key_value_heads,
+        num_encoder_heads: decoder.num_attention_heads
+      };
+      break;
+    }
+    // RTSUBS PATCH cohere_asr_v2 END
     case "cohere_asr":
       mapping["num_decoder_layers"] = "num_hidden_layers";
       mapping["num_decoder_heads"] = "num_key_value_heads";
@@ -26972,8 +27295,10 @@ var PreTrainedModel = class extends Callable {
     const sequences = new Tensor3("int64", all_input_ids.flat(), [all_input_ids.length, all_input_ids[0].length]);
     const past_key_values = getPastKeyValues(outputs, model_inputs.past_key_values);
     const cachedTensors = new Set(Object.values(past_key_values));
-    for (const tensor of Object.values(outputs)) {
-      if (tensor.location === "gpu-buffer" && !cachedTensors.has(tensor)) {
+    // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN: getPastKeyValues has already handled all present.* outputs.
+    for (const [name, tensor] of Object.entries(outputs)) {
+      if (!name.startsWith("present") && tensor.location === "gpu-buffer" && !cachedTensors.has(tensor)) {
+    // RTSUBS PATCH cohere_asr_v2 END
         tensor.dispose();
       }
     }
@@ -27084,12 +27409,19 @@ async function auto_encoder_forward(self2, model_inputs) {
 }
 function getPastKeyValues(decoderResults, pastKeyValues) {
   const pkvs = /* @__PURE__ */ Object.create(null);
+  const unusedEncoderOutputs = /* @__PURE__ */ new Set(); // RTSUBS PATCH cohere_asr_v2
   for (const name in decoderResults) {
     if (name.startsWith("present")) {
       const newName = name.replace("present_ssm", "past_ssm").replace("present_conv", "past_conv").replace("present_recurrent", "past_recurrent").replace("present_compressor", "past_compressor").replace("present_indexer", "past_indexer").replace("present", "past_key_values");
       const is_encoder_pkv = name.includes("encoder");
-      if (is_encoder_pkv && pastKeyValues) {
+      // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN: cross-attention KV stays constant, but some decoders return fresh GPU tensors.
+      if (is_encoder_pkv && pastKeyValues?.[newName]) {
         pkvs[newName] = pastKeyValues[newName];
+        const output = decoderResults[name];
+        if (output.location === "gpu-buffer" && output.ort_tensor !== pkvs[newName].ort_tensor) {
+          unusedEncoderOutputs.add(output.ort_tensor);
+        }
+      // RTSUBS PATCH cohere_asr_v2 END
       } else {
         pkvs[newName] = decoderResults[name];
       }
@@ -27097,6 +27429,16 @@ function getPastKeyValues(decoderResults, pastKeyValues) {
   }
   if (pastKeyValues) {
     pastKeyValues.update(pkvs);
+    // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+    if (unusedEncoderOutputs.size) {
+      for (const tensor of Object.values(pastKeyValues)) {
+        unusedEncoderOutputs.delete(tensor.ort_tensor);
+      }
+      for (const tensor of unusedEncoderOutputs) {
+        tensor.dispose();
+      }
+    }
+    // RTSUBS PATCH cohere_asr_v2 END
     return pastKeyValues;
   }
   return new DynamicCache(pkvs);
@@ -27501,6 +27843,9 @@ __export(models_exports, {
   CohereAsrForConditionalGeneration: () => CohereAsrForConditionalGeneration,
   CohereAsrModel: () => CohereAsrModel,
   CohereAsrPreTrainedModel: () => CohereAsrPreTrainedModel,
+  // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+  CohereAsrV2ForConditionalGeneration: () => CohereAsrV2ForConditionalGeneration,
+  // RTSUBS PATCH cohere_asr_v2 END
   CohereForCausalLM: () => CohereForCausalLM,
   CohereModel: () => CohereModel,
   CoherePreTrainedModel: () => CoherePreTrainedModel,
@@ -28623,6 +28968,17 @@ var CohereAsrModel = class extends CohereAsrPreTrainedModel {
 };
 var CohereAsrForConditionalGeneration = class extends CohereAsrPreTrainedModel {
 };
+// RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+var CohereAsrV2ForConditionalGeneration = class extends PreTrainedModel {
+  requires_attention_mask = false;
+  main_input_name = "input_features";
+  forward_params = ["input_features", "decoder_input_ids", "encoder_outputs", "past_key_values"];
+  /** Encode one unpadded chunk: last_hidden_state (pass to generate as encoder_outputs), word_timestamp_logits, word_boundary_logits. */
+  async encode(inputs) {
+    return await encoder_forward(this, inputs);
+  }
+};
+// RTSUBS PATCH cohere_asr_v2 END
 
 // src/models/convbert/modeling_convbert.js
 var ConvBertPreTrainedModel = class extends PreTrainedModel {
@@ -33247,7 +33603,10 @@ var MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES = /* @__PURE__ */ new Map([
   ["whisper", "WhisperForConditionalGeneration"],
   ["lite-whisper", "LiteWhisperForConditionalGeneration"],
   ["moonshine", "MoonshineForConditionalGeneration"],
-  ["cohere_asr", "CohereAsrForConditionalGeneration"]
+  ["cohere_asr", "CohereAsrForConditionalGeneration"],
+  // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+  ["cohere_asr_v2", "CohereAsrV2ForConditionalGeneration"]
+  // RTSUBS PATCH cohere_asr_v2 END
 ]);
 var MODEL_FOR_TEXT_TO_SPECTROGRAM_MAPPING_NAMES = /* @__PURE__ */ new Map([["speecht5", "SpeechT5ForTextToSpeech"]]);
 var MODEL_FOR_TEXT_TO_WAVEFORM_MAPPING_NAMES = /* @__PURE__ */ new Map([
@@ -34493,6 +34852,7 @@ Pipeline {
       case "moonshine":
         return this._call_moonshine(audio, kwargs);
       case "cohere_asr":
+      case "cohere_asr_v2": // RTSUBS PATCH cohere_asr_v2
         return this._call_cohere_asr(audio, kwargs);
       default:
         throw new Error(
@@ -34633,30 +34993,95 @@ Pipeline {
     const batchedAudio = single ? [audio] : audio;
     const feature_extractor = this.processor.feature_extractor;
     const sampling_rate = feature_extractor.config.sampling_rate;
+    // RTSUBS PATCH cohere_asr_v2 (from transformers.js#1995 @ a1b5a3de8519e4a447d5202de10f8e8bd6afcfbb) BEGIN
+    const v2 = this.model.config.model_type === "cohere_asr_v2";
+    const {
+      transcript_mode,
+      return_timestamps,
+      language: requestedLanguage,
+      chunk_length_s,
+      stride_length_s,
+      force_full_sequences,
+      task,
+      num_frames,
+      ...generation
+    } = kwargs;
+    const language = requestedLanguage ?? (v2 ? null : "en");
+    if (v2 && return_timestamps && return_timestamps !== "word") {
+      throw new Error("Cohere Transcribe 2 supports only return_timestamps: 'word'.");
+    }
+    if (v2) {
+      if (chunk_length_s || stride_length_s) {
+        throw new Error("Cohere Transcribe 2 uses energy-based splits; custom chunk_length_s and stride_length_s are unsupported.");
+      }
+      if (force_full_sequences || num_frames != null || task != null && task !== "transcribe") {
+        throw new Error("Cohere Transcribe 2 supports transcription only, without force_full_sequences or num_frames.");
+      }
+      const config = this.model._prepare_generation_config(generation.generation_config, generation);
+      if (return_timestamps === "word" && config.num_beams !== 1) {
+        throw new Error("Cohere Transcribe 2 word timestamps require num_beams: 1.");
+      }
+      if (config.guidance_scale > 1) {
+        throw new Error("Cohere Transcribe 2 does not support guidance_scale > 1.");
+      }
+      if (config.num_return_sequences !== 1) {
+        throw new Error("Cohere Transcribe 2 supports only num_return_sequences: 1.");
+      }
+      if (config.return_dict_in_generate) {
+        throw new Error("Cohere Transcribe 2 returns one transcript per input. Use model.generate() for return_dict_in_generate.");
+      }
+    }
+    const timeWords2 = v2 && return_timestamps === "word";
+    const decoder_input_ids = this.processor.get_decoder_prompt_ids(language, transcript_mode);
     const preparedAudios = await prepareAudios(batchedAudio, sampling_rate);
-    const language = kwargs.language ?? "en";
-    const decoder_input_ids = this.processor.get_decoder_prompt_ids(language);
     const toReturn = [];
     for (const aud of preparedAudios) {
       const audioChunks = feature_extractor.split_audio(aud);
       const chunk_texts = [];
+      const chunks = [];
+      const unaligned = [];
+      const errors = [];
+      let offset = 0;
       for (const chunk2 of audioChunks) {
+        if (v2 && chunk2.length < feature_extractor.config.hop_length) continue;
         const inputs = await this.processor(chunk2);
-        const outputs = await this.model.generate({
-          ...inputs,
-          decoder_input_ids,
-          ...kwargs
-        });
-        const text = this.tokenizer.decode(
-          /** @type {Tensor} */
-          outputs[0].tolist(),
-          { skip_special_tokens: true }
-        ).trim();
-        chunk_texts.push(text);
+        const encoded = timeWords2 ? await this.model.encode(inputs) : null;
+        try {
+          const outputs = await this.model.generate({
+            ...inputs,
+            decoder_input_ids,
+            ...v2 ? generation : kwargs,
+            ...encoded && { encoder_outputs: encoded.last_hidden_state }
+          });
+          const text = this.tokenizer.decode(
+            /** @type {Tensor} */
+            outputs[0].tolist(),
+            { skip_special_tokens: true }
+          ).trim();
+          chunk_texts.push(text);
+          if (encoded) {
+            const timed = await this.processor.align_word_timestamps(text, [encoded], language);
+            const base = chunks.length + unaligned.length;
+            for (const word of timed.chunks) {
+              chunks.push({ text: word.text, timestamp: word.timestamp.map((s) => s + offset) });
+            }
+            for (const word of timed.unaligned_words ?? []) unaligned.push({ ...word, index: base + word.index });
+            if (timed.alignment_error) errors.push(timed.alignment_error);
+            offset += encoded.word_boundary_logits.dims[1] * feature_extractor.config.hop_length / sampling_rate;
+          }
+        } finally {
+          if (encoded) for (const tensor of Object.values(encoded)) tensor.dispose();
+        }
       }
       const full_text = this.processor.constructor.join_chunks(chunk_texts, language);
-      toReturn.push({ text: full_text });
+      toReturn.push({
+        text: full_text,
+        ...timeWords2 && { chunks },
+        ...unaligned.length && { unaligned_words: unaligned },
+        ...errors.length && { alignment_error: errors.join(" ") }
+      });
     }
+    // RTSUBS PATCH cohere_asr_v2 END
     return single ? toReturn[0] : toReturn;
   }
 };
