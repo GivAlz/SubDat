@@ -132,11 +132,8 @@
         <h2 id="subtitles-heading" class="section-title">Subtitle appearance</h2>
 
         <div class="field field-full">
-          <label for="lines-select">Caption lines</label>
-          <select id="lines-select">
-            <option value="2">2 lines</option>
-            <option value="3">3 lines</option>
-          </select>
+          <label for="lines-range">Caption lines: <output id="lines-value" for="lines-range">2</output></label>
+          <input id="lines-range" type="range" min="2" max="5" step="1" value="2">
         </div>
 
         <div class="field field-full">

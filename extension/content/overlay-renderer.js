@@ -19,14 +19,14 @@
  *     segments: [{ id, speakerId, confirmedText, liveText, words: null | [{ text, speakerId, isLive }], isFinal }],
  *     announcements: [string],     // aria-live text, each delivered once
  *     speakerEpoch: number,        // bumped by the engine to reset dialogue-dash speaker memory
- *     settings: { fontSize, maxLines, maxCharsPerLine, overlayOpacity, captionWidth, captionLines,
+ *     settings: { fontSize, maxLines, maxCharsPerLine, overlayOpacity, captionWidth,
  *                 balanced }        // balanced: cached cues, laid out in even, centered lines
  *   }
  *
  * onAction(action), action is one of:
  *   { type: 'setFontSize', value }                 // persist
  *   { type: 'setCaptionWidth', value, persist }    // value px | null; persist=false while dragging
- *   { type: 'setCaptionLines', value, persist }    // value lines | null
+ *   { type: 'setMaxLines', value, persist }        // value 2-5 lines (box's top/bottom edge)
  *   { type: 'stop' }
  *
  * Pure layout helpers are also exposed as globalThis.__subdatOverlayLayout.
@@ -45,10 +45,13 @@
     '#C4B5FD'
   ];
 
+  // Caption lines: the popup slider and the box's top/bottom edge both set this.
+  const MIN_LINES = 2;
+  const MAX_LINES = 5;
   function clampMaxLines(value) {
     const num = Number(value);
-    if (!Number.isFinite(num)) return 2;
-    return Math.max(1, Math.min(4, Math.round(num)));
+    if (value == null || !Number.isFinite(num)) return MIN_LINES;
+    return Math.max(MIN_LINES, Math.min(MAX_LINES, Math.round(num)));
   }
 
   function clampMaxCharsPerLine(value) {
@@ -69,16 +72,6 @@
     return Math.max(0.1, Math.min(1, num));
   }
 
-  function clampCaptionLines(value) {
-    const num = Number(value);
-    if (value == null || !Number.isFinite(num)) return null;
-    return Math.max(1, Math.min(12, Math.round(num)));
-  }
-
-  function effectiveMaxLines(settings) {
-    return clampCaptionLines(settings.captionLines) ?? clampMaxLines(settings.maxLines);
-  }
-
   function clampCaptionWidth(value) {
     const num = Number(value);
     if (value == null || !Number.isFinite(num)) return null;
@@ -94,15 +87,17 @@
     return measureCtx.measureText(text).width;
   }
 
-  // A user-resized box holds as many characters per line as fit its width,
-  // measured with the caption font on the text actually being shown.
-  function effectiveMaxCharsPerLine(settings, sampleText, measure = measureTextWidth) {
-    const width = clampCaptionWidth(settings.captionWidth);
-    if (!width) return clampMaxCharsPerLine(settings.maxCharsPerLine);
-    const sample = sampleText && sampleText.length >= 20 ? sampleText : 'The quick brown fox jumps over the lazy dog';
-    const avgCharPx = measure(sample, clampFontSize(settings.fontSize)) / sample.length;
+  // Characters per line that fit the box in the caption font: a user-resized box is filled,
+  // the default box (CSS: min(86vw, 680px)) holds at most maxCharsPerLine. Measured on a
+  // fixed sample, so the engine's pager and the renderer always agree on the line count.
+  const WIDTH_SAMPLE = 'The quick brown fox jumps over the lazy dog. Der Hund, die Katze!';
+  function effectiveMaxCharsPerLine(settings, measure = measureTextWidth) {
+    const resized = clampCaptionWidth(settings.captionWidth);
+    const width = resized ?? Math.min(globalThis.innerWidth * 0.86, 680);
+    const avgCharPx = measure(WIDTH_SAMPLE, clampFontSize(settings.fontSize)) / WIDTH_SAMPLE.length;
     // ponytail: average glyph width; 0.95 leaves room for lines heavy in wide glyphs.
-    return Math.max(16, Math.floor(((width - 36) * 0.95) / avgCharPx));
+    const fit = Math.max(16, Math.floor(((width - 36) * 0.95) / avgCharPx));
+    return resized ? fit : Math.min(fit, clampMaxCharsPerLine(settings.maxCharsPerLine));
   }
 
   function normalizeSpeakerId(raw, fallback = 0) {
@@ -389,19 +384,15 @@
     const allLines = [];
     for (let i = 0; i < runs.length; i += 1) {
       const wrapped = balanced
-        ? balancedLines(runs[i].tokens, firstBudget, maxLines).map((toks, li) =>
-            ({ ...tokensToLineObject(toks, runs[i].speakerId, i, li === 0), segIndex: runs[i].segIndex }))
+        ? balancedLines(splitOversizedTokens(runs[i].tokens, firstBudget), firstBudget, maxLines).map((toks, li) =>
+            tokensToLineObject(toks, runs[i].speakerId, i, li === 0))
         : wrapSpeakerRun(runs[i], i, maxCharsPerLine, firstBudget);
       for (const line of wrapped) {
         allLines.push(line);
       }
     }
 
-    // Balanced (cached) pages are sized to fit maxLines; should the box measure a little
-    // narrower than the pager did, show an extra line rather than drop the page's first words.
-    const lastSeg = allLines.length > 0 ? allLines[allLines.length - 1].segIndex : undefined;
-    const lastSegLines = lastSeg === undefined ? 0 : allLines.filter((l) => l.segIndex === lastSeg).length;
-    const visibleLines = allLines.slice(-Math.max(maxLines, lastSegLines));
+    const visibleLines = allLines.slice(-maxLines);
     if (visibleLines.length === 0) {
       return { visibleLines: [], showDialogueDashes: false };
     }
@@ -439,14 +430,14 @@
     // shares a line with the cue before it.
     const balanced = Boolean(settings.balanced);
     const runs = balanced
-      ? segments.flatMap((seg, segIndex) => buildSpeakerRuns([seg]).map((run) => ({ ...run, segIndex })))
+      ? segments.flatMap((seg) => buildSpeakerRuns([seg]))
       : buildSpeakerRuns(segments);
     if (runs.length === 0) {
       return { visibleLines: [], showDialogueDashes: false };
     }
 
-    const maxLines = effectiveMaxLines(settings);
-    const maxCharsPerLine = effectiveMaxCharsPerLine(settings, segments.map(segmentFullText).join(' '), measure);
+    const maxLines = clampMaxLines(settings.maxLines);
+    const maxCharsPerLine = effectiveMaxCharsPerLine(settings, measure);
 
     let result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, false, lastRenderedSpeakerId, balanced);
 
@@ -477,9 +468,9 @@
     if (!Array.isArray(words) || words.length !== tokens.length || !words.every((w) => Number.isFinite(w.start))) {
       return cue;
     }
-    const maxLines = effectiveMaxLines(settings);
-    // 2 chars of slack: the renderer measures on the page text and may add dialogue dashes.
-    const maxChars = Math.max(16, effectiveMaxCharsPerLine(settings, cue.text, measure) - 2);
+    const maxLines = clampMaxLines(settings.maxLines);
+    // 2 chars of slack for the dialogue dashes the renderer may add.
+    const maxChars = Math.max(16, effectiveMaxCharsPerLine(settings, measure) - 2);
     const pages = pageRanges(tokens.map((text) => ({ text, isLive: false })), maxChars, maxLines);
     if (pages.length <= 1) return cue;
 
@@ -509,9 +500,7 @@
     clampMaxCharsPerLine,
     clampFontSize,
     clampOpacity,
-    clampCaptionLines,
     clampCaptionWidth,
-    effectiveMaxLines,
     effectiveMaxCharsPerLine,
     measureTextWidth,
     normalizeSpeakerId,
@@ -791,7 +780,7 @@
               display: block;
               inline-size: 100%;
               max-inline-size: 100%;
-              overflow-wrap: break-word;
+              white-space: nowrap; /* layout already wrapped it: maxLines lines, never more */
             }
 
             .dialogue-dash {
@@ -973,9 +962,9 @@
             x: e.clientX,
             y: e.clientY,
             width: linesEl.getBoundingClientRect().width,
-            lines: effectiveMaxLines(model.settings),
+            lines: clampMaxLines(model.settings.maxLines),
             widthValue: model.settings.captionWidth,
-            linesValue: model.settings.captionLines,
+            linesValue: clampMaxLines(model.settings.maxLines),
             rect: containerEl.getBoundingClientRect(),
             custom: containerEl.classList.contains('is-custom-pos') && position != null
           };
@@ -993,8 +982,8 @@
           if (yEdge) {
             const dy = (e.clientY - start.y) * (yEdge === 'top' ? -1 : 1);
             const lineHeight = clampFontSize(model.settings.fontSize) * 1.36;
-            start.linesValue = clampCaptionLines(start.lines + Math.round(dy / lineHeight));
-            onAction({ type: 'setCaptionLines', value: start.linesValue, persist: false });
+            start.linesValue = clampMaxLines(start.lines + Math.round(dy / lineHeight));
+            onAction({ type: 'setMaxLines', value: start.linesValue, persist: false });
           }
           // A dragged (top-left anchored) overlay keeps its center / its bottom edge while it grows.
           const keepCenter = Boolean(xEdge);
@@ -1024,13 +1013,13 @@
             // Ignore
           }
           if (xEdge) onAction({ type: 'setCaptionWidth', value: widthValue, persist: true });
-          if (yEdge) onAction({ type: 'setCaptionLines', value: linesValue, persist: true });
+          if (yEdge) onAction({ type: 'setMaxLines', value: linesValue, persist: true });
         };
         handle.addEventListener('pointerup', endResize);
         handle.addEventListener('pointercancel', endResize);
         handle.addEventListener('dblclick', () => {
           if (xEdge) onAction({ type: 'setCaptionWidth', value: null, persist: true });
-          if (yEdge) onAction({ type: 'setCaptionLines', value: null, persist: true });
+          if (yEdge) onAction({ type: 'setMaxLines', value: MIN_LINES, persist: true });
         });
       }
     }
@@ -1074,8 +1063,7 @@
         hostEl.style.removeProperty('--subdat-caption-width');
       }
       hostEl.style.setProperty('--subdat-bg-alpha', String(clampOpacity(settings.overlayOpacity)));
-      const captionLines = clampCaptionLines(settings.captionLines);
-      hostEl.style.setProperty('--subdat-min-lines', String(captionLines ?? Math.min(2, clampMaxLines(settings.maxLines))));
+      hostEl.style.setProperty('--subdat-min-lines', String(clampMaxLines(settings.maxLines)));
 
       const dot = shadowRoot.querySelector('.dot');
       dot.classList.remove('is-warn', 'is-error');
