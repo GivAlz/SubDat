@@ -1,18 +1,18 @@
 import CohereMetal
-import CRtsubsDiarizer
+import CSubdatDiarizer
 import Foundation
 
 let cliUsage = """
-rtsubs-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE) with optional Cohere Transcribe 2.0 (2B).
+subdat-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE) with optional Cohere Transcribe 2.0 (2B).
 
 Usage:
-  rtsubs-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--model-2b PATH] [--nano-only] [--preload-2b] [--diarizer-model PATH] [--diarizer-seg-model PATH] [--ort-lib PATH] [--no-segmentation] [--no-diarization] [--verbose|-v]
+  subdat-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--model-2b PATH] [--nano-only] [--preload-2b] [--diarizer-model PATH] [--diarizer-seg-model PATH] [--ort-lib PATH] [--no-segmentation] [--no-diarization] [--verbose|-v]
 
 Environment:
   COHERE_METAL_DIR      Nano model bundle directory (default: ~/.cache/cohere-metal/nano)
   COHERE_METAL_ENCODER  gpu (default) or ane (Neural Engine encoder)
   COHERE_2B_DIR         Optional Cohere Transcribe 2.0 (2B) model directory for hybrid/2b quality modes
-  RTSUBS_VERBOSE        Set to 1 to log per-pass diagnostics to stderr
+  SUBDAT_VERBOSE        Set to 1 to log per-pass diagnostics to stderr
 """
 
 func parseArg(_ name: String, in args: [String]) -> String? {
@@ -59,11 +59,11 @@ let diarizerSegModelPath: String? = parseArg("--diarizer-seg-model", in: args).m
 let ortLibPath: String? = parseArg("--ort-lib", in: args).map { ($0 as NSString).expandingTildeInPath }
 let verboseEnabled: Bool = {
     if args.contains("--verbose") || args.contains("-v") { return true }
-    let envVal = ProcessInfo.processInfo.environment["RTSUBS_VERBOSE"]?.lowercased() ?? ""
+    let envVal = ProcessInfo.processInfo.environment["SUBDAT_VERBOSE"]?.lowercased() ?? ""
     return envVal == "1" || envVal == "true" || envVal == "yes"
 }()
 
-stderrPrint("[rtsubs-mac] Loading CohereMetal model from \(modelDirURL.path) (encoder: \(encoderBackend.rawValue))...")
+stderrPrint("[subdat-mac] Loading CohereMetal model from \(modelDirURL.path) (encoder: \(encoderBackend.rawValue))...")
 let loadStart = DispatchTime.now().uptimeNanoseconds
 
 let engine: Engine
@@ -71,8 +71,8 @@ do {
     engine = try Engine(folder: modelDirURL, encoder: encoderBackend)
     try? engine.keepWarm()
 } catch {
-    stderrPrint("[rtsubs-mac] ERROR: Failed to load cohere-metal engine: \(error.localizedDescription)")
-    stderrPrint("[rtsubs-mac] Run ./setup.sh to export Cohere Transcribe 2.0 Nano weights to ~/.cache/cohere-metal/nano")
+    stderrPrint("[subdat-mac] ERROR: Failed to load cohere-metal engine: \(error.localizedDescription)")
+    stderrPrint("[subdat-mac] Run ./setup.sh to export Cohere Transcribe 2.0 Nano weights to ~/.cache/cohere-metal/nano")
     exit(1)
 }
 
@@ -80,15 +80,15 @@ let loadMs = Double(DispatchTime.now().uptimeNanoseconds - loadStart) / 1e6
 
 let cohere2B = Cohere2BManager(explicitPath: model2BPath, disabled: nanoOnly)
 if nanoOnly {
-    stderrPrint("[rtsubs-mac] Cohere 2B disabled (--nano-only)")
+    stderrPrint("[subdat-mac] Cohere 2B disabled (--nano-only)")
 } else if let path2B = cohere2B.modelPath {
     if preload2B {
         _ = cohere2B.ensureLoaded()
     } else {
-        stderrPrint("[rtsubs-mac] Cohere 2B available at \(path2B) (lazy-loaded on hybrid/2b mode)")
+        stderrPrint("[subdat-mac] Cohere 2B available at \(path2B) (lazy-loaded on hybrid/2b mode)")
     }
 } else {
-    stderrPrint("[rtsubs-mac] Cohere 2B weights not found (Nano-only; pass --model-2b or set COHERE_2B_DIR to enable hybrid/2b)")
+    stderrPrint("[subdat-mac] Cohere 2B weights not found (Nano-only; pass --model-2b or set COHERE_2B_DIR to enable hybrid/2b)")
 }
 
 let diarizer: OpaquePointer?
@@ -96,34 +96,34 @@ let diarizerBackend: String
 if diarizationDisabled {
     diarizer = nil
     diarizerBackend = "disabled"
-    stderrPrint("[rtsubs-mac] Speaker diarization disabled (--no-diarization)")
+    stderrPrint("[subdat-mac] Speaker diarization disabled (--no-diarization)")
 } else {
     let d = withOptionalCString(diarizerModelPath) { embPtr in
         withOptionalCString(diarizerSegModelPath) { segPtr in
             withOptionalCString(ortLibPath) { ortPtr in
-                var cfg = rtsubs_diarizer_config(
+                var cfg = subdat_diarizer_config(
                     embedding_model_path: embPtr,
                     seg_model_path: segPtr,
                     ort_lib_path: ortPtr,
                     disable_segmentation: segmentationDisabled ? 1 : 0
                 )
-                return rtsubs_diarizer_create_ex(&cfg)
+                return subdat_diarizer_create_ex(&cfg)
             }
         }
     }
     diarizer = d
-    if let d, let cStr = rtsubs_diarizer_backend(d) {
+    if let d, let cStr = subdat_diarizer_backend(d) {
         diarizerBackend = String(cString: cStr)
     } else {
         diarizerBackend = "disabled"
     }
-    stderrPrint("[rtsubs-mac] Speaker diarization backend: \(diarizerBackend)")
+    stderrPrint("[subdat-mac] Speaker diarization backend: \(diarizerBackend)")
 }
 
-stderrPrint(String(format: "[rtsubs-mac] Ready on %@ (%.0f ms). Listening on http://%@:%u (ws://%@:%u/ws)",
+stderrPrint(String(format: "[subdat-mac] Ready on %@ (%.0f ms). Listening on http://%@:%u (ws://%@:%u/ws)",
                    engine.device.name, loadMs, host, port, host, port))
 
-let engineQueue = DispatchQueue(label: "rtsubs.cohere-metal.engine", qos: .userInteractive)
+let engineQueue = DispatchQueue(label: "subdat.cohere-metal.engine", qos: .userInteractive)
 let languages = ["auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
 
 let qualityModeLock = NSLock()
@@ -159,7 +159,7 @@ let server = LocalWebSocketServer(
     port: port,
     healthProvider: makeHealthJSON,
     onConnect: { conn in
-        stderrPrint("[rtsubs-mac] Client connected")
+        stderrPrint("[subdat-mac] Client connected")
         let session = TranscriberSession(
             engine: engine,
             cohere2B: cohere2B,
@@ -181,7 +181,7 @@ let server = LocalWebSocketServer(
             onText: { text in session.handleControlMessage(text) },
             onBinary: { data in session.handleAudioPCM16(data) },
             onClose: {
-                stderrPrint("[rtsubs-mac] Client disconnected")
+                stderrPrint("[subdat-mac] Client disconnected")
                 session.stop()
             }
         )
@@ -192,8 +192,8 @@ do {
     try server.runForever()
 } catch {
     if let diarizer {
-        rtsubs_diarizer_destroy(diarizer)
+        subdat_diarizer_destroy(diarizer)
     }
-    stderrPrint("[rtsubs-mac] Fatal server error: \(error.localizedDescription)")
+    stderrPrint("[subdat-mac] Fatal server error: \(error.localizedDescription)")
     exit(1)
 }

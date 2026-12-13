@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "../Sources/CRtsubsDiarizer/include/diarizer.h"
+#include "../Sources/CSubdatDiarizer/include/diarizer.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -578,7 +578,7 @@ static void print_json_escaped(const char *s) {
  * Baseline Heuristic Mode (old 0.35 s gap / >= 0.85 s sentence end + >= 0.70 s)
  * ============================================================================ */
 
-static void run_baseline_heuristic(rtsubs_diarizer_session *s,
+static void run_baseline_heuristic(subdat_diarizer_session *s,
                                    const float *pcm,
                                    size_t count,
                                    cli_word *words,
@@ -617,7 +617,7 @@ static void run_baseline_heuristic(rtsubs_diarizer_session *s,
         size_t slice_len = s1 - s0;
         if (slice_len >= 11200u) {
             float sim = 0.0f;
-            current_spk = rtsubs_diarizer_identify(s, pcm + s0, slice_len, &sim);
+            current_spk = subdat_diarizer_identify(s, pcm + s0, slice_len, &sim);
         }
 
         for (size_t i = turn_start; i < turn_end; ++i) {
@@ -709,38 +709,38 @@ int main(int argc, char **argv) {
         }
     }
 
-    rtsubs_diarizer_config cfg;
+    subdat_diarizer_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.embedding_model_path = emb_model;
     cfg.seg_model_path = seg_model;
     cfg.ort_lib_path = ort_lib;
     cfg.disable_segmentation = no_seg;
 
-    rtsubs_diarizer *diarizer = rtsubs_diarizer_create_ex(&cfg);
+    subdat_diarizer *diarizer = subdat_diarizer_create_ex(&cfg);
     if (!diarizer) {
         fprintf(stderr, "error: failed to create diarizer\n");
         return 1;
     }
 
-    const char *backend = rtsubs_diarizer_backend(diarizer);
+    const char *backend = subdat_diarizer_backend(diarizer);
     if (info_only) {
         printf("{\"backend\":");
         print_json_escaped(backend);
         printf("}\n");
-        rtsubs_diarizer_destroy(diarizer);
+        subdat_diarizer_destroy(diarizer);
         return 0;
     }
 
     if (!wav_path || !words_path) {
         fprintf(stderr, "error: --wav and --words are required\n");
-        rtsubs_diarizer_destroy(diarizer);
+        subdat_diarizer_destroy(diarizer);
         return 1;
     }
 
     float *pcm = NULL;
     size_t pcm_count = 0;
     if (load_wav_file(wav_path, &pcm, &pcm_count) != 0) {
-        rtsubs_diarizer_destroy(diarizer);
+        subdat_diarizer_destroy(diarizer);
         return 1;
     }
 
@@ -748,37 +748,37 @@ int main(int argc, char **argv) {
     size_t num_words = 0;
     if (load_words_json(words_path, &words, &num_words) != 0) {
         free(pcm);
-        rtsubs_diarizer_destroy(diarizer);
+        subdat_diarizer_destroy(diarizer);
         return 1;
     }
 
-    rtsubs_diarizer_session *session = rtsubs_diarizer_session_create(
+    subdat_diarizer_session *session = subdat_diarizer_session_create(
         diarizer, heuristic_turns ? 6 : 0, 0.0f
     );
     if (!session) {
         free(pcm);
         for (size_t i = 0; i < num_words; ++i) free(words[i].text);
         free(words);
-        rtsubs_diarizer_destroy(diarizer);
+        subdat_diarizer_destroy(diarizer);
         return 1;
     }
 
-    rtsubs_word_span *spans = NULL;
+    subdat_word_span *spans = NULL;
     if (!heuristic_turns && num_words > 0) {
-        spans = (rtsubs_word_span *)calloc(num_words, sizeof(*spans));
+        spans = (subdat_word_span *)calloc(num_words, sizeof(*spans));
         if (!spans) {
-            rtsubs_diarizer_session_destroy(session);
+            subdat_diarizer_session_destroy(session);
             free(pcm);
             for (size_t i = 0; i < num_words; ++i) free(words[i].text);
             free(words);
-            rtsubs_diarizer_destroy(diarizer);
+            subdat_diarizer_destroy(diarizer);
             return 1;
         }
         for (size_t i = 0; i < num_words; ++i) {
             spans[i].start_sec = words[i].start;
             spans[i].end_sec = words[i].end;
             spans[i].flags = is_sentence_boundary(words[i].text)
-                                 ? RTSUBS_WORD_FLAG_SENTENCE_END
+                                 ? SUBDAT_WORD_FLAG_SENTENCE_END
                                  : 0;
             spans[i].speaker_id = 0;
         }
@@ -789,14 +789,14 @@ int main(int argc, char **argv) {
         run_baseline_heuristic(session, pcm, pcm_count, words, num_words);
     } else if (num_words > 0) {
         float sim = 0.0f;
-        if (rtsubs_diarizer_diarize_words(session, pcm, pcm_count, spans, num_words, 0, &sim) != 0) {
-            fprintf(stderr, "error: rtsubs_diarizer_diarize_words failed\n");
+        if (subdat_diarizer_diarize_words(session, pcm, pcm_count, spans, num_words, 0, &sim) != 0) {
+            fprintf(stderr, "error: subdat_diarizer_diarize_words failed\n");
             free(spans);
-            rtsubs_diarizer_session_destroy(session);
+            subdat_diarizer_session_destroy(session);
             free(pcm);
             for (size_t i = 0; i < num_words; ++i) free(words[i].text);
             free(words);
-            rtsubs_diarizer_destroy(diarizer);
+            subdat_diarizer_destroy(diarizer);
             return 1;
         }
         for (size_t i = 0; i < num_words; ++i) {
@@ -823,12 +823,12 @@ int main(int argc, char **argv) {
     printf("]}\n");
 
     free(spans);
-    rtsubs_diarizer_session_destroy(session);
+    subdat_diarizer_session_destroy(session);
     free(pcm);
     for (size_t i = 0; i < num_words; ++i) {
         free(words[i].text);
     }
     free(words);
-    rtsubs_diarizer_destroy(diarizer);
+    subdat_diarizer_destroy(diarizer);
     return 0;
 }

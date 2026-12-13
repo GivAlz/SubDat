@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark & fixture generator for RTSubs speaker diarization.
+"""Benchmark & fixture generator for SubDat speaker diarization.
 
 Generates deterministic 16 kHz mono float32 WAV + ground-truth word-timestamp JSON
 fixtures across 4 realistic scenarios using macOS `say` European voices + `afconvert`:
@@ -35,9 +35,9 @@ from pathlib import Path
 from typing import Any
 
 SAMPLE_RATE = 16000
-DEFAULT_MODELS_DIR = Path.home() / ".cache" / "rtsubs"
+DEFAULT_MODELS_DIR = Path.home() / ".cache" / "subdat"
 DEFAULT_FIXTURES_DIR = DEFAULT_MODELS_DIR / "bench_fixtures"
-FIXTURE_SPEC_VERSION = "rtsubs-diar-bench-v1"
+FIXTURE_SPEC_VERSION = "subdat-diar-bench-v1"
 
 NOVELTY_VOICES = {
     "Albert",
@@ -1111,7 +1111,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--models-dir",
         type=Path,
         default=DEFAULT_MODELS_DIR,
-        help="Directory holding ONNX diarization models (default: ~/.cache/rtsubs)",
+        help="Directory holding ONNX diarization models (default: ~/.cache/subdat)",
     )
     parser.add_argument(
         "--fixtures-dir",

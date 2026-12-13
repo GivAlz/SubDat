@@ -1,5 +1,5 @@
 /*
- * rtsubs_server.c — Real-time local subtitle WebSocket server powered by
+ * subdat_server.c — Real-time local subtitle WebSocket server powered by
  * antirez/cohere-asr.c (OpenBLAS CPU, CUDA, ROCm, or Metal).
  *
  * Zero external dependencies beyond libc, pthreads, and libcohere_asr*.a.
@@ -1036,7 +1036,7 @@ typedef struct {
     const char *backend;
     const char *variant;
     const char *variant_2b;
-    rtsubs_diarizer *diarizer;
+    subdat_diarizer *diarizer;
     const char *diarization_backend;
     int verbose;
 } shared_asr;
@@ -1044,7 +1044,7 @@ typedef struct {
 static shared_asr g_asr;
 
 static void shared_asr_cleanup(void) {
-    rtsubs_diarizer_destroy(g_asr.diarizer);
+    subdat_diarizer_destroy(g_asr.diarizer);
     g_asr.diarizer = NULL;
     if (g_asr.ctx_2b && g_asr.ctx_2b != g_asr.ctx) {
         cohere_free(g_asr.ctx_2b);
@@ -1087,14 +1087,14 @@ static bool asr_ensure_2b_loaded(bool is_preload) {
         return false;
     }
 
-    fprintf(stderr, "[rtsubs-server] %s Cohere 2B model from %s...\n",
+    fprintf(stderr, "[subdat-server] %s Cohere 2B model from %s...\n",
             is_preload ? "Preloading" : "Lazy-loading", g_asr.model_2b_dir);
     double t0 = now_ms();
     bool timed = true;
     cohere_ctx *ctx2b = cohere_load_timed(g_asr.model_2b_dir, g_asr.threads);
     if (!ctx2b) {
         fprintf(stderr,
-                "[rtsubs-server] cohere_load_timed unavailable for 2B; falling back to cohere_load\n");
+                "[subdat-server] cohere_load_timed unavailable for 2B; falling back to cohere_load\n");
         ctx2b = cohere_load(g_asr.model_2b_dir, g_asr.threads);
         timed = false;
     }
@@ -1104,14 +1104,14 @@ static bool asr_ensure_2b_loaded(bool is_preload) {
         g_asr.has_timed_2b = timed;
         g_asr.variant_2b = normalize_cohere_variant(ctx2b);
         g_asr.is_2b_loaded = 1;
-        fprintf(stderr, "[rtsubs-server] Cohere 2B ready (%s / %s) in %.0f ms\n",
+        fprintf(stderr, "[subdat-server] Cohere 2B ready (%s / %s) in %.0f ms\n",
                 g_asr.variant_2b, timed ? "timed" : "untimed", now_ms() - t0);
     } else {
         g_asr.load_2b_failed = 1;
         g_asr.has_2b_available = 0;
         g_asr.is_2b_loaded = 0;
         fprintf(stderr,
-                "[rtsubs-server] ERROR: Failed to load Cohere 2B from %s; falling back to %s\n",
+                "[subdat-server] ERROR: Failed to load Cohere 2B from %s; falling back to %s\n",
                 g_asr.model_2b_dir, g_asr.variant ? g_asr.variant : "nano");
     }
 
@@ -1192,7 +1192,7 @@ typedef struct {
     size_t committed_tail_len;
 
     /* Speaker diarization session */
-    rtsubs_diarizer_session *diarizer_session;
+    subdat_diarizer_session *diarizer_session;
     int last_speaker_id;
     int live_speaker_id;
     int pending_live_speaker_id;
@@ -1244,7 +1244,7 @@ static void session_init(ws_session *s, int fd) {
     wl_init(&s->prev_long_words);
     wl_init(&s->last_long_words);
     if (g_asr.diarizer) {
-        s->diarizer_session = rtsubs_diarizer_session_create(g_asr.diarizer, 0, 0.0f);
+        s->diarizer_session = subdat_diarizer_session_create(g_asr.diarizer, 0, 0.0f);
     }
     s->last_speaker_id = 0;
     session_sync_live_speaker(s);
@@ -1274,7 +1274,7 @@ static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline
         s->rms_count = 0;
         s->rms_idx = 0;
         session_clear_committed_tail(s);
-        rtsubs_diarizer_session_reset(s->diarizer_session);
+        subdat_diarizer_session_reset(s->diarizer_session);
         s->last_speaker_id = 0;
     }
     session_sync_live_speaker(s);
@@ -1286,7 +1286,7 @@ static void session_free(ws_session *s) {
     wl_free(&s->prev_long_words);
     wl_free(&s->last_long_words);
     session_clear_committed_tail(s);
-    rtsubs_diarizer_session_destroy(s->diarizer_session);
+    subdat_diarizer_session_destroy(s->diarizer_session);
     s->diarizer_session = NULL;
     free(s->last_emitted_sig);
     s->last_emitted_sig = NULL;
@@ -1901,7 +1901,7 @@ static int session_update_live_speaker(ws_session *s) {
 
     float sim = 0.0f;
     int prev_spk = s->live_speaker_id;
-    int predicted = rtsubs_diarizer_predict(s->diarizer_session, tail_ptr, tail_len,
+    int predicted = subdat_diarizer_predict(s->diarizer_session, tail_ptr, tail_len,
                                             s->live_speaker_id, &sim);
 
     if (predicted == s->live_speaker_id) {
@@ -1925,7 +1925,7 @@ static int session_update_live_speaker(ws_session *s) {
 
     if (g_asr.verbose && s->live_speaker_id != prev_spk) {
         fprintf(stderr,
-                "[rtsubs-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs\n",
+                "[subdat-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs\n",
                 s->utterance_id, prev_spk, s->live_speaker_id, (double)sim,
                 (double)s->audio_len / (double)SAMPLE_RATE);
     }
@@ -1933,7 +1933,7 @@ static int session_update_live_speaker(ws_session *s) {
     return s->live_speaker_id;
 }
 
-static void init_word_span(rtsubs_word_span *span, const timed_word *word,
+static void init_word_span(subdat_word_span *span, const timed_word *word,
                            double window_start_sec, double max_audio_sec, double rate,
                            int default_speaker_id) {
     double rel_start = (word->start - window_start_sec) / rate;
@@ -1945,7 +1945,7 @@ static void init_word_span(rtsubs_word_span *span, const timed_word *word,
 
     span->start_sec = rel_start;
     span->end_sec = rel_end;
-    span->flags = is_sentence_boundary(word->text) ? RTSUBS_WORD_FLAG_SENTENCE_END : 0;
+    span->flags = is_sentence_boundary(word->text) ? SUBDAT_WORD_FLAG_SENTENCE_END : 0;
     span->speaker_id = default_speaker_id;
 }
 
@@ -1995,7 +1995,7 @@ static int preserved_earlier_speaker(const ws_session *s, const timed_word *word
 }
 
 /* Read-only live sub-turn speaker prediction for non-sliding long passes:
- * Runs rtsubs_diarizer_diarize_words(..., read_only=1) on at most the trailing 10.0 s window
+ * Runs subdat_diarizer_diarize_words(..., read_only=1) on at most the trailing 10.0 s window
  * without mutating confirmed speaker clusters, preserving earlier speaker IDs before the slice. */
 static void session_predict_live_speakers(ws_session *s, word_list *words, const float *audio,
                                           size_t audio_len, double window_start_sec) {
@@ -2019,7 +2019,7 @@ static void session_predict_live_speakers(ws_session *s, word_list *words, const
         window_start_sec + ((double)tail_start / (double)SAMPLE_RATE) * rate;
     double tail_audio_sec = (double)tail_len / (double)SAMPLE_RATE;
 
-    rtsubs_word_span *spans = malloc(words->len * sizeof(*spans));
+    subdat_word_span *spans = malloc(words->len * sizeof(*spans));
     size_t *tail_indices = malloc(words->len * sizeof(*tail_indices));
     if (!spans || !tail_indices) {
         free(spans);
@@ -2046,7 +2046,7 @@ static void session_predict_live_speakers(ws_session *s, word_list *words, const
 
     float sim = 0.0f;
     if (num_tail > 0) {
-        int rc = rtsubs_diarizer_diarize_words(s->diarizer_session, audio + tail_start, tail_len,
+        int rc = subdat_diarizer_diarize_words(s->diarizer_session, audio + tail_start, tail_len,
                                                spans, num_tail, 1, &sim);
         if (rc == 0) {
             for (size_t k = 0; k < num_tail; k++) {
@@ -2065,14 +2065,14 @@ static void session_predict_live_speakers(ws_session *s, word_list *words, const
     s->last_live_diar_samples = audio_len;
     if (g_asr.verbose && s->live_speaker_id != prev_spk) {
         fprintf(stderr,
-                "[rtsubs-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs\n",
+                "[subdat-server] [live-diar] utt=%d spk=%d->%d sim=%.3f audio=%.2fs\n",
                 s->utterance_id, prev_spk, s->live_speaker_id, (double)sim,
                 (double)audio_len / (double)SAMPLE_RATE);
     }
 }
 
 /* Finalized-review-only speaker diarization:
- * Delegates timed words to rtsubs_diarizer_diarize_words(..., read_only=0) for hybrid
+ * Delegates timed words to subdat_diarizer_diarize_words(..., read_only=0) for hybrid
  * Pyannote Segmentation 3.0 + WeSpeaker clean-frame sub-turn clustering, stamps per-word
  * speaker_id, and updates s->last_speaker_id for subsequent live/fast words. */
 static void session_assign_speakers(ws_session *s, word_list *words, const float *audio,
@@ -2095,7 +2095,7 @@ static void session_assign_speakers(ws_session *s, word_list *words, const float
     if (rate < 0.25) rate = 0.25;
     double audio_sec = (double)audio_len / (double)SAMPLE_RATE;
 
-    rtsubs_word_span *spans = malloc(words->len * sizeof(*spans));
+    subdat_word_span *spans = malloc(words->len * sizeof(*spans));
     if (!spans) {
         stamp_words_speaker(words, s->last_speaker_id);
         return;
@@ -2107,7 +2107,7 @@ static void session_assign_speakers(ws_session *s, word_list *words, const float
     }
 
     float sim = 0.0f;
-    int rc = rtsubs_diarizer_diarize_words(s->diarizer_session, audio, audio_len,
+    int rc = subdat_diarizer_diarize_words(s->diarizer_session, audio, audio_len,
                                            spans, words->len, 0, &sim);
     if (rc == 0) {
         for (size_t i = 0; i < words->len; i++) {
@@ -2176,7 +2176,7 @@ static void session_log_verbose(const ws_session *s, const char *tag, const char
     }
 
     fprintf(stderr,
-            "[rtsubs-server] [%s] utt=%d model=%s lang=%s spk=%d sim=%s latency_ms=%.1f "
+            "[subdat-server] [%s] utt=%d model=%s lang=%s spk=%d sim=%s latency_ms=%.1f "
             "audio=%.2fs scriptFilter=%s text=\"%s\"\n",
             tag, s->utterance_id, model_tier ? model_tier : "nano", s->language, spk, sim_buf,
             latency_ms, audio_sec, sf_buf, preview.data ? preview.data : "");
@@ -3015,7 +3015,7 @@ static void session_handle_text(ws_session *s, const char *text) {
                     bool loaded_2b = false;
                     asr_snapshot_models(NULL, NULL, &loaded_2b);
                     fprintf(stderr,
-                            "[rtsubs-server] Quality mode switched to %s (2bLoaded=%s)\n",
+                            "[subdat-server] Quality mode switched to %s (2bLoaded=%s)\n",
                             quality_mode_name(s->quality_mode),
                             loaded_2b ? "true" : "false");
                 }
@@ -3059,14 +3059,14 @@ static void session_handle_text(ws_session *s, const char *text) {
         if (json_get_bool(text, "studioMode", &flag)) {
             s->studio_mode = flag ? 1 : 0;
             if (g_asr.verbose) {
-                fprintf(stderr, "[rtsubs-server] Studio mode %s (chunk=%.1fs)\n",
+                fprintf(stderr, "[subdat-server] Studio mode %s (chunk=%.1fs)\n",
                         s->studio_mode ? "enabled" : "disabled", s->studio_chunk_sec);
             }
         }
         if (json_get_bool(text, "drm", &flag)) {
             s->drm = flag ? 1 : 0;
             if (g_asr.verbose) {
-                fprintf(stderr, "[rtsubs-server] DRM log redaction %s\n",
+                fprintf(stderr, "[subdat-server] DRM log redaction %s\n",
                         s->drm ? "enabled" : "disabled");
             }
         }
@@ -3334,7 +3334,7 @@ static void *client_thread(void *arg) {
             return NULL;
         }
 
-        fprintf(stderr, "[rtsubs-server] Client connected\n");
+        fprintf(stderr, "[subdat-server] Client connected\n");
 
         ws_session session;
         session_init(&session, fd);
@@ -3432,7 +3432,7 @@ static void *client_thread(void *arg) {
 
         free(frag_buf);
         session_free(&session);
-        fprintf(stderr, "[rtsubs-server] Client disconnected\n");
+        fprintf(stderr, "[subdat-server] Client disconnected\n");
         close(fd);
         return NULL;
     }
@@ -3468,7 +3468,7 @@ static void *client_thread(void *arg) {
 
 static void print_usage(const char *prog) {
     printf(
-        "rtsubs-server: Real-time local subtitle WebSocket server powered by antirez/cohere-asr.c.\n\n"
+        "subdat-server: Real-time local subtitle WebSocket server powered by antirez/cohere-asr.c.\n\n"
         "Usage:\n"
         "  %s -d MODEL_DIR [--model-2b PATH] [--nano-only] [--preload-2b]\n"
         "     [--host 127.0.0.1] [--port 8765] [-t THREADS]\n"
@@ -3488,7 +3488,7 @@ static void print_usage(const char *prog) {
         "  --ort-lib PATH             Path to libonnxruntime shared library (default: auto-discover)\n"
         "  --no-segmentation          Disable Pyannote Segmentation 3.0 (embedding-only mode)\n"
         "  --no-diarization           Disable local speaker diarization\n"
-        "  -v, --verbose              Enable verbose ASR/diarizer/filter diagnostics (or RTSUBS_VERBOSE=1)\n",
+        "  -v, --verbose              Enable verbose ASR/diarizer/filter diagnostics (or SUBDAT_VERBOSE=1)\n",
         prog
     );
 }
@@ -3507,7 +3507,7 @@ int main(int argc, char **argv) {
     int port = 8765;
     int threads = 8;
 
-    const char *verbose_env = getenv("RTSUBS_VERBOSE");
+    const char *verbose_env = getenv("SUBDAT_VERBOSE");
     if (verbose_env && (strcmp(verbose_env, "1") == 0 ||
                         strcasecmp(verbose_env, "true") == 0 ||
                         strcasecmp(verbose_env, "yes") == 0)) {
@@ -3558,19 +3558,19 @@ int main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "[rtsubs-server] Loading cohere-asr.c (%s) model from %s...\n", cohere_backend(), model_dir);
+    fprintf(stderr, "[subdat-server] Loading cohere-asr.c (%s) model from %s...\n", cohere_backend(), model_dir);
     double t0 = now_ms();
     g_asr.ctx = cohere_load_timed(model_dir, threads);
     if (g_asr.ctx) {
         g_asr.has_timed = true;
     } else {
         fprintf(stderr,
-                "[rtsubs-server] cohere_load_timed unavailable; falling back to cohere_load (untimed)\n");
+                "[subdat-server] cohere_load_timed unavailable; falling back to cohere_load (untimed)\n");
         g_asr.ctx = cohere_load(model_dir, threads);
         g_asr.has_timed = false;
     }
     if (!g_asr.ctx) {
-        fprintf(stderr, "[rtsubs-server] ERROR: Failed to load model from %s\n", model_dir);
+        fprintf(stderr, "[subdat-server] ERROR: Failed to load model from %s\n", model_dir);
         return 1;
     }
     pthread_mutex_init(&g_asr.mu, NULL);
@@ -3596,7 +3596,7 @@ int main(int argc, char **argv) {
                 resolved_2b = model_2b_arg;
             } else {
                 fprintf(stderr,
-                        "[rtsubs-server] WARNING: --model-2b path has no config.json: %s\n",
+                        "[subdat-server] WARNING: --model-2b path has no config.json: %s\n",
                         model_2b_arg);
             }
         } else {
@@ -3629,22 +3629,22 @@ int main(int argc, char **argv) {
                 asr_ensure_2b_loaded(true);
             } else {
                 fprintf(stderr,
-                        "[rtsubs-server] Cohere 2B model available at %s (lazy-load on hybrid/2b)\n",
+                        "[subdat-server] Cohere 2B model available at %s (lazy-load on hybrid/2b)\n",
                         g_asr.model_2b_dir);
             }
         }
     }
 
     if (!disable_diarization) {
-        rtsubs_diarizer_config dcfg;
+        subdat_diarizer_config dcfg;
         memset(&dcfg, 0, sizeof(dcfg));
         dcfg.embedding_model_path = diarizer_model;
         dcfg.seg_model_path = diarizer_seg_model;
         dcfg.ort_lib_path = ort_lib;
         dcfg.disable_segmentation = disable_segmentation ? 1 : 0;
-        g_asr.diarizer = rtsubs_diarizer_create_ex(&dcfg);
+        g_asr.diarizer = subdat_diarizer_create_ex(&dcfg);
         g_asr.diarization_backend =
-            g_asr.diarizer ? rtsubs_diarizer_backend(g_asr.diarizer) : "disabled";
+            g_asr.diarizer ? subdat_diarizer_backend(g_asr.diarizer) : "disabled";
     } else {
         g_asr.diarizer = NULL;
         g_asr.diarization_backend = "disabled";
@@ -3656,7 +3656,7 @@ int main(int argc, char **argv) {
     else if (g_asr.nano_only) status_2b = "disabled";
 
     fprintf(stderr,
-            "[rtsubs-server] Ready (%s / %s / %s / 2b: %s / diarization: %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
+            "[subdat-server] Ready (%s / %s / %s / 2b: %s / diarization: %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
             g_asr.backend, g_asr.variant, g_asr.has_timed ? "timed" : "untimed",
             status_2b, g_asr.diarization_backend,
             now_ms() - t0, host, port, host, port);
@@ -3678,7 +3678,7 @@ int main(int argc, char **argv) {
     if (strcmp(host, "0.0.0.0") == 0) {
         addr.sin_addr.s_addr = INADDR_ANY;
     } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        fprintf(stderr, "[rtsubs-server] Invalid IPv4 host: %s\n", host);
+        fprintf(stderr, "[subdat-server] Invalid IPv4 host: %s\n", host);
         close(listen_fd);
         shared_asr_cleanup();
         return 1;

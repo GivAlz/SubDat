@@ -81,7 +81,7 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && -z "${BACKEND}" ]]; then
   echo "==> Building vendor/cohere-asr.c libcohere_asr_metal.a..."
   make -C "${COHERE_ASR_DIR}" -j4 libcohere_asr_metal.a
 
-  echo "==> Building rtsubs-mac (release)..."
+  echo "==> Building subdat-mac (release)..."
   (cd "${ROOT_DIR}/server/mac" && swift build -c release)
 
   CACHE_DIR="${COHERE_METAL_DIR_OVERRIDE:-${HOME}/.cache/cohere-metal/nano}"
@@ -119,7 +119,7 @@ else
     fi
   fi
 
-  echo "==> Building rtsubs-server with cohere-asr.c backend: ${BACKEND}"
+  echo "==> Building subdat-server with cohere-asr.c backend: ${BACKEND}"
   JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
   make -C "${ROOT_DIR}/server/other" -j "${JOBS}" "${BACKEND}"
 
@@ -162,4 +162,4 @@ echo ""
 echo "Done! Next steps:"
 echo "  1. In Chrome, open chrome://extensions, enable Developer mode, click 'Load unpacked', and select:"
 echo "     ${ROOT_DIR}/extension"
-echo "  2. Open the RTSubs popup: the server starts automatically (or run ./start-server.sh yourself)."
+echo "  2. Open the SubDat popup: the server starts automatically (or run ./start-server.sh yourself)."

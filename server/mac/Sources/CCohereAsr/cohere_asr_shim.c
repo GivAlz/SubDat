@@ -5,7 +5,7 @@
 #include <string.h>
 
 typedef struct {
-    rtsubs_c_word *words;
+    subdat_c_word *words;
     size_t count;
     size_t capacity;
     int oom;
@@ -26,7 +26,7 @@ static void on_word(const char *word, double start, double end, void *userdata) 
 
     if (c->count == c->capacity) {
         size_t new_cap = c->capacity ? c->capacity * 2 : 32;
-        rtsubs_c_word *grown = (rtsubs_c_word *)realloc(c->words, new_cap * sizeof(rtsubs_c_word));
+        subdat_c_word *grown = (subdat_c_word *)realloc(c->words, new_cap * sizeof(subdat_c_word));
         if (!grown) {
             c->oom = 1;
             return;
@@ -58,14 +58,14 @@ static void collector_free(word_collector *c) {
     c->capacity = 0;
 }
 
-int rtsubs_cohere_transcribe(
+int subdat_cohere_transcribe(
     cohere_ctx *ctx,
     const float *pcm,
     size_t count,
     const char *language,
     int clean,
     int want_words,
-    rtsubs_c_result *out
+    subdat_c_result *out
 ) {
     if (!out) return 0;
     out->text = NULL;
@@ -97,7 +97,7 @@ int rtsubs_cohere_transcribe(
     return 1;
 }
 
-void rtsubs_cohere_result_free(rtsubs_c_result *res) {
+void subdat_cohere_result_free(subdat_c_result *res) {
     if (!res) return;
     free(res->text);
     if (res->words) {

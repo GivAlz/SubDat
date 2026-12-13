@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Chrome native messaging host (com.rtsubs.server).
+# Chrome native messaging host (com.subdat.server).
 # Chrome runs this on chrome.runtime.connectNative(); it starts the ASR server
 # and stops it when Chrome closes the port (idle timeout, extension reload, browser quit).
 # Never write to stdout: Chrome parses it as native messages.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}" || exit 1   # diarizer auto-discovers onnxruntime relative to the repo root
-LOG="${TMPDIR:-/tmp}/rtsubs-server.log"
+LOG="${TMPDIR:-/tmp}/subdat-server.log"
 
 exec 3<&0 </dev/null   # keep Chrome's pipe on fd 3; children must not consume it
 

@@ -6,10 +6,10 @@ server/common/.swiftpm/
 server/mac/.build/
 server/mac/.swiftpm/
 server/other/build/
-server/other/rtsubs-server
-server/other/rtsubs-server-cuda
-server/other/rtsubs-server-rocm
-server/other/rtsubs-server-metal
+server/other/subdat-server
+server/other/subdat-server-cuda
+server/other/subdat-server-rocm
+server/other/subdat-server-metal
 .DS_Store
 *.pyc
 __pycache__/

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download RTSubs neural speaker diarization models into ~/.cache/rtsubs.
+"""Download SubDat neural speaker diarization models into ~/.cache/subdat.
 
 Default bundle (~32.5 MB total):
   1. Pyannote Segmentation 3.0:                 pyannote_segmentation_3_0.onnx
@@ -21,7 +21,7 @@ import tarfile
 import urllib.request
 from pathlib import Path, PurePosixPath
 
-DEFAULT_DIR = Path.home() / ".cache" / "rtsubs"
+DEFAULT_DIR = Path.home() / ".cache" / "subdat"
 
 SEGMENTATION_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
@@ -62,7 +62,7 @@ def _format_size(num_bytes: int) -> str:
 
 
 def _download_file(url: str, dest_path: Path, label: str) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "rtsubs-downloader/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "subdat-downloader/1.0"})
     is_tty = sys.stdout.isatty()
     downloaded = 0
     chunk_size = 64 * 1024
@@ -202,13 +202,13 @@ def ensure_tar_bz2_onnx(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Download RTSubs neural speaker diarization ONNX models"
+        description="Download SubDat neural speaker diarization ONNX models"
     )
     parser.add_argument(
         "--dir",
         type=Path,
         default=DEFAULT_DIR,
-        help="Destination directory for the diarization bundle (default: ~/.cache/rtsubs)",
+        help="Destination directory for the diarization bundle (default: ~/.cache/subdat)",
     )
     parser.add_argument(
         "--out",

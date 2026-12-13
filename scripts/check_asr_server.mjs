@@ -1,5 +1,5 @@
 // End-to-end checks (macOS) against a running ASR server, never the user's on 8765, e.g.:
-//   server/mac/.build/release/rtsubs-mac --port 18765 --nano-only --no-diarization
+//   server/mac/.build/release/subdat-mac --port 18765 --nano-only --no-diarization
 // Run: node scripts/check_asr_server.mjs [port=18765]
 //  1. A word repeated across a pause is not stripped ("...say no?" / "No, I said maybe."
 //     used to lose the second "No": the new window was stripped against the last final).
@@ -15,7 +15,7 @@ const port = process.argv[2] || '18765';
 const norm = (s) => s.toLowerCase().replace(/[^a-z ]/g, ' ').split(/\s+/).filter(Boolean);
 
 function speak(text) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtsubs-check-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-check-'));
   execFileSync('say', ['-r', '175', '-o', path.join(dir, 'a.aiff'), text]);
   execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', path.join(dir, 'a.aiff'), path.join(dir, 'a.wav')]);
   const wav = fs.readFileSync(path.join(dir, 'a.wav'));

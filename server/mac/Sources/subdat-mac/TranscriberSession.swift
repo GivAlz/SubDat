@@ -1,5 +1,5 @@
 import CohereMetal
-import CRtsubsDiarizer
+import CSubdatDiarizer
 import Foundation
 
 enum QualityMode: String {
@@ -306,7 +306,7 @@ final class TranscriberSession {
         self.verbose = verbose
         self.onQualityModeChange = onQualityModeChange
         if let diarizer {
-            self.diarizerSession = rtsubs_diarizer_session_create(diarizer, 0, 0)
+            self.diarizerSession = subdat_diarizer_session_create(diarizer, 0, 0)
         } else {
             self.diarizerSession = nil
         }
@@ -315,7 +315,7 @@ final class TranscriberSession {
 
     deinit {
         if let ds = diarizerSession {
-            rtsubs_diarizer_session_destroy(ds)
+            subdat_diarizer_session_destroy(ds)
             diarizerSession = nil
         }
     }
@@ -367,7 +367,7 @@ final class TranscriberSession {
             self.warmTimer = nil
             self.longBuffer.removeAll(keepingCapacity: false)
             if let ds = self.diarizerSession {
-                rtsubs_diarizer_session_destroy(ds)
+                subdat_diarizer_session_destroy(ds)
                 self.diarizerSession = nil
             }
         }
@@ -424,12 +424,12 @@ final class TranscriberSession {
                 if let drm = obj["drm"] as? Bool {
                     self.config.drm = drm
                     if self.verbose {
-                        stderrPrint("[rtsubs-mac] DRM log redaction \(drm ? "enabled" : "disabled")")
+                        stderrPrint("[subdat-mac] DRM log redaction \(drm ? "enabled" : "disabled")")
                     }
                 } else if let drmNum = obj["drm"] as? NSNumber {
                     self.config.drm = drmNum.boolValue
                     if self.verbose {
-                        stderrPrint("[rtsubs-mac] DRM log redaction \(self.config.drm ? "enabled" : "disabled")")
+                        stderrPrint("[subdat-mac] DRM log redaction \(self.config.drm ? "enabled" : "disabled")")
                     }
                 }
                 if let qmStr = obj["qualityMode"] as? String,
@@ -775,7 +775,7 @@ final class TranscriberSession {
                 }
                 return ("", [], res2B.wallMs, "2b")
             } else if verbose {
-                stderrPrint("[rtsubs-mac] WARNING: Cohere 2B transcription failed; falling back to Nano")
+                stderrPrint("[subdat-mac] WARNING: Cohere 2B transcription failed; falling back to Nano")
             }
         }
 
@@ -831,7 +831,7 @@ final class TranscriberSession {
             let wasFiltered = filteredWords.map(\.text) != rawWords.map(\.text)
             if filteredWords.isEmpty {
                 if verbose {
-                    stderrPrint(String(format: "[rtsubs-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                    stderrPrint(String(format: "[subdat-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                        passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, redactedLogText(text)))
                 }
                 return
@@ -875,7 +875,7 @@ final class TranscriberSession {
                         if filtered2B.isEmpty {
                             if verbose && !rawText2B.isEmpty {
                                 let sliceAudioSec = Double(committedSlice.count) / Double(Self.sampleRate)
-                                stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                                stderrPrint(String(format: "[subdat-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                                    commitTier, wallMs2B, sliceAudioSec, smoothedNoiseFloor, redactedLogText(rawText2B)))
                             }
                         } else {
@@ -974,7 +974,7 @@ final class TranscriberSession {
                     if headFiltered.isEmpty {
                         if verbose && !headText.isEmpty {
                             let headAudioSec = Double(headSlice.count) / Double(Self.sampleRate)
-                            stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                            stderrPrint(String(format: "[subdat-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                                headModelTier, headMs, headAudioSec, smoothedNoiseFloor, redactedLogText(headText)))
                         }
                     } else {
@@ -1028,7 +1028,7 @@ final class TranscriberSession {
                 let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
                 let filteredTag = wasFiltered ? " [filtered]" : ""
                 let preview = config.drm ? "[redacted:drm]" : words.map(\.text).joined(separator: sep)
-                stderrPrint(String(format: "[rtsubs-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
+                stderrPrint(String(format: "[subdat-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
                                    passModelTier, wallMs, longAudioSec, smoothedNoiseFloor, filteredTag, preview))
             }
 
@@ -1096,7 +1096,7 @@ final class TranscriberSession {
             let wasFiltered = tailTokens != rawTailTokens
             if tailTokens.isEmpty {
                 if verbose {
-                    stderrPrint(String(format: "[rtsubs-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                    stderrPrint(String(format: "[subdat-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                        modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, redactedLogText(trimmed)))
                 }
                 return
@@ -1106,7 +1106,7 @@ final class TranscriberSession {
                 let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
                 let filteredTag = wasFiltered ? " [filtered]" : ""
                 let preview = config.drm ? "[redacted:drm]" : tailTokens.joined(separator: sep)
-                stderrPrint(String(format: "[rtsubs-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
+                stderrPrint(String(format: "[subdat-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
                                    modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, preview))
             }
 
@@ -1186,7 +1186,7 @@ final class TranscriberSession {
             let wasFiltered = filteredWords.map(\.text) != rawWords.map(\.text)
             if filteredWords.isEmpty {
                 if verbose && !rawText.isEmpty {
-                    stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                    stderrPrint(String(format: "[subdat-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                        modelTier, wallMs, longAudioSec, smoothedNoiseFloor, redactedLogText(rawText)))
                 }
                 let splitIdx = findQuietestSplit(in: longBuffer)
@@ -1276,7 +1276,7 @@ final class TranscriberSession {
             if headFiltered.isEmpty {
                 if verbose && !headText.isEmpty {
                     let headAudioSec = Double(headSlice.count) / Double(Self.sampleRate)
-                    stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                    stderrPrint(String(format: "[subdat-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                        headModelTier, headMs, headAudioSec, smoothedNoiseFloor, redactedLogText(headText)))
                 }
             } else {
@@ -1344,7 +1344,7 @@ final class TranscriberSession {
             if filteredWords.isEmpty {
                 if verbose && !rawText.isEmpty {
                     let sliceAudioSec = Double(slice.count) / Double(Self.sampleRate)
-                    stderrPrint(String(format: "[rtsubs-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
+                    stderrPrint(String(format: "[subdat-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                        modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, redactedLogText(rawText)))
                 }
             } else {
@@ -1401,7 +1401,7 @@ final class TranscriberSession {
         let s0 = words.first?.start ?? fallbackStartSec
         let s1 = words.last?.end ?? s0
         let filteredTag = filtered ? " [filtered]" : ""
-        stderrPrint(String(format: "[rtsubs-mac] [final] [%@] spk=%d sim=%@ %.1fms %.1fs->%.1fs%@ text=\"%@\"",
+        stderrPrint(String(format: "[subdat-mac] [final] [%@] spk=%d sim=%@ %.1fms %.1fs->%.1fs%@ text=\"%@\"",
                            modelTier, spk, simStr, wallMs, s0, s1, filteredTag, fullText))
     }
 
@@ -1437,11 +1437,11 @@ final class TranscriberSession {
         maxAudioSec: Double,
         rate: Double,
         defaultSpeakerId: Int
-    ) -> rtsubs_word_span {
+    ) -> subdat_word_span {
         let relStart = max(0.0, min(maxAudioSec, (word.start - windowStartSec) / rate))
         let relEnd = max(relStart, min(maxAudioSec, (word.end - windowStartSec) / rate))
-        let flags = endsSentence(word.text) ? Int32(RTSUBS_WORD_FLAG_SENTENCE_END) : 0
-        return rtsubs_word_span(
+        let flags = endsSentence(word.text) ? Int32(SUBDAT_WORD_FLAG_SENTENCE_END) : 0
+        return subdat_word_span(
             start_sec: relStart,
             end_sec: relEnd,
             flags: flags,
@@ -1489,7 +1489,7 @@ final class TranscriberSession {
         var sim: Float = 0
         let predicted = audio.withUnsafeBufferPointer { buf -> Int in
             guard let base = buf.baseAddress else { return liveSpeakerId }
-            return Int(rtsubs_diarizer_predict(ds, base.advanced(by: startIdx), len, Int32(liveSpeakerId), &sim))
+            return Int(subdat_diarizer_predict(ds, base.advanced(by: startIdx), len, Int32(liveSpeakerId), &sim))
         }
 
         let oldSpeakerId = liveSpeakerId
@@ -1513,7 +1513,7 @@ final class TranscriberSession {
         }
 
         if verbose && liveSpeakerId != oldSpeakerId {
-            stderrPrint(String(format: "[rtsubs-mac] [live-diar] spk=%d->%d sim=%.2f audio=%.1fs",
+            stderrPrint(String(format: "[subdat-mac] [live-diar] spk=%d->%d sim=%.2f audio=%.1fs",
                                oldSpeakerId, liveSpeakerId, sim, Double(audio.count) / Double(Self.sampleRate)))
         }
         return liveSpeakerId
@@ -1535,7 +1535,7 @@ final class TranscriberSession {
         var stamped: [TimedWord] = []
         stamped.reserveCapacity(words.count)
         var tailIndices: [Int] = []
-        var tailSpans: [rtsubs_word_span] = []
+        var tailSpans: [subdat_word_span] = []
         tailIndices.reserveCapacity(words.count)
         tailSpans.reserveCapacity(words.count)
 
@@ -1565,7 +1565,7 @@ final class TranscriberSession {
                     guard let base = audioBuf.baseAddress, let spanBase = spanBuf.baseAddress else {
                         return Int32(-1)
                     }
-                    return rtsubs_diarizer_diarize_words(
+                    return subdat_diarizer_diarize_words(
                         ds,
                         base.advanced(by: tailStart),
                         tailCount,
@@ -1595,7 +1595,7 @@ final class TranscriberSession {
         pendingLiveSpeakerVotes = 0
         lastLiveDiarSampleCount = audio.count
         if verbose && liveSpeakerId != oldLive {
-            stderrPrint(String(format: "[rtsubs-mac] [live-diar] spk=%d->%d sim=%.2f audio=%.1fs",
+            stderrPrint(String(format: "[subdat-mac] [live-diar] spk=%d->%d sim=%.2f audio=%.1fs",
                                oldLive, liveSpeakerId, outSim, Double(audio.count) / Double(Self.sampleRate)))
         }
         return stamped
@@ -1624,7 +1624,7 @@ final class TranscriberSession {
                 guard let base = audioBuf.baseAddress, let spanBase = spanBuf.baseAddress else {
                     return Int32(-1)
                 }
-                return rtsubs_diarizer_diarize_words(
+                return subdat_diarizer_diarize_words(
                     ds,
                     base,
                     audio.count,
@@ -1981,7 +1981,7 @@ final class TranscriberSession {
             isMuted = false
             lastSpeakerId = 0
             if let ds = diarizerSession {
-                rtsubs_diarizer_session_reset(ds)
+                subdat_diarizer_session_reset(ds)
             }
             resetAdaptiveVad()
         }
