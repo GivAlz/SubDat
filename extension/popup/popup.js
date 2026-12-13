@@ -730,8 +730,7 @@ async function ensureServer(serverUrl) {
   return checkServerHealth(serverUrl);
 }
 
-// Optional buttons: hidden unless the user enabled their group in Options.
-// Missing groups fall back to BUTTON_DEFAULTS: all off except lookahead, the only way to start on
+// Optional groups (lookahead, cachePlay); missing ones fall back to BUTTON_DEFAULTS: lookahead on, the only way to start on
 // DRM sites other than Netflix. Contextual applicability wins; the user preference only narrows it.
 const BUTTON_DEFAULTS = { lookahead: true };
 const buttonGroupOn = (group) => currentState.settings?.visibleButtons?.[group] ?? BUTTON_DEFAULTS[group] ?? false;
@@ -903,19 +902,16 @@ function renderSession() {
   }
 
   // Block subtitle export (SRT/TXT download and clipboard copy) on DRM-protected websites
-  setVisible(els.downloadSrtBtn, 'export', !drmContext);
+  els.downloadSrtBtn.hidden = drmContext;
   els.downloadSrtBtn.disabled = drmContext;
-  setVisible(els.downloadBtn, 'export', !drmContext);
+  els.downloadBtn.hidden = drmContext;
   els.downloadBtn.disabled = drmContext;
-  setVisible(els.copyBtn, 'export', !drmContext);
-  setVisible(els.importSrtBtn, 'manage', true);
-  setVisible(els.clearBtn, 'manage', true);
-  setVisible(els.recheckBtn, 'recheck', true);
+  els.copyBtn.hidden = drmContext;
   els.copyBtn.disabled = drmContext;
   els.drmExportNote.hidden = !drmContext;
 
   const canClearCache = Boolean(displayMediaKey && displayCueCount > 0);
-  setVisible(els.clearCacheBtn, 'manage', canClearCache);
+  els.clearCacheBtn.hidden = !canClearCache;
   els.clearCacheBtn.disabled = !canClearCache;
 
   if (isCapturing) {
