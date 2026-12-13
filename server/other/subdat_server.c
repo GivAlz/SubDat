@@ -2703,7 +2703,7 @@ static void session_run_fast_tail(ws_session *s) {
 }
 
 static size_t choose_studio_commit_count(const word_list *words, double start_sec,
-                                         double end_sec, double rate) {
+                                         double end_sec, double rate, bool short_tail) {
     if (!words || words->len == 0) return 0;
     double min_cut_sec = start_sec + 1.0 * rate;
     double max_cut_sec = end_sec - 1.5 * rate;
@@ -2721,8 +2721,10 @@ static size_t choose_studio_commit_count(const word_list *words, double start_se
     }
 
     /* 1b. Else the latest sentence boundary leaving any tail >= 1.5 s: a mid-sentence cut
-     * leaves a lone fragment that recognizes badly (e.g. "...un po' di" | "più" -> "Ciao!") */
-    for (size_t i = words->len; i-- > 0;) {
+     * leaves a lone fragment that recognizes badly (e.g. "...un po' di" | "più" -> "Ciao!")
+     * (short_tail: the fragment is continued by the next top-up, and a long tail would
+     * still be uncommitted when playback reaches it) */
+    for (size_t i = words->len; !short_tail && i-- > 0;) {
         double w_end = words->items[i].end;
         if (w_end <= max_cut_sec && w_end >= min_cut_sec && is_sentence_boundary(words->items[i].text)) {
             return i + 1;
@@ -2774,7 +2776,8 @@ static void session_slide_studio_tail(ws_session *s, size_t cut_offset, double r
     session_sync_live_speaker(s);
 }
 
-static void session_commit_studio_chunk(ws_session *s) {
+/* short_tail: never leave more than ~3 s uncommitted (no fallback to an earlier sentence end). */
+static void session_commit_studio_chunk(ws_session *s, bool short_tail) {
     double start_sec = s->window_start_sec;
     double rate = s->media_playback_rate > 0.0 ? s->media_playback_rate : 1.0;
     double audio_sec = (double)s->audio_len / (double)SAMPLE_RATE;
@@ -2833,7 +2836,7 @@ static void session_commit_studio_chunk(ws_session *s) {
         return;
     }
 
-    size_t commit_count = choose_studio_commit_count(&words, start_sec, end_sec, rate);
+    size_t commit_count = choose_studio_commit_count(&words, start_sec, end_sec, rate, short_tail);
     if (commit_count > 0 && s->audio_len > 2 * SAMPLE_RATE) {
         word_list committed;
         wl_init(&committed);
@@ -2871,7 +2874,10 @@ static void session_commit_studio_chunk(ws_session *s) {
                                 committed.items[committed.len - 1].speaker_id,
                                 has_sim, spk_sim, wall_ms, commit_audio_sec, &sf_stats,
                                 &committed);
-            session_remember_committed_tail(s, &committed);
+            /* Cut at the committed words' end, so the tail shares no audio with them:
+             * stripping its first words against them only deletes real repeats at the
+             * sentence ends cuts prefer ("...for a change." / "Change is good" lost "Change"). */
+            session_clear_committed_tail(s);
 
             session_slide_studio_tail(s, cut_offset, rate);
 
@@ -3080,6 +3086,12 @@ static void session_handle_text(ws_session *s, const char *text) {
         }
     } else if (strcmp(type, "mediaSync") == 0 && json_get_double(text, "playheadSec", &s->playhead_sec)) {
         s->has_playhead = true; /* buffer mode: playback position only, no timeline change */
+        /* The chunk target shrinks as playback nears the received audio, but between the
+         * player's top-ups no audio arrives to re-check it: check on each playhead (~1 Hz). */
+        if (s->studio_mode && !s->asr_muted &&
+            s->audio_len >= (size_t)(session_studio_target_sec(s) * SAMPLE_RATE)) {
+            session_commit_studio_chunk(s, false);
+        }
     } else if (strcmp(type, "mediaSync") == 0) {
         double cur_time = 0.0;
         double rate = 1.0;
@@ -3131,7 +3143,15 @@ static void session_handle_text(ws_session *s, const char *text) {
         s->has_playhead = false;
         session_reset_window(s, s->audio_len > 0, true);
     } else if (strcmp(type, "flush") == 0) {
-        if (!s->asr_muted && s->audio_len >= SAMPLE_RATE / 4) {
+        bool keep_tail = false;
+        if (json_get_bool(text, "keepTail", &keep_tail) && keep_tail) {
+            /* Buffer mode, the player paused appending: commit up to a word boundary and keep
+             * the last 1.5-3 s open, so the next contiguous top-up continues the window instead
+             * of starting mid-word. A short window is simply kept. */
+            if (!s->asr_muted && s->audio_len >= 4 * SAMPLE_RATE) {
+                session_commit_studio_chunk(s, true);
+            }
+        } else if (!s->asr_muted && s->audio_len >= SAMPLE_RATE / 4) {
             session_commit_pause(s, false);
         } else {
             session_reset_window(s, false, false);
@@ -3209,7 +3229,7 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     if (s->studio_mode) {
         size_t studio_chunk_samples = (size_t)(session_studio_target_sec(s) * SAMPLE_RATE);
         if (s->audio_len >= studio_chunk_samples) {
-            session_commit_studio_chunk(s);
+            session_commit_studio_chunk(s, false);
         }
         return;
     }

@@ -1,6 +1,7 @@
 // Self-check for MSE segment streaming in extension/offscreen/offscreen.js:
 // contiguous segments must reach the server as one stream (one seek, one flush),
-// not as isolated seek+flush windows that cut words at every segment boundary.
+// not as isolated seek+flush windows that cut words at every segment boundary,
+// and a quiet gap between top-ups must not cut the window either.
 // Run: node scripts/test_mse_stream.mjs
 import vm from 'node:vm';
 import fs from 'node:fs';
@@ -24,7 +25,7 @@ class FakeWebSocket {
     }
     const msg = JSON.parse(data);
     if (msg.type === 'config') return;
-    sent.push(msg.type === 'flush' ? 'flush' : msg.playheadSec !== undefined ? `playhead@${msg.playheadSec}` : `${msg.type}@${msg.currentTime}`);
+    sent.push(msg.type === 'flush' ? (msg.keepTail ? 'flush-keep' : 'flush') : msg.playheadSec !== undefined ? `playhead@${msg.playheadSec}` : `${msg.type}@${msg.currentTime}`);
     if (msg.type === 'flush') setTimeout(() => this.onmessage?.({ data: '{"type":"flushed"}' }), 0);
   }
   close() {}
@@ -83,13 +84,24 @@ await call({ type: 'OFFSCREEN_MEDIA_SYNC', currentTime: 31.5, paused: false, pla
 assert.equal(sent.at(-1), 'playhead@31.5');
 
 // Far ahead of playback (a delayed live stream topped up in bursts): a quiet gap between appends
-// must not commit a short chunk; the run is committed once playback gets near it.
+// must not commit a short chunk; once playback gets near, all but the run's last words are
+// committed, and the next top-up continues those in the same window (no seek, no cut word).
 await segment(80, 2);
 await segment(82, 2);
 await tick(4100);
-assert.notEqual(sent.at(-1), 'flush', '50 s ahead of the playhead: keep the window open');
+assert.equal(sent.at(-1), 'pcm', '50 s ahead of the playhead: keep the window open');
 await call({ type: 'OFFSCREEN_MEDIA_SYNC', currentTime: 60, paused: false, playbackRate: 1 });
 await tick(1100);
-assert.equal(sent.at(-1), 'flush', 'playback 24 s from the end of the run: commit it');
+assert.equal(sent.at(-1), 'flush-keep', 'playback 24 s from the end of the run: commit its head');
+await segment(84, 2);
+assert.deepEqual(sent.slice(-2), ['mediaSync@84', 'pcm'], 'the next top-up continues the window');
+await tick(4100);
+assert.equal(sent.at(-1), 'flush-keep');
+assert.deepEqual(done(), [10, 12, 14.04, 30, 80], 'segments in the open tail (last 3 s) are not covered yet');
+// Playback about to reach the open tail: commit it.
+await call({ type: 'OFFSCREEN_MEDIA_SYNC', currentTime: 81, paused: false, playbackRate: 1 });
+await tick(1100);
+assert.equal(sent.at(-1), 'flush');
+assert.deepEqual(done(), [10, 12, 14.04, 30, 80, 82, 84]);
 
 console.log('MSE-STREAM-OK');
