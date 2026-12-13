@@ -3,9 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test --test-concurrency=1 --test-timeout=180000"
+    "test": "node --test --test-concurrency=1 --test-timeout=600000"
   },
   "devDependencies": {
-    "puppeteer": "^24.0.0"
+    "puppeteer": "^24.0.0",
+    "ws": "^8.23.2"
   }
 }

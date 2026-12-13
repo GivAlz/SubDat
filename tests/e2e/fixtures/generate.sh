@@ -14,3 +14,13 @@ ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=12" \
   -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_type fmp4 \
   -hls_fmp4_init_filename init.mp4 -hls_segment_filename "audio/seg%d.m4s" audio/index.m3u8
 du -sh video audio
+# Beeps: silence with 0.4 s tones at 3.0 / 7.5 / 12.5 / 18.5 s, each a distinct pitch
+# (500 / 900 / 1300 / 1700 Hz) so a fake ASR server can tell which beep it heard from the
+# audio alone. Audio-only fMP4, 2 s segments (subtitle-timing.test.mjs).
+rm -rf beeps && mkdir beeps
+B='between(t,3,3.4)*500+between(t,7.5,7.9)*900+between(t,12.5,12.9)*1300+between(t,18.5,18.9)*1700'
+ffmpeg -loglevel error -f lavfi -i "aevalsrc='0.5*sin(2*PI*t*($B))':s=44100:d=22" \
+  -c:a aac -b:a 48k -ac 1 -ar 44100 -vn \
+  -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_type fmp4 \
+  -hls_fmp4_init_filename init.mp4 -hls_segment_filename "beeps/seg%d.m4s" beeps/index.m3u8
+du -sh beeps
