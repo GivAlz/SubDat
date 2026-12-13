@@ -1907,6 +1907,11 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     await chrome.storage.local.set({ settings: DEFAULT_SETTINGS });
     chrome.tabs.create({ url: chrome.runtime.getURL('welcome/welcome.html') }).catch(() => {});
   }
+  // An extension reload/update kills the offscreen document mid-download.
+  const { browserModel } = await chrome.storage.local.get('browserModel');
+  if (browserModel?.state === 'downloading') {
+    await chrome.storage.local.set({ browserModel: { ...browserModel, state: 'error', error: 'Download interrupted, retry.' } });
+  }
   await chrome.storage.session.set(DEFAULT_SESSION);
   try {
     await purgeDrmRecordsFromIndexedDb();
