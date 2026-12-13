@@ -17,7 +17,6 @@ export const IMPORT_COVERED_GAP_SEC = 15;
 export const CUE_PAD_START_SEC = 0.15;
 export const CUE_PAD_END_SEC = 0.35;
 export const OVERLAP_RATIO_THRESHOLD = 0.5;
-export const START_DIFF_THRESHOLD_SEC = 0.45;
 
 const DRM_MEDIA_KEY_PREFIXES = ['netflix:', 'disneyplus:', 'primevideo:'];
 const DRM_HOST_SUFFIXES = [
@@ -564,32 +563,32 @@ export function normalizeCue(cue) {
   };
 }
 
-export function cuesOverlapHeavily(existing, incoming) {
-  if (Math.abs(existing.startSec - incoming.startSec) < START_DIFF_THRESHOLD_SEC) {
-    return true;
-  }
-  const overlap = Math.min(existing.endSec, incoming.endSec) - Math.max(existing.startSec, incoming.startSec);
-  if (overlap <= 0) return false;
-
-  const existingLen = Math.max(0.001, existing.endSec - existing.startSec);
-  const incomingLen = Math.max(0.001, incoming.endSec - incoming.startSec);
-  const minLen = Math.min(existingLen, incomingLen);
-  return (overlap / minLen) > OVERLAP_RATIO_THRESHOLD;
+// Share of cue a's span that cue b overlaps.
+export function coveredShare(a, b) {
+  const overlap = Math.min(a.endSec, b.endSec) - Math.max(a.startSec, b.startSec);
+  return Math.max(0, overlap) / Math.max(0.001, a.endSec - a.startSec);
 }
 
+// A cue mostly covered by the incoming one is replaced by it (a re-transcription of the
+// same audio). An incoming cue mostly inside a kept one is dropped: its audio is already
+// transcribed, and replacing a long cue with a short re-transcribed piece of it lost every
+// word of the long cue outside that piece.
 export function upsertCueIntoList(existingCues, incomingCue, maxCues = MAX_CUES_PER_TITLE) {
   const normalized = normalizeCue(incomingCue);
+  const kept = Array.isArray(existingCues)
+    ? existingCues.filter((item) => item && Number.isFinite(item.startSec) && Number.isFinite(item.endSec))
+    : [];
   if (!normalized) {
-    return { updated: false, cue: null, cues: Array.isArray(existingCues) ? [...existingCues] : [] };
+    return { updated: false, cue: null, cues: kept };
   }
 
   const next = [];
-  if (Array.isArray(existingCues)) {
-    for (const item of existingCues) {
-      if (!item || !Number.isFinite(item.startSec) || !Number.isFinite(item.endSec)) continue;
-      if (cuesOverlapHeavily(item, normalized)) continue;
-      next.push(item);
+  for (const item of kept) {
+    if (coveredShare(item, normalized) > OVERLAP_RATIO_THRESHOLD) continue;
+    if (coveredShare(normalized, item) > OVERLAP_RATIO_THRESHOLD) {
+      return { updated: false, cue: null, cues: kept };
     }
+    next.push(item);
   }
 
   next.push(normalized);
