@@ -1002,29 +1002,30 @@ export async function replaceTitleCache(mediaKey, language, title, cues, options
   }
 }
 
-export async function clearTitleCache(mediaKey, language, options = {}) {
-  if (!mediaKey) return;
-  const cacheKey = makeCacheKey(mediaKey, language);
-  await deleteSessionRecord(cacheKey);
-  if (isSessionOnlyCache(mediaKey, options)) {
-    // Also clean any stale IndexedDB record if one existed prior to session-only enforcement
-    if (typeof indexedDB !== 'undefined') {
-      try {
-        const db = await openCacheDb();
-        try {
-          await deleteRecordByKey(db, cacheKey);
-        } finally {
-          db.close();
-        }
-      } catch {
-        // Ignore
-      }
-    }
-    return;
-  }
+// Deletes every cached language of one title (mediaKey null: of every title), from IndexedDB
+// and from the DRM session store. A title cached under several languages (Auto: "auto" until
+// the language is detected, then e.g. "de") is cleared whole.
+export async function clearCaches(mediaKey = null) {
+  const prefix = mediaKey === null ? null : `${mediaKey}::`;
+  await runSessionCacheOp(async () => {
+    const map = await readSessionCacheMap();
+    const keys = Object.keys(map).filter((k) => prefix === null || k.startsWith(prefix));
+    for (const k of keys) delete map[k];
+    if (keys.length > 0) await writeSessionCacheMap(map);
+    if (Object.keys(map).length === 0) drmCryptoKey = null;
+  });
+  if (typeof indexedDB === 'undefined') return;
   const db = await openCacheDb();
   try {
-    await deleteRecordByKey(db, cacheKey);
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      if (prefix === null) store.clear();
+      else store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to clear subtitle cache.'));
+      tx.onabort = () => reject(tx.error || new Error('Subtitle cache clear aborted.'));
+    });
   } finally {
     db.close();
   }

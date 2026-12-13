@@ -17,7 +17,7 @@ import {
   markCoveredSpan,
   replaceTitleCache,
   parseSrtToCues,
-  clearTitleCache,
+  clearCaches,
   isDrmMediaKey,
   isDrmUrl,
   purgeDrmRecordsFromIndexedDb,
@@ -3058,6 +3058,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        // message.all: every title; otherwise the current one, in every language.
         case 'CLEAR_TITLE_CACHE': {
           const [settings, session] = await Promise.all([getSettings(), getSession()]);
           const targetMediaKey =
@@ -3065,16 +3066,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             (typeof message.mediaKey === 'string' && message.mediaKey.trim()
               ? message.mediaKey.trim()
               : null);
-          const isDrm = resolveIsDrm(session, {
-            mediaKey: targetMediaKey,
-            hasDrm: Boolean(message.isDrm)
-          });
           const { cacheLanguage } = resolveEffectiveLanguages(
             settings.language,
             message.audioLanguage || session.detectedAudioLanguage || null
           );
-          if (targetMediaKey) {
-            await clearTitleCache(targetMediaKey, cacheLanguage, { ephemeral: isDrm });
+          if (message.all) {
+            await clearCaches();
+          } else if (targetMediaKey) {
+            await clearCaches(targetMediaKey);
           }
           const isCacheOnly = session.captureState === 'capturing' && session.captureMode === 'cache-only';
           const isLookahead = session.captureState === 'capturing' && session.captureMode === 'lookahead';
@@ -3087,6 +3086,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             transcribedSec: 0,
             usingCache: isCacheOnly || isLookahead || isMsePreload
           });
+          // Reset the transcriber before the overlay replays the player's buffer (resetMse):
+          // replayed segments that reached the offscreen queue before the reset were dropped
+          // with it, and the overlay never sent them again (no subtitles for the buffer).
+          if (session.captureState === 'capturing' && !isCacheOnly) {
+            if (isMsePreload) {
+              await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+            } else {
+              await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
+            }
+          }
           if (overlayTabId != null) {
             await sendToTab(overlayTabId, {
               type: 'CACHE_LOADED',
@@ -3099,13 +3108,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               ...(isMsePreload ? { msePreload: true, resetMse: true } : {})
             });
             await sendToTab(overlayTabId, { type: 'OVERLAY_CLEAR' });
-          }
-          if (session.captureState === 'capturing' && !isCacheOnly) {
-            if (isMsePreload) {
-              await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
-            } else {
-              await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
-            }
           }
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse({ ok: true });

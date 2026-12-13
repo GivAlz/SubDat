@@ -1,8 +1,8 @@
-// Self-check for cue upserts in extension/background/subtitle-cache.js: a re-transcribed
-// piece of audio must not wipe out a longer cue that already covers it.
+// Self-check for extension/background/subtitle-cache.js: a re-transcribed piece of audio must
+// not wipe out a longer cue that already covers it; clearing a film clears all its languages.
 // Run: node scripts/test_subtitle_cache.mjs
 import assert from 'node:assert/strict';
-import { upsertCueIntoList } from '../extension/background/subtitle-cache.js';
+import { upsertCueIntoList, clearCaches } from '../extension/background/subtitle-cache.js';
 
 const cue = (startSec, endSec, text) => ({ startSec, endSec, text });
 const texts = (r) => r.cues.map((c) => c.text);
@@ -26,5 +26,47 @@ r = upsertCueIntoList(long.cues, cue(109.8, 115, 'next'));
 assert.deepEqual(texts(r), ['twenty seconds of words', 'next']);
 r = upsertCueIntoList(r.cues, cue(80, 90.1, 'before'));
 assert.deepEqual(texts(r), ['before', 'twenty seconds of words', 'next']);
+
+// clearCaches: a film is cleared in every language (Auto caches it as "auto" until the language
+// is detected, then e.g. "de"), other films stay; null clears everything. Both stores.
+{
+  const keys = ['film:a::auto', 'film:a::de', 'film:ab::de', 'film:b::en'];
+  let session = Object.fromEntries(keys.map((k) => [k, { updatedAt: 1 }]));
+  globalThis.chrome = {
+    storage: { session: {
+      get: async () => ({ subdatSessionCaches: session }),
+      set: async (o) => { session = o.subdatSessionCaches; }
+    } }
+  };
+  // Minimal IndexedDB: one store keyed by cacheKey; delete(range) / clear(), then oncomplete.
+  const idb = new Set(keys);
+  globalThis.IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) };
+  globalThis.indexedDB = {
+    open() {
+      const req = {};
+      const db = {
+        objectStoreNames: { contains: () => true },
+        close() {},
+        transaction() {
+          const tx = {
+            objectStore: () => ({
+              delete: (r) => { for (const k of [...idb]) if (k >= r.lower && k <= r.upper) idb.delete(k); },
+              clear: () => idb.clear()
+            })
+          };
+          setTimeout(() => tx.oncomplete?.(), 0);
+          return tx;
+        }
+      };
+      setTimeout(() => { req.result = db; req.onsuccess?.(); }, 0);
+      return req;
+    }
+  };
+  await clearCaches('film:a');
+  assert.deepEqual(Object.keys(session).sort(), ['film:ab::de', 'film:b::en'], 'session store');
+  assert.deepEqual([...idb].sort(), ['film:ab::de', 'film:b::en'], 'IndexedDB');
+  await clearCaches();
+  assert.deepEqual([Object.keys(session).length, idb.size], [0, 0], 'clear all');
+}
 
 console.log('SUBTITLE-CACHE-OK');

@@ -114,7 +114,7 @@
             <input id="import-srt-input" type="file" accept=".srt,text/plain" aria-label="Import SRT subtitle file" hidden>
             <button id="download-srt-btn" type="button" class="ghost-btn">Save .srt</button>
             <button id="download-btn" type="button" class="ghost-btn">Save .txt</button>
-            <button id="clear-cache-btn" type="button" class="ghost-btn" hidden disabled>Clear cache</button>
+            <button id="clear-cache-btn" type="button" class="ghost-btn" title="Delete this film's cached subtitles (every language)" hidden disabled>Clear film cache</button>
             <button id="clear-btn" type="button" class="ghost-btn">Clear</button>
           </div>
         </div>
@@ -144,6 +144,11 @@
         <div class="field field-full">
           <label for="opacity-range">Background opacity: <output id="opacity-value" for="opacity-range">82%</output></label>
           <input id="opacity-range" type="range" min="30" max="100" step="5" value="82">
+        </div>
+
+        <div class="field field-full">
+          <button id="clear-all-cache-btn" type="button" class="ghost-btn">Clear all cached subtitles</button>
+          <span class="field-hint">Every film, every language. The Transcript tab's <em>Clear film cache</em> clears only the current film.</span>
         </div>
       </section>
 
