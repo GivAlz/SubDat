@@ -461,7 +461,14 @@ final class TranscriberSession {
                 self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: true)
 
             case "flush":
-                if !self.isMuted && self.longBuffer.count >= Self.sampleRate / 4 {
+                if (obj["keepTail"] as? Bool) == true {
+                    // Buffer mode, the player paused appending: commit up to a word boundary and
+                    // keep the last 1.5–3 s open, so the next contiguous top-up continues the
+                    // window instead of starting mid-word. A short window is simply kept.
+                    if !self.isMuted && self.longBuffer.count >= Self.sampleRate * 4 {
+                        self.commitStudioChunk(shortTail: true)
+                    }
+                } else if !self.isMuted && self.longBuffer.count >= Self.sampleRate / 4 {
                     self.commitPause(trimTrailingSilence: false)
                 } else {
                     self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: false)
@@ -471,6 +478,14 @@ final class TranscriberSession {
             case "mediaSync":
                 if let playhead = (obj["playheadSec"] as? NSNumber)?.doubleValue, playhead.isFinite {
                     self.playheadSec = playhead // buffer mode: playback position only, no timeline change
+                    // The chunk target shrinks as playback nears the received audio, but between the
+                    // player's top-ups no audio arrives to re-check it: check on each playhead (~1 Hz).
+                    if self.config.studioMode && !self.isMuted &&
+                        Double(self.longBuffer.count) / Double(Self.sampleRate) >= self.studioTargetSec() {
+                        self.commitStudioChunk()
+                        self.samplesSinceLongInfer = 0
+                        self.samplesSinceFastInfer = 0
+                    }
                     break
                 }
                 let currentTime = (obj["currentTime"] as? NSNumber)?.doubleValue
@@ -1169,7 +1184,8 @@ final class TranscriberSession {
         }
     }
 
-    private func commitStudioChunk() {
+    /// shortTail: never leave more than ~3 s uncommitted (no fallback to an earlier sentence end).
+    private func commitStudioChunk(shortTail: Bool = false) {
         let rate = max(0.25, effectivePlaybackRate)
         let startSec = sampleToTimeSec(windowStartSample)
         let longAudioSec = Double(longBuffer.count) / Double(Self.sampleRate)
@@ -1215,7 +1231,7 @@ final class TranscriberSession {
                 return
             }
 
-            let commitCount = chooseStudioCommitCount(words: deduped, startSec: startSec, audioSec: longAudioSec)
+            let commitCount = chooseStudioCommitCount(words: deduped, startSec: startSec, audioSec: longAudioSec, shortTail: shortTail)
             if commitCount > 0 && commitCount < deduped.count {
                 let cutWord = deduped[commitCount - 1]
                 let cutAudioSec = (cutWord.end - startSec) / rate
@@ -1246,7 +1262,10 @@ final class TranscriberSession {
                     latencyMs: wallMs,
                     audioSec: Double(cutOffsetSamples) / Double(Self.sampleRate)
                 )
-                rememberCommittedTail(committed)
+                // Cut at the committed words' end, so the tail shares no audio with them:
+                // stripping its first words against them only deletes real repeats at the
+                // sentence ends cuts prefer ("...for a change." / "Change is good" lost "Change").
+                lastCommittedTail.removeAll(keepingCapacity: false)
                 syncLiveSpeakerToConfirmed()
 
                 longBuffer.removeFirst(cutOffsetSamples)
@@ -1770,7 +1789,7 @@ final class TranscriberSession {
         return cutoff + appended
     }
 
-    private func chooseStudioCommitCount(words: [TimedWord], startSec: Double, audioSec: Double) -> Int {
+    private func chooseStudioCommitCount(words: [TimedWord], startSec: Double, audioSec: Double, shortTail: Bool) -> Int {
         guard words.count >= 2 else { return 0 }
         let rate = max(0.25, effectivePlaybackRate)
         let minTailSec = 1.5
@@ -1788,7 +1807,9 @@ final class TranscriberSession {
 
         // 1b. Else the latest sentence boundary leaving any tail >= 1.5 s: a mid-sentence cut
         //     leaves a lone fragment that recognizes badly (e.g. "...un po' di" | "più" -> "Ciao!")
-        for i in stride(from: words.count - 2, through: 0, by: -1) {
+        //     (shortTail: the fragment is continued by the next top-up, and a long tail would
+        //     still be uncommitted when playback reaches it)
+        for i in stride(from: words.count - 2, through: 0, by: -1) where !shortTail {
             let wordEndAudioSec = (words[i].end - startSec) / rate
             if wordEndAudioSec >= minHeadSec && audioSec - wordEndAudioSec >= minTailSec && Self.endsSentence(words[i].text) {
                 return i + 1

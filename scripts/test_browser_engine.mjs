@@ -122,6 +122,20 @@ async function makeEngine({ delayMs = 0, words } = {}) {
   assert.ok(calls.length === 2 && calls.every((d) => d > 7 && d <= 10), `studio chunks ${calls}`);
 }
 
+// buffer mode, between top-ups: no audio arrives, but playback nearing the received end
+// shrinks the chunk target, so a playhead update alone commits the due chunk
+{
+  const { stream, settle, calls, engine } = await makeEngine();
+  engine.send(JSON.stringify({ type: 'config', studioMode: true }));
+  engine.send(JSON.stringify({ type: 'mediaSync', playheadSec: 70 })); // audio starts at 100
+  stream(speech(20)); // 50 s ahead: target 28 s, nothing due
+  await settle();
+  assert.equal(calls.length, 0, `committed too early: ${calls}`);
+  engine.send(JSON.stringify({ type: 'mediaSync', playheadSec: 105 })); // 15 s ahead: target 12 s
+  await settle();
+  assert.equal(calls.length, 1, 'playhead update did not commit the due chunk');
+}
+
 // flush finalizes pending audio, then replies flushed
 {
   const { stream, settle, messages, calls, engine } = await makeEngine({ delayMs: 50 });
@@ -132,6 +146,25 @@ async function makeEngine({ delayMs = 0, words } = {}) {
   const types = messages.map((m) => m.type);
   assert.deepEqual(types.slice(-2), ['subtitle', 'flushed']);
   assert.equal(calls.length, 1);
+}
+
+// flush with keepTail commits all but the last <= 2.5 s; the next audio continues that tail
+{
+  const { stream, settle, messages, calls, engine } = await makeEngine();
+  engine.send(JSON.stringify({ type: 'config', studioMode: true, studioChunkSec: 30 }));
+  stream(speech(1.5));
+  engine.send(JSON.stringify({ type: 'flush', keepTail: true }));
+  await settle();
+  assert.equal(calls.length, 0, 'a short window is kept whole');
+  stream(speech(8.5));
+  engine.send(JSON.stringify({ type: 'flush', keepTail: true }));
+  await settle();
+  assert.equal(messages.at(-1).type, 'flushed');
+  assert.ok(calls.length === 1 && calls[0] >= 7.5 && calls[0] < 9, `head ${calls}`);
+  stream(speech(2));
+  engine.send(JSON.stringify({ type: 'flush' }));
+  await settle();
+  assert.ok(Math.abs(calls.reduce((a, b) => a + b, 0) - 12) < 0.11, `tail continued: ${calls}`);
 }
 
 console.log('test_browser_engine: all checks passed');

@@ -35,10 +35,13 @@ let mseGeneration = 0;
 let mseRun = []; // items streamed since the last flush
 let mseRunEndSec = null; // media time where the streamed run ends
 let mseIdleTimer = null;
+let mseTailOnly = false; // the run's head is committed, only its last <= 3 s are open
 let msePlayhead = null; // { sec, paused, rate, at }: the video position (OFFSCREEN_MEDIA_SYNC)
 const MSE_CONTIGUOUS_SEC = 0.3;
 // Longest studio chunk (28 s) + the server's 3 s margin + time to transcribe it.
 const MSE_IDLE_FLUSH_LEAD_SEC = 34;
+// The open tail a keepTail flush leaves (<= 3 s) + time to transcribe it.
+const MSE_TAIL_FLUSH_LEAD_SEC = 6;
 const pendingAsrEvents = new Set();
 
 function base64ToUint8Array(b64) {
@@ -51,7 +54,7 @@ function base64ToUint8Array(b64) {
   return bytes;
 }
 
-function waitForFlushed(timeoutMs = 8000) {
+function waitForFlushed(timeoutMs = 8000, message = { type: 'flush' }) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = () => {
@@ -64,7 +67,7 @@ function waitForFlushed(timeoutMs = 8000) {
     const timer = setTimeout(finish, timeoutMs);
     flushResolver = finish;
     try {
-      ws.send(JSON.stringify({ type: 'flush' }));
+      ws.send(JSON.stringify(message));
     } catch {
       finish();
     }
@@ -74,6 +77,7 @@ function waitForFlushed(timeoutMs = 8000) {
 function resetMseRun() {
   mseRun = [];
   mseRunEndSec = null;
+  mseTailOnly = false;
   clearTimeout(mseIdleTimer);
   mseIdleTimer = null;
 }
@@ -87,6 +91,23 @@ async function flushMseRun() {
   const flushStart = performance.now();
   await waitForFlushed(30000);
   console.debug('[subdat] mse flush took', Math.round(performance.now() - flushStart), 'ms for', items.length, 'segments');
+  await markMseDone(items);
+}
+
+// Commits the run but its last words (<= 3 s), which stay in the server window: a contiguous
+// next top-up continues them instead of starting mid-word (a full flush there lost or doubled
+// the word cut at the end of every burst). An old server commits it all, as a plain flush.
+async function commitMseRunHead() {
+  mseTailOnly = true;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  await waitForFlushed(30000, { type: 'flush', keepTail: true });
+  const openFrom = mseRunEndSec - 3;
+  const done = mseRun.filter((item) => item.startSec + item.durationSec <= openFrom);
+  mseRun = mseRun.slice(done.length);
+  await markMseDone(done);
+}
+
+async function markMseDone(items) {
   if (pendingAsrEvents.size > 0) {
     await Promise.allSettled([...pendingAsrEvents]);
   }
@@ -108,22 +129,24 @@ function mseLeadSec() {
   return mseRunEndSec - (msePlayhead.sec + elapsed);
 }
 
-// ponytail: a player that stops appending (paused with a full buffer, end of stream)
-// goes quiet for longer than one segment; then the run's tail is committed. Far ahead of
-// playback (a player buffering a minute ahead, a delayed live stream topped up in bursts)
-// the gap is usually just the next top-up: keep the window open until playback nears it.
+// ponytail: a player that stops appending (paused with a full buffer, end of stream, a
+// delayed live stream between top-ups) goes quiet for longer than one segment. Far ahead of
+// playback (a player buffering a minute ahead) the gap is usually just the next top-up: keep
+// the window open. Once playback nears it, commit all but the last words, which the next
+// top-up continues; commit those too only when playback is about to reach them.
 function armMseIdleFlush(lastDurationSec, delayMs = (lastDurationSec + 2) * 1000) {
   clearTimeout(mseIdleTimer);
   mseIdleTimer = setTimeout(async () => {
     mseIdleTimer = null;
     if (mseProcessing) return; // the running loop re-arms when it finishes
-    if (mseLeadSec() > MSE_IDLE_FLUSH_LEAD_SEC) {
+    const lead = mseLeadSec();
+    if (lead > MSE_IDLE_FLUSH_LEAD_SEC || (mseTailOnly && lead > MSE_TAIL_FLUSH_LEAD_SEC)) {
       armMseIdleFlush(lastDurationSec, 1000);
       return;
     }
     mseProcessing = true;
     try {
-      await flushMseRun();
+      await (lead > MSE_TAIL_FLUSH_LEAD_SEC ? commitMseRunHead() : flushMseRun());
     } finally {
       mseProcessing = false;
       processMseQueue();
@@ -174,15 +197,18 @@ async function processMseQueue() {
         break;
       }
 
+      item.pcmBytes = null; // streamed; the run only tracks the covered range
       mseRun.push(item);
       mseRunEndSec = item.startSec + item.durationSec;
+      mseTailOnly = false;
     }
   } finally {
     mseProcessing = false;
     if (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
       processMseQueue();
     } else if (!intentionalStop && mseMode && mseRun.length > 0) {
-      armMseIdleFlush(mseRun[mseRun.length - 1].durationSec);
+      // Still quiet after a head commit: watch for playback nearing the tail every second.
+      armMseIdleFlush(mseRun[mseRun.length - 1].durationSec, mseTailOnly ? 1000 : undefined);
     }
   }
 }

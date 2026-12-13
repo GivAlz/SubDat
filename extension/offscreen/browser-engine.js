@@ -229,7 +229,10 @@ export class Segmenter {
     return [job];
   }
 
-  flush() {
+  /** keepTail (buffer mode, the player paused appending): commit up to the quietest point of
+   * the last 2.5 s and keep the rest, so the next contiguous top-up continues it. */
+  flush(keepTail = false) {
+    if (keepTail) return !this.muted && this.len >= SAMPLE_RATE * 4 ? this.cut() : [];
     if (!this.muted && this.len >= SAMPLE_RATE / 4) return this.commit(false);
     this.clearWindow();
     return [];
@@ -251,7 +254,9 @@ export class Segmenter {
     const playhead = Number(msg.playheadSec);
     if (msg.playheadSec !== undefined && Number.isFinite(playhead)) {
       this.playheadSec = playhead; // buffer mode: playback position only, no timeline change
-      return [];
+      // The chunk target shrinks as playback nears the received audio, but between the
+      // player's top-ups no audio arrives to re-check it: check on each playhead (~1 Hz).
+      return this.config.studioMode && !this.muted && this.len >= this.targetSec() * SAMPLE_RATE ? this.cut() : [];
     }
     const t = msg.currentTime === undefined ? NaN : Number(msg.currentTime);
     const paused = typeof msg.paused === 'boolean' ? msg.paused : this.paused;
@@ -480,7 +485,7 @@ export class BrowserEngine {
         seg.reset();
         break;
       case 'flush':
-        this.enqueue(seg.flush());
+        this.enqueue(seg.flush(msg.keepTail === true));
         this.whenIdle().then(() => this.emit({ type: 'flushed' }));
         break;
       default:
