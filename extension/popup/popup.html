@@ -21,6 +21,7 @@
     <button id="tab-subtitles" class="tab-btn" type="button" role="tab" aria-controls="panel-subtitles" aria-selected="false" tabindex="-1">Subtitles</button>
     <button id="tab-model" class="tab-btn" type="button" role="tab" aria-controls="panel-model" aria-selected="false" tabindex="-1">Model</button>
     <button id="tab-session" class="tab-btn" type="button" role="tab" aria-controls="panel-session" aria-selected="false" tabindex="-1">Session</button>
+    <button id="tab-stats" class="tab-btn" type="button" role="tab" aria-controls="panel-stats" aria-selected="false" tabindex="-1">Stats</button>
   </nav>
 
   <main class="main">
@@ -45,7 +46,7 @@
         </button>
 
         <div id="live-meter-row" class="meter-row" hidden>
-          <span class="meter-label">Tab audio</span>
+          <span id="meter-label" class="meter-label">Tab audio</span>
           <div class="meter-track" aria-hidden="true">
             <div id="meter-fill" class="meter-fill"></div>
           </div>
@@ -183,6 +184,24 @@
           </div>
         </div>
         <p id="backend-meta" class="server-meta field-full">Mac: cohere-metal · Other: cohere-asr.c</p>
+      </section>
+    </section>
+
+    <section id="panel-stats" class="tab-panel" role="tabpanel" aria-labelledby="tab-stats" hidden>
+      <section class="card" aria-labelledby="stats-current-heading">
+        <h2 id="stats-current-heading" class="section-title">Current session</h2>
+        <div id="stats-current"><p class="server-meta">No transcription running.</p></div>
+      </section>
+
+      <section class="card" aria-labelledby="stats-history-heading">
+        <div class="transcript-header">
+          <h2 id="stats-history-heading" class="section-title">Last sessions</h2>
+          <div class="transcript-actions">
+            <button id="stats-clear-btn" type="button" class="ghost-btn">Clear</button>
+          </div>
+        </div>
+        <div id="stats-history"><p class="server-meta">No finished sessions yet.</p></div>
+        <p class="server-meta">Speed = audio length ÷ time to transcribe it (e.g. 100× = 10 s of audio in 0.1 s). Red: under 1.25× (barely keeping up, subtitles may lag). Yellow: under 2×, or under 30% of this machine's usual speed for that model (learned from the sessions below, after 1 minute of audio).</p>
       </section>
     </section>
   </main>

@@ -493,6 +493,11 @@
   if (window.__rtsubsMseHookInstalled) return;
   window.__rtsubsMseHookInstalled = true;
 
+  // Inside an embedded player iframe (e.g. iene.mediaset.it embeds a mediasetplay
+  // player), the overlay lives in the top frame: send segments and status there.
+  const isSubframe = window.top !== window;
+  const overlayWindow = isSubframe ? window.top : window;
+
   // ---------------- Browser MAIN-world MSE hook ----------------
 
   const trackedBuffers = new WeakMap();
@@ -580,7 +585,7 @@
     if (!seg || !seg.initBytes || !seg.bytes || !Number.isFinite(seg.startSec)) return;
     if (state.encrypted || hasDrmVideo()) return;
     const initAndMediaBuffer = concatBuffers(seg.initBytes, seg.bytes);
-    window.postMessage(
+    overlayWindow.postMessage(
       {
         source: 'rtsubs-mse',
         type: 'MSE_SEGMENT',
@@ -846,7 +851,7 @@
   window.addEventListener('yt-navigate-finish', checkUrlChange);
 
   window.addEventListener('message', (event) => {
-    if (event.source !== window || !event.data || event.data.source !== 'rtsubs-ext') return;
+    if ((event.source !== window && event.source !== window.top) || !event.data || event.data.source !== 'rtsubs-ext') return;
 
     const msg = event.data;
     if (msg.type === 'MSE_PROBE') {
@@ -859,7 +864,7 @@
         state.ringBuffer = [];
         state.ringBytes = 0;
       }
-      window.postMessage(
+      event.source.postMessage(
         {
           source: 'rtsubs-mse',
           type: 'MSE_STATUS',
@@ -903,4 +908,47 @@
       state.streaming = false;
     }
   });
+
+  // The top-frame overlay cannot read a cross-origin frame's <video>: mirror the
+  // player's state to it on media events plus a 1 s heartbeat.
+  if (isSubframe) {
+    const RELAY_EVENTS = ['play', 'pause', 'seeked', 'ratechange', 'timeupdate', 'loadedmetadata'];
+    let relayed = null;
+    const post = (event) => {
+      const v = relayed;
+      if (!v) return;
+      overlayWindow.postMessage(
+        {
+          source: 'rtsubs-mse',
+          type: 'REMOTE_VIDEO',
+          event,
+          currentTime: v.currentTime,
+          paused: v.paused,
+          playbackRate: v.playbackRate,
+          duration: v.duration,
+          readyState: v.readyState,
+          drm: v.mediaKeys != null
+        },
+        '*'
+      );
+    };
+    const onMediaEvent = (e) => post(e.type);
+    setInterval(() => {
+      let best = null;
+      let bestArea = 0;
+      for (const v of document.querySelectorAll('video')) {
+        const r = v.getBoundingClientRect();
+        if (r.width * r.height > bestArea) {
+          best = v;
+          bestArea = r.width * r.height;
+        }
+      }
+      if (best !== relayed) {
+        if (relayed) RELAY_EVENTS.forEach((t) => relayed.removeEventListener(t, onMediaEvent));
+        relayed = best;
+        if (relayed) RELAY_EVENTS.forEach((t) => relayed.addEventListener(t, onMediaEvent));
+      }
+      post('heartbeat');
+    }, 1000);
+  }
 })();
