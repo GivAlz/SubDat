@@ -185,6 +185,7 @@ test('(3) delayed live: Buffer Transcribe keeps transcribing the audio that keep
     assert.equal(s.captureState, 'capturing', detail);
     assert.equal(s.captureMode, 'mse-preload', detail);
     assert.equal(s.liveDelayed, true, detail);
+    await ctx.page.bringToFront();
     const popup = await openPopup(ctx.browser, ctx.worker);
     const progress = await waitFor(() => popup.evaluate(() => {
       const label = document.getElementById('latency-chip')?.textContent.trim();
