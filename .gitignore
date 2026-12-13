@@ -1,4 +1,5 @@
 vendor/
+!extension/vendor/
 models/
 server/common/.build/
 server/common/.swiftpm/

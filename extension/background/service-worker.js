@@ -43,6 +43,7 @@ const FULLSCREEN_FRAMES_KEY = 'rtsubsFullscreenFrames'; // { [tabId]: frameId } 
 
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:8765',
+  engine: 'auto', // 'auto' | 'native' | 'browser' (in-browser model, offscreen/browser-engine.js)
   language: 'auto',
   mode: 'clean',
   qualityMode: 'nano',
@@ -103,6 +104,7 @@ const DEFAULT_SESSION = {
   textLidCandidateWords: 0,
   sessionAutoCueIds: [],
   wsState: 'disconnected',
+  activeEngine: null, // 'native' | 'browser' | null: transport the offscreen document connected with
   backendInfo: null,
   lastError: '',
   lastSubtitle: null,
@@ -266,6 +268,9 @@ async function ensureOffscreenDocument() {
 }
 
 async function closeOffscreenDocument() {
+  // The offscreen document also runs the browser-model download; closing it would kill it.
+  const { browserModel } = await chrome.storage.local.get('browserModel');
+  if (browserModel?.state === 'downloading') return;
   if (await hasOffscreenDocument()) {
     try {
       await chrome.offscreen.closeDocument();
@@ -315,10 +320,12 @@ function clampLookaheadSpeed(value) {
   return Math.max(0.5, Math.min(3, num));
 }
 
-function buildOffscreenConfig(settings, forceStudio = false, isDrm = false, asrLanguage = null) {
+async function buildOffscreenConfig(settings, forceStudio = false, isDrm = false, asrLanguage = null) {
   const studioChunkSec = clampLookaheadDelay(settings?.lookaheadDelaySec);
+  const { browserModel } = await chrome.storage.local.get('browserModel');
   return {
     ...settings,
+    browserModelState: browserModel?.state || 'none',
     language: asrLanguage || settings?.language || 'auto',
     studioMode: forceStudio ? true : Boolean(settings?.studioMode),
     studioChunkSec,
@@ -486,7 +493,7 @@ async function handleAudioLanguageUpdate(
     if (!isCacheOnly) {
       await sendToOffscreen({
         type: 'OFFSCREEN_UPDATE_CONFIG',
-        config: buildOffscreenConfig(settings, isLookahead || isMsePreload, isDrm, nextEff.asrLanguage)
+        config: await buildOffscreenConfig(settings, isLookahead || isMsePreload, isDrm, nextEff.asrLanguage)
       });
     }
     // Buffer mode keeps its queue and server window: they hold audio the player appended
@@ -822,7 +829,7 @@ async function startCapture({
       streamId,
       tabId,
       passthroughAudio: true,
-      config: buildOffscreenConfig(settings, false, initialIsDrm, initialLangState.effectiveAsrLanguage)
+      config: await buildOffscreenConfig(settings, false, initialIsDrm, initialLangState.effectiveAsrLanguage)
     });
 
     if (!offscreenResp?.ok) {
@@ -956,7 +963,7 @@ async function startLookahead({
       tabId,
       passthroughAudio: false,
       captureSpeed: lookaheadSpeed,
-      config: buildOffscreenConfig(settings, true, initialIsDrm, initialLangState.effectiveAsrLanguage)
+      config: await buildOffscreenConfig(settings, true, initialIsDrm, initialLangState.effectiveAsrLanguage)
     });
 
     if (!offscreenResp?.ok) {
@@ -1502,7 +1509,7 @@ async function startMseLookahead({
       target: 'offscreen',
       type: 'OFFSCREEN_START_MSE',
       tabId,
-      config: buildOffscreenConfig(settings, true, false, initialLangState.effectiveAsrLanguage)
+      config: await buildOffscreenConfig(settings, true, false, initialLangState.effectiveAsrLanguage)
     });
 
     if (!offscreenResp?.ok) {
@@ -1652,6 +1659,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       usingCache: false,
       ...RESET_AUDIO_LANG_STATE,
       wsState: 'disconnected',
+      activeEngine: null,
       audioRms: 0
     });
     await archiveSpeedStats();
@@ -1885,6 +1893,14 @@ async function handleAsrEvent(tabId, payload) {
 }
 
 // Top-level synchronous listener registrations (MV3 requirement)
+
+// A browser restart kills an in-flight model download (it lives in the offscreen document).
+chrome.runtime.onStartup.addListener(async () => {
+  const { browserModel } = await chrome.storage.local.get('browserModel');
+  if (browserModel?.state === 'downloading') {
+    await chrome.storage.local.set({ browserModel: { ...browserModel, state: 'error', error: 'Download interrupted; start it again.' } });
+  }
+});
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   if (details.reason === 'install') {
@@ -2288,7 +2304,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'ENSURE_SERVER': {
-          sendResponse(await ensureNativeServer());
+          const { engine } = await getSettings();
+          sendResponse(engine === 'browser'
+            ? { ok: false, skipped: true, engine, error: 'Native server not used (engine: browser)' }
+            : await ensureNativeServer());
+          break;
+        }
+
+        case 'BROWSER_MODEL_DOWNLOAD': {
+          await chrome.storage.local.set({
+            browserModel: { state: 'downloading', progress: 0, loadedBytes: 0, totalBytes: 0, modelId: '', sizeLabel: '', error: '' }
+          });
+          await ensureOffscreenDocument();
+          await sendToOffscreen({ type: 'OFFSCREEN_MODEL_DOWNLOAD' });
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'BROWSER_MODEL_PROGRESS': { // from the offscreen document
+          await chrome.storage.local.set({ browserModel: message.browserModel });
+          const done = message.browserModel?.state !== 'downloading';
+          if (done && (await getSession()).captureState === 'idle') await closeOffscreenDocument();
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'BROWSER_MODEL_DELETE': {
+          await caches.delete('transformers-cache'); // transformers.js Cache API bucket
+          await chrome.storage.local.set({ browserModel: { state: 'none', progress: 0, loadedBytes: 0, totalBytes: 0, modelId: '', sizeLabel: '', error: '' } });
+          sendResponse({ ok: true });
           break;
         }
 
@@ -2326,7 +2370,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (!isCacheOnly) {
               await sendToOffscreen({
                 type: 'OFFSCREEN_UPDATE_CONFIG',
-                config: buildOffscreenConfig(updated, isLookahead || isMsePreload, isDrm, nextEff.asrLanguage)
+                config: await buildOffscreenConfig(updated, isLookahead || isMsePreload, isDrm, nextEff.asrLanguage)
               });
             }
             if (overlayTabId != null) {
@@ -2466,7 +2510,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (initialLangState.effectiveAsrLanguage !== prevEff.asrLanguage) {
               await sendToOffscreen({
                 type: 'OFFSCREEN_UPDATE_CONFIG',
-                config: buildOffscreenConfig(settings, true, isDrm, initialLangState.effectiveAsrLanguage)
+                config: await buildOffscreenConfig(settings, true, isDrm, initialLangState.effectiveAsrLanguage)
               });
               await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
             }
@@ -2795,7 +2839,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 if (initialLangState.effectiveAsrLanguage !== prevEff.asrLanguage) {
                   await sendToOffscreen({
                     type: 'OFFSCREEN_UPDATE_CONFIG',
-                    config: buildOffscreenConfig(settings, isMsePreload, isDrm, initialLangState.effectiveAsrLanguage)
+                    config: await buildOffscreenConfig(settings, isMsePreload, isDrm, initialLangState.effectiveAsrLanguage)
                   });
                 }
                 await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
@@ -2829,7 +2873,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               if (!isCacheOnly && prevEff.asrLanguage !== clearedLangState.effectiveAsrLanguage) {
                 await sendToOffscreen({
                   type: 'OFFSCREEN_UPDATE_CONFIG',
-                  config: buildOffscreenConfig(settings, isMsePreload, isDrm, clearedLangState.effectiveAsrLanguage)
+                  config: await buildOffscreenConfig(settings, isMsePreload, isDrm, clearedLangState.effectiveAsrLanguage)
                 });
                 await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
               }
@@ -3076,6 +3120,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
           const patch = { wsState: message.state };
+          if (message.engine) patch.activeEngine = message.engine;
           if (message.error) patch.lastError = message.error;
           else if (message.state === 'connected') patch.lastError = '';
           await chrome.storage.session.set(patch);
