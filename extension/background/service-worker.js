@@ -1728,6 +1728,7 @@ async function handleAsrEvent(tabId, payload) {
         audioSec: payload.audioSec,
         ms: payload.latencyMs,
         model: payload.modelTier || 'unknown',
+        engine: payload.engine === 'browser' ? 'browser' : 'native',
         at: Date.now()
       });
     }
@@ -1859,6 +1860,7 @@ async function handleAsrEvent(tabId, payload) {
 chrome.runtime.onInstalled.addListener(async (details) => {
   if (details.reason === 'install') {
     await chrome.storage.local.set({ settings: DEFAULT_SETTINGS });
+    chrome.tabs.create({ url: chrome.runtime.getURL('welcome/welcome.html') }).catch(() => {});
   }
   await chrome.storage.session.set(DEFAULT_SESSION);
   try {

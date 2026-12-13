@@ -2108,13 +2108,18 @@ const BASELINE_MIN_AUDIO_SEC = 60; // history needed before "usual" means anythi
 const speedOf = (audioSec, ms) => (ms > 0 ? (audioSec * 1000) / ms : null);
 const speedText = (speed) => (speed == null ? '–' : `${speed < 10 ? speed.toFixed(1) : Math.round(speed)}×`);
 
-// Usual speed per model on this machine, from finished sessions.
+// Usual speeds are keyed by engine + model: browser and native never mix. Old history has no engine (= native).
+const usualKey = (engine, model) => `${engine === 'browser' ? 'browser' : 'native'}|${model}`;
+const engineOf = (s) => (s?.engine === 'browser' ? 'browser' : 'native');
+const modeModelLabel = (s) => `${MODE_LABELS[s.mode] || s.mode} · ${Object.keys(s.models || {}).join(', ')} · ${engineOf(s)}`;
+
+// Usual speed per engine+model on this machine, from finished sessions.
 function usualSpeeds(history) {
   const totals = {};
   for (const h of history) {
     for (const [model, m] of Object.entries(h.models || {})) {
       if (typeof m !== 'object') continue; // pre-per-model entries
-      const t = (totals[model] ??= { audioSec: 0, wallMs: 0 });
+      const t = (totals[usualKey(h.engine, model)] ??= { audioSec: 0, wallMs: 0 });
       t.audioSec += m.audioSec;
       t.wallMs += m.wallMs;
     }
@@ -2163,10 +2168,18 @@ function statsTable(headers, rows) {
 
 const statsNote = (text, className = 'server-meta') => Object.assign(document.createElement('p'), { className, textContent: text });
 
-function speedAlert(recentSpeed, usual) {
+const welcomeLink = () => Object.assign(document.createElement('a'), { href: '../welcome/welcome.html', target: '_blank', className: 'setup-link', textContent: 'Set up the native engine' });
+
+function speedAlert(recentSpeed, usual, engine = 'native', nativeUsual = null) {
   const level = speedLevel(recentSpeed, usual);
   if (!level) return null;
   let text;
+  if (engine === 'browser' && recentSpeed < SLOW_SPEED) {
+    text = `Transcription in the browser is slow (${speedText(recentSpeed)} real time). The native engine is usually much faster${nativeUsual ? `; on this machine it ran at ${speedText(nativeUsual)}` : ''}.`;
+    const p = statsNote(`${text} `, `stats-alert stats-alert-${level}`);
+    p.append(welcomeLink());
+    return p;
+  }
   if (level === 'bad') {
     text = `Transcription is slow (${speedText(recentSpeed)} real time): it is barely keeping up with the audio, so subtitles may lag behind or be skipped. Try a smaller model or close other GPU-heavy apps.`;
   } else if (recentSpeed < SLOW_SPEED) {
@@ -2189,14 +2202,16 @@ async function renderStats() {
     currentEl.replaceChildren(statsNote('No transcription running.'));
   } else {
     const model = mainModel(cur.models);
+    const engine = engineOf(cur);
+    const key = usualKey(engine, model);
     const recent = cur.recent || [];
     const recentSpeed = speedOf(recent.reduce((t, c) => t + c.audioSec, 0), recent.reduce((t, c) => t + c.ms, 0));
     const sessionSpeed = speedOf(cur.audioSec, cur.wallMs);
     const summary = statsTable(null, [
-      ['Mode · model', `${MODE_LABELS[cur.mode] || cur.mode} · ${Object.keys(cur.models).join(', ')}`],
+      ['Mode · model', modeModelLabel(cur)],
       ['Chunks · audio', `${cur.chunks} · ${formatClock(cur.audioSec)}`],
-      ['Speed: recent · session', { text: `${speedText(recentSpeed)} · ${speedText(sessionSpeed)}`, level: speedLevel(Math.min(recentSpeed, sessionSpeed), usual[model]) }],
-      ['Usual on this machine', usual[model] ? speedText(usual[model]) : 'not enough history yet'],
+      ['Speed: recent · session', { text: `${speedText(recentSpeed)} · ${speedText(sessionSpeed)}`, level: speedLevel(Math.min(recentSpeed, sessionSpeed), usual[key]) }],
+      ['Usual on this machine', usual[key] ? speedText(usual[key]) : 'not enough history yet'],
       ['Avg / max per chunk', `${Math.round(cur.wallMs / cur.chunks)} / ${Math.round(cur.maxMs)} ms`],
       ['Chunks under 2× · 1.25×', { text: `${cur.slowChunks} · ${cur.verySlowChunks}`, level: cur.verySlowChunks ? 'bad' : cur.slowChunks ? 'warn' : null }]
     ]);
@@ -2206,7 +2221,12 @@ async function renderStats() {
       // look slower than the usual (whole-session) speed.
       return [`${c.audioSec.toFixed(1)} s · ${c.model}`, `${Math.round(c.ms)} ms`, { text: speedText(speed), level: speedLevel(speed, null) }];
     }));
-    currentEl.replaceChildren(...[speedAlert(recentSpeed, usual[model]), summary, last].filter(Boolean));
+    let browserNote = null;
+    if (engine === 'browser') {
+      browserNote = statsNote('Running in the browser engine — install the native engine for faster subtitles. ');
+      browserNote.append(welcomeLink());
+    }
+    currentEl.replaceChildren(...[speedAlert(recentSpeed, usual[key], engine, usual[usualKey('native', model)]), browserNote, summary, last].filter(Boolean));
   }
 
   const historyEl = document.getElementById('stats-history');
@@ -2217,9 +2237,9 @@ async function renderStats() {
       const speed = speedOf(h.audioSec, h.wallMs);
       return [
         new Date(h.startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
-        `${MODE_LABELS[h.mode] || h.mode} · ${Object.keys(h.models || {}).join(', ')}`,
+        modeModelLabel(h),
         formatClock(h.audioSec),
-        { text: speedText(speed), level: speedLevel(speed, usual[mainModel(h.models)]) },
+        { text: speedText(speed), level: speedLevel(speed, usual[usualKey(h.engine, mainModel(h.models))]) },
         `${Math.round(h.maxMs)} ms`,
         { text: String(h.slowChunks ?? 0), level: h.verySlowChunks ? 'bad' : h.slowChunks ? 'warn' : null }
       ];
