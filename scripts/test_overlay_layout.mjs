@@ -67,7 +67,7 @@ const checks = {
     const seen = new Set();
     for (let t = -0.5; t <= cue.endSec + 1; t += 0.05) {
       const page = L.cuePageAt(cue, t, base, measure);
-      const r = lay([seg('a', 0, page.text)], {});
+      const r = lay([seg('a', 0, page.text)], { balanced: true });
       assert.ok(r.visibleLines.length <= 2);
       const shown = r.visibleLines.map((l) => l.confirmedPart).join(' ');
       assert.equal(shown, page.text, `page overflows maxLines at t=${t}`);
@@ -77,6 +77,47 @@ const checks = {
     assert.equal(L.cuePageAt(cue, 0, base, measure).words[0].text, 'The', 'first page shows the opening words');
     const short = { text: 'Hello there.', words: [{ text: 'Hello', start: 0 }, { text: 'there.', start: 0.3 }] };
     assert.equal(L.cuePageAt(short, 5, base, measure), short, 'cue that fits is unchanged');
+  },
+  'balanced lines: as few as greedy, even, breaking after punctuation'() {
+    const toks = (t) => t.split(' ').map((text) => ({ text, isLive: false }));
+    const widths = (lines) => lines.map((l) => l.map((x) => x.text).join(' ').length);
+    const w = widths(L.balanceTokens(toks('one two three four five six seven eight nine ten eleven'), 30));
+    assert.equal(w.length, 2);
+    assert.ok(Math.abs(w[0] - w[1]) <= 6, `uneven: ${w}`);
+    const lines = L.balanceTokens(toks('If it rains tomorrow, we will stay at home all day'), 30);
+    assert.equal(lines[0].at(-1).text, 'tomorrow,', 'clause break wins when it stays near even');
+    assert.equal(L.balanceTokens(toks('short line'), 30).length, 1);
+  },
+  'balanced lines: each sentence on its own line while the budget allows'() {
+    const toks = 'Yes. I know what you mean. We should go.'.split(' ').map((text) => ({ text, isLive: false }));
+    const text = (lines) => Array.from(lines, (l) => l.map((x) => x.text).join(' '));
+    assert.deepEqual(text(L.balancedLines(toks, 60, 3)), ['Yes.', 'I know what you mean.', 'We should go.']);
+    assert.deepEqual(text(L.balancedLines(toks, 60, 2)), ['Yes. I know what you mean.', 'We should go.']);
+    assert.equal(L.balancedLines(toks, 60, 1).length, 1);
+  },
+  'balanced layout: a cue never shares a line with the one before it'() {
+    const r = lay([seg('a', 0, 'Short one.'), seg('b', 0, 'Next cue here.')], { balanced: true, maxCharsPerLine: 60 });
+    assert.deepEqual(Array.from(r.visibleLines, (l) => l.confirmedPart), ['Short one.', 'Next cue here.']);
+    // A page that measures wider than the pager allowed keeps every line instead of losing its start.
+    const long = lay([seg('a', 0, text)], { balanced: true, maxLines: 2 });
+    assert.equal(long.visibleLines.map((l) => l.confirmedPart).join(' '), text);
+  },
+  'cue pages: end at sentences, and stay up long enough to read'() {
+    const sentences = ['This is the first sentence here.', 'And here comes a second one.', 'Then a third sentence follows.', 'Finally the fourth one ends it.'];
+    const tokens = sentences.join(' ').split(' ');
+    // Fast speech: 0.1 s per word, so pages would flash past without a reading minimum.
+    const cue = { text: tokens.join(' '), words: tokens.map((w, i) => ({ text: w, start: i * 0.1 })) };
+    const s = { ...base, maxCharsPerLine: 34 };
+    const pages = [];
+    for (let t = 0; t <= 5; t += 0.02) {
+      const page = L.cuePageAt(cue, t, s, measure).text;
+      if (pages.at(-1)?.text !== page) pages.push({ text: page, at: t });
+    }
+    for (const p of pages) assert.ok(sentences.some((x) => p.text.startsWith(x)), `page starts mid-sentence: ${p.text}`);
+    for (let i = 1; i < pages.length - 1; i += 1) {
+      assert.ok(pages[i + 1].at - pages[i].at >= 0.98, `page ${i} up for ${(pages[i + 1].at - pages[i].at).toFixed(2)} s`);
+    }
+    assert.equal(pages.map((p) => p.text).join(' '), cue.text, 'every word on some page, in order');
   },
   'buffered session in a resized box: every word reaches the screen'() {
     // overlay.js only runs in a page: lift the cue picker out of its source.
@@ -91,14 +132,13 @@ const checks = {
     const W = (c) => ("iljtf.,;:!' ".includes(c) ? 0.28 : 'mwMW'.includes(c) ? 0.85 : c >= 'A' && c <= 'Z' ? 0.68 : 0.52);
     const glyphs = (t, fs) => [...t].reduce((a, c) => a + W(c), 0) * fs;
     for (const captionWidth of [500, 700, 1000]) {
-      const S = { ...base, maxCharsPerLine: 42, captionWidth };
+      const S = { ...base, maxCharsPerLine: 42, captionWidth, balanced: true };
       const picker = new Function('L', 'S', 'measure', `
         ${src.match(/const (CUE_|MIN_|RESIZED_HISTORY)[A-Z_]+ = [\d.]+;/g).join('\n')}
         const { cleanText } = L;
         const cuePageAt = (c, t, s) => L.cuePageAt(c, t, s, measure);
         const state = { cachedCueTimings: [], visibleCueSince: new Map(), settings: S };
         const sizeSettings = () => ({ fontSize: S.fontSize, captionWidth: S.captionWidth, captionLines: S.captionLines });
-        const isCaptionResized = () => true;
         ${grab('computeCachedCueTimings')}
         ${grab('findActiveCachedCues')}
         return { state, computeCachedCueTimings, findActiveCachedCues };`)(L, S, glyphs);

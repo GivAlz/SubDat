@@ -20,9 +20,7 @@
 
   const HOST_ID = 'subdat-overlay-host';
   const MAX_FINAL_ITEMS = 4;
-  const FINAL_MAX_AGE_MS = 10000;
-  const RESIZED_HISTORY_SEC = 30; // history kept on screen once the user enlarges the box
-  const RESIZED_MAX_FINAL_ITEMS = 12;
+  const FINAL_MAX_AGE_MS = 4000; // a finished utterance leaves the screen this long after it lands
   const AUTO_CLEAR_MS = 4000;
   const MAX_ANNOUNCED_IDS = 120;
   const MEDIA_SYNC_THROTTLE_MS = 1000;
@@ -1450,12 +1448,6 @@
       : { fontSize: s.fontSize, captionWidth: s.captionWidth, captionLines: s.captionLines };
   }
 
-  // A user-enlarged box is filled with recent history, not just the current cue.
-  function isCaptionResized() {
-    const { captionWidth, captionLines } = sizeSettings();
-    return Boolean(captionWidth || captionLines);
-  }
-
   function normalizeSegment(sub) {
     const isFinal = Boolean(sub.isFinal);
     const hasExplicitSplit = sub.confirmedText != null || sub.liveText != null;
@@ -1551,12 +1543,9 @@
       segments = state.cachedDisplaySegments;
     } else {
       const now = Date.now();
-      // Prune stale finalized utterances while keeping the most recent window
-      const resized = isCaptionResized();
-      const maxAgeMs = resized ? RESIZED_HISTORY_SEC * 1000 : FINAL_MAX_AGE_MS;
       state.finals = state.finals
-        .filter((seg) => now - seg.updatedAt <= maxAgeMs)
-        .slice(-(resized ? RESIZED_MAX_FINAL_ITEMS : MAX_FINAL_ITEMS));
+        .filter((seg) => now - seg.updatedAt <= FINAL_MAX_AGE_MS)
+        .slice(-MAX_FINAL_ITEMS);
 
       segments = [];
       for (const seg of state.finals) {
@@ -1752,6 +1741,7 @@
         maxLines: state.settings.maxLines,
         maxCharsPerLine: state.settings.maxCharsPerLine,
         overlayOpacity: state.settings.overlayOpacity,
+        balanced: Boolean(state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache),
         ...sizeSettings()
       }
     };
