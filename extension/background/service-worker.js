@@ -9,6 +9,7 @@ import {
   resolveEffectiveLanguages,
   detectTextLanguage
 } from './lang-detect.js';
+import { mediaPageChanged } from './media-nav.js';
 
 import {
   getTitleCache,
@@ -71,6 +72,7 @@ const DEFAULT_SESSION = {
   captureMode: 'live', // 'live' | 'cache-only' | 'lookahead' | 'mse-preload'
   activeTabId: null,
   activeTabTitle: '',
+  activeTabUrl: '', // page the session started on: navigating away from it stops the session
   activeMediaKey: null,
   activeMediaTime: null,
   activeMediaDuration: null,
@@ -476,7 +478,7 @@ async function handleAudioLanguageUpdate(
         extra: {
           ...(isCacheOnly ? { cacheOnly: true } : {}),
           ...(isLookahead ? { lookaheadViewer: true } : {}),
-          ...(isMsePreload ? { msePreload: true, resetMse: true } : {})
+          ...(isMsePreload ? { msePreload: true } : {})
         }
       });
     }
@@ -486,8 +488,14 @@ async function handleAudioLanguageUpdate(
         type: 'OFFSCREEN_UPDATE_CONFIG',
         config: buildOffscreenConfig(settings, isLookahead || isMsePreload, isDrm, nextEff.asrLanguage)
       });
+    }
+    // Buffer mode keeps its queue and server window: they hold audio the player appended
+    // once and will not append again, and the MSE hook can only replay its last 8 segments.
+    // Resetting here (text-LID fires after ~2 sentences on auto) left a gap up to the
+    // player's buffer-ahead. The new ASR language applies from the next commit.
+    if (!isCacheOnly && !isMsePreload) {
       await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
-      if (!isMsePreload && !isLookahead) {
+      if (!isLookahead) {
         await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
       }
     }
@@ -789,6 +797,7 @@ async function startCapture({
     captureMode: 'live',
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
+    activeTabUrl: tabUrl || '',
     activeMediaKey: null,
     activeMediaTime: null,
     activeMediaDuration: null,
@@ -994,6 +1003,7 @@ async function startLookahead({
     await chrome.storage.session.set({
       activeTabId: createdViewerTabId,
       viewerTabId: createdViewerTabId,
+      activeTabUrl: targetUrl,
       lookaheadUrl: targetUrl
     });
 
@@ -1388,6 +1398,7 @@ async function startCacheOnly({
     captureMode: 'cache-only',
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
+    activeTabUrl: tabUrl,
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: null,
     activeMediaDuration: null,
@@ -1452,6 +1463,7 @@ async function startMseLookahead({
     captureMode: 'mse-preload',
     activeTabId: tabId,
     activeTabTitle: tabTitle || '',
+    activeTabUrl: (await chrome.tabs.get(tabId).catch(() => null))?.url || '',
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: null,
     activeMediaDuration: null,
@@ -1618,6 +1630,15 @@ async function stopCapture({ closedTabId = null } = {}) {
       captureMode: 'live',
       activeTabId: null,
       activeTabTitle: '',
+      activeTabUrl: '',
+      // The stopped page's media must not linger: the popup falls back to the active tab's.
+      activeMediaKey: null,
+      activeMediaTime: null,
+      activeMediaDuration: null,
+      activeIsDrm: false,
+      lastDrmWindowCenter: null,
+      cachedCueCount: 0,
+      transcribedSec: 0,
       leadTabId: null,
       viewerTabId: null,
       leadTime: null,
@@ -1625,7 +1646,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       leadPaused: false,
       viewerPaused: false,
       leadCaptureSpeed: 1,
-  leadZeroAudioSince: null,
+      leadZeroAudioSince: null,
       lookaheadBuffering: false,
       lookaheadUrl: '',
       usingCache: false,
@@ -1730,6 +1751,14 @@ async function handleAsrEvent(tabId, payload) {
         model: payload.modelTier || 'unknown',
         engine: payload.engine === 'browser' ? 'browser' : 'native',
         at: Date.now()
+      });
+    }
+    // Buffer mode diagnostics (DevTools "Verbose" level): leadSec < 0 means the server is
+    // committing audio the viewer already watched, i.e. transcription fell behind playback.
+    if (isMsePreload && isFinal && endSec !== null && Number.isFinite(session.activeMediaTime)) {
+      console.debug('[rtsubs] buffer final', {
+        endSec, playheadSec: session.activeMediaTime, leadSec: +(endSec - session.activeMediaTime).toFixed(1),
+        model: payload.modelTier, chunkSec: payload.audioSec, wallMs: payload.latencyMs
       });
     }
 
@@ -1915,6 +1944,18 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading') await forgetFullscreenFrame(updatedTabId);
+  if (changeInfo.url) {
+    // The captured tab went to another page or video (also YouTube SPA navigation): the
+    // overlay, MSE hook and media timeline of the old page are gone, so end the session.
+    const session = await getSession();
+    if (session.captureState === 'capturing' && updatedTabId === session.activeTabId) {
+      if (mediaPageChanged(session.activeTabUrl, changeInfo.url)) {
+        await stopCapture();
+        return;
+      }
+      await chrome.storage.session.set({ activeTabUrl: changeInfo.url });
+    }
+  }
   if (changeInfo.status !== 'complete') return;
   const session = await getSession();
   if (session.captureState !== 'capturing') return;
