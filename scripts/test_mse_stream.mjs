@@ -43,7 +43,10 @@ const ctx = {
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
-vm.runInContext(fs.readFileSync(new URL('../extension/offscreen/offscreen.js', import.meta.url), 'utf8'), ctx);
+// offscreen.js is an ES module (imports the browser engine); this test only drives the native WebSocket path.
+const offscreenSrc = fs.readFileSync(new URL('../extension/offscreen/offscreen.js', import.meta.url), 'utf8')
+  .replace(/^import .*$/m, 'const BrowserEngine = null, downloadModel = null;');
+vm.runInContext(offscreenSrc, ctx);
 
 const call = (message) => new Promise((resolve) => listener({ target: 'offscreen', ...message }, {}, resolve));
 const tick = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -51,7 +54,7 @@ const pcm = (sec) => Buffer.alloc(Math.round(sec * 32000)).toString('base64');
 const segment = (startSec, durationSec) =>
   call({ type: 'OFFSCREEN_MSE_SEGMENT', startSec, durationSec, pcmBase64: pcm(durationSec) });
 
-await call({ type: 'OFFSCREEN_START_MSE', tabId: 7, config: { serverUrl: 'ws://127.0.0.1:1' } });
+await call({ type: 'OFFSCREEN_START_MSE', tabId: 7, config: { serverUrl: 'ws://127.0.0.1:1', engine: 'native' } });
 await tick(5);
 
 // Three contiguous 2 s segments (the third 40 ms late, like AAC decode padding), then a jump.
