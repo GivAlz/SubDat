@@ -254,6 +254,9 @@ final class TranscriberSession {
     private var playbackRate: Double = 1.0
     private var isPaused = false
     private var isMuted = false
+    // Buffer mode (MSE preload) only: the video's playback position, sent by the extension
+    // while the buffered audio it streams runs ahead of it. Drives adaptive studio chunks.
+    private var playheadSec: Double?
 
     // Adaptive noise-floor VAD state
     private var rmsHistory: [Float] = []
@@ -416,7 +419,7 @@ final class TranscriberSession {
                     self.config.studioMode = studioNum.boolValue
                 }
                 if let studioChunk = obj["studioChunkSec"] as? NSNumber {
-                    self.config.studioChunkSec = max(5.0, min(20.0, studioChunk.doubleValue))
+                    self.config.studioChunkSec = max(5.0, min(30.0, studioChunk.doubleValue))
                 }
                 if let drm = obj["drm"] as? Bool {
                     self.config.drm = drm
@@ -454,6 +457,7 @@ final class TranscriberSession {
                 }
 
             case "reset":
+                self.playheadSec = nil
                 self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: true)
 
             case "flush":
@@ -465,6 +469,10 @@ final class TranscriberSession {
                 self.sendJSON(["type": "flushed"])
 
             case "mediaSync":
+                if let playhead = (obj["playheadSec"] as? NSNumber)?.doubleValue, playhead.isFinite {
+                    self.playheadSec = playhead // buffer mode: playback position only, no timeline change
+                    break
+                }
                 let currentTime = (obj["currentTime"] as? NSNumber)?.doubleValue
                 let paused = (obj["paused"] as? Bool) ?? ((obj["paused"] as? NSNumber)?.boolValue ?? self.isPaused)
                 let rawRate = (obj["playbackRate"] as? NSNumber)?.doubleValue
@@ -658,14 +666,16 @@ final class TranscriberSession {
         if config.studioMode {
             // Studio mode: accumulate long natural chunks with zero partial slicing.
             // 1. Natural pause commit once utterance has >= 0.4 s of audio
+            //    (buffer mode: only long pauses such as scene changes; the chunk target cuts the rest)
             let studioMinUtteranceSamples = (Self.sampleRate * 4) / 10 // 0.4 s
-            if trailingSilentSamples >= commitSamples && longBuffer.count >= studioMinUtteranceSamples {
+            let pauseSamples = playheadSec != nil ? (Self.studioBufferPauseMs * Self.sampleRate) / 1000 : commitSamples
+            if trailingSilentSamples >= pauseSamples && longBuffer.count >= studioMinUtteranceSamples {
                 commitPause(trimTrailingSilence: true)
                 return
             }
 
             // 2. Continuous speech without pause -> commit clean long studio chunk
-            if Double(longBuffer.count) / Double(Self.sampleRate) >= config.studioChunkSec {
+            if Double(longBuffer.count) / Double(Self.sampleRate) >= studioTargetSec() {
                 commitStudioChunk()
                 samplesSinceLongInfer = 0
                 samplesSinceFastInfer = 0
@@ -706,6 +716,21 @@ final class TranscriberSession {
             runFastTailPass()
             samplesSinceFastInfer = 0
         }
+    }
+
+    static let studioBufferPauseMs = 2000
+    static let studioMinChunkSec = 8.0
+    static let studioMaxChunkSec = 28.0 // cohere-metal takes up to 35 s natively
+    static let studioLeadMarginSec = 3.0
+
+    /// Studio chunk length to wait for. In buffer mode it is as long as the received audio
+    /// runs ahead of playback, minus a margin, clamped to 8–28 s: right after a seek (nothing
+    /// ahead) the first chunk is short; once well ahead chunks are long; and a machine that
+    /// falls behind gets shorter chunks. Without a playhead (lookahead) it is studioChunkSec.
+    private func studioTargetSec() -> Double {
+        guard let playhead = playheadSec else { return config.studioChunkSec }
+        let aheadSec = sampleToTimeSec(totalSamplesReceived) - playhead
+        return min(Self.studioMaxChunkSec, max(Self.studioMinChunkSec, aheadSec - Self.studioLeadMarginSec))
     }
 
     private var supportsWordTimestamps: Bool {
@@ -1343,7 +1368,6 @@ final class TranscriberSession {
                         latencyMs: wallMs,
                         audioSec: Double(slice.count) / Double(Self.sampleRate)
                     )
-                    rememberCommittedTail(words)
                 }
             }
         } catch {
@@ -1351,6 +1375,10 @@ final class TranscriberSession {
         }
 
         resetWindow(incrementId: true, resetTimeline: false)
+        // The whole window was committed, so the next window shares no audio with it:
+        // stripping its first words against this tail only deletes real repeats
+        // ("...say no?" / "No, I said maybe." lost the second "No").
+        lastCommittedTail.removeAll(keepingCapacity: false)
     }
 
     private func redactedLogText(_ text: String) -> String {
@@ -1754,6 +1782,15 @@ final class TranscriberSession {
             let wordEndAudioSec = (words[i].end - startSec) / rate
             let tailSec = audioSec - wordEndAudioSec
             if wordEndAudioSec >= minHeadSec && tailSec >= minTailSec && tailSec <= maxTailSec && Self.endsSentence(words[i].text) {
+                return i + 1
+            }
+        }
+
+        // 1b. Else the latest sentence boundary leaving any tail >= 1.5 s: a mid-sentence cut
+        //     leaves a lone fragment that recognizes badly (e.g. "...un po' di" | "più" -> "Ciao!")
+        for i in stride(from: words.count - 2, through: 0, by: -1) {
+            let wordEndAudioSec = (words[i].end - startSec) / rate
+            if wordEndAudioSec >= minHeadSec && audioSec - wordEndAudioSec >= minTailSec && Self.endsSentence(words[i].text) {
                 return i + 1
             }
         }
