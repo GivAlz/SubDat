@@ -70,6 +70,11 @@
 }
 
 @layer reset {
+  /* Component rules set display (flex, grid...), which would otherwise beat [hidden]. */
+  [hidden] {
+    display: none !important;
+  }
+
   body,
   h1,
   h2,
@@ -571,6 +576,59 @@
     font-size: 11px;
     color: var(--muted);
     word-break: break-word;
+  }
+
+  .stats-table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .stats-table th,
+  .stats-table td {
+    padding: 3px 4px;
+    text-align: end;
+    border-block-end: 1px solid var(--border);
+  }
+
+  .stats-table th:first-child,
+  .stats-table td:first-child {
+    text-align: start;
+  }
+
+  .stats-table th {
+    color: var(--muted);
+    font-weight: 600;
+  }
+
+  .stats-warn {
+    color: #b45309;
+    font-weight: 600;
+  }
+
+  .stats-bad {
+    color: #dc2626;
+    font-weight: 600;
+  }
+
+  .stats-alert {
+    font-size: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid;
+  }
+
+  .stats-alert-warn {
+    color: #92400e;
+    background: #fef3c7;
+    border-color: #f59e0b;
+  }
+
+  .stats-alert-bad {
+    color: #991b1b;
+    background: #fee2e2;
+    border-color: #ef4444;
   }
 
   @media (prefers-reduced-motion: reduce) {

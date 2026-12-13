@@ -35,8 +35,10 @@ Optional flags for `./setup.sh`:
 ## 3. Watch with subtitles
 
 1. Open any tab with audio and click the **RTSubs** toolbar icon.
-2. The local server **starts automatically** when the popup opens (the status pill shows *Starting server...* for a few seconds while the model loads, then turns green). You never need a terminal; the server stops by itself after 15 idle minutes without subtitles running, or when the browser quits.
+2. The local server **starts automatically** when the popup opens (the status pill shows *Starting server...* for a few seconds while the model loads, then turns green). You never need a terminal; the server stops by itself 5 minutes after subtitles stop, or when the browser quits.
 3. Pick the language and quality, then click **Start Live Subtitles**.
+4. Hover the subtitles to show the toolbar: drag it to move them, use **A- / A+** for the font size, drag the left/right edge of the subtitle box to make it wider (longer lines), the top/bottom edge to show more lines, or a corner for both at once. An enlarged box also keeps the last ~30 s of subtitles on screen instead of only the current cue; double-click an edge to reset that dimension.
+   Windowed and fullscreen sizes (font, width, lines) are remembered separately.
 
 ## Popup options
 
@@ -50,6 +52,8 @@ Optional flags for `./setup.sh`:
 ## Offline replay and `.srt` files
 
 - **Offline replay:** Whenever cached subtitles exist for the active video and selected language (Netflix, Disney+, Prime Video, YouTube, or any HTML5 `<video>`), the popup surfaces **Play Cached Subtitles (Offline)**. Clicking it injects the overlay directly in cache-only mode with zero audio capture and no local ASR server required.
+- **Transcription progress:** in Buffer Transcribe and Studio Lookahead, the first tab shows only the Stop button, a *Transcribed* bar with the percentage of the video already done (*Done* at the end; the transcribed time on a live stream with no known length) and the title of what is playing.
+- **Stats tab:** transcription speed for the running session (per-chunk time, average speed as a multiple of real time, chunks under 2× and 1.25×) and a summary of the last 20 sessions. It warns in red when transcription is barely keeping up with the audio (under 1.25×), and in yellow under 2× or when it runs under 30% of this machine's usual speed for that model.
 - **`.srt` import & export:** Click **Import .srt** in the Session Transcript card to load an external `.srt` file directly into IndexedDB for the current video and language (supporting multi-speaker `- ` dialogue lines), or **Save .srt** to export your session transcript.
 
 ## Studio Lookahead (cleaner subtitles)
@@ -66,6 +70,7 @@ Arabic (`ar`), German (`de`), Greek (`el`), English (`en`), Spanish (`es`), Fren
 - **Popup says "Auto-start unavailable":** the launcher is not registered for this extension ID. Run `scripts/install-native-host.sh` and reload the extension. If you moved the repository folder, or installed the extension under a different ID, run `scripts/install-native-host.sh <EXTENSION_ID>` (the ID is shown in `chrome://extensions`).
 - **Server pill stays on *Starting server...* or goes red:** check the server log at `$TMPDIR/rtsubs-server.log` (`/tmp/rtsubs-server.log` if `TMPDIR` is unset).
 - **Prefer running the server by hand:** run `./start-server.sh` in a terminal; the extension detects and uses it, and never stops a server it did not start.
+- **Buffer Transcribe falls back to live on a non-DRM site:** some sites play the video in an embedded player from another domain (e.g. `iene.mediaset.it` embeds `static3.mediasetplay.mediaset.it`). Click **Enable Buffer for this site** in the popup: it asks access for both domains and reloads the tab so the buffer hook can attach inside the player.
 - **Windows (native):** auto-start is not supported yet; run the server under WSL2 with `./start-server.sh`.
 
 ---
@@ -105,6 +110,10 @@ Local Native ASR & Diarization Server (http://127.0.0.1:8765/health + ws://127.0
   └─ Other OSes:   server/other/  (C11 + libcohere_asr*.a — OpenBLAS / CUDA / ROCm / Metal)
 ```
 
+### Overlay: engine and renderers
+
+`content/overlay.js` is the engine (state, video sync, cached cue timing, MSE); once per frame it builds a small render model that `content/overlay-renderer.js` draws in a closed Shadow DOM, sending user actions (font size, resize, stop) back. The engine and its renderer live in the top frame. Embedded players that go fullscreen inside a cross-origin iframe get a second renderer in that frame (`content/overlay-frame-host.js`, registered for granted origins): the frame reports `FRAME_RENDERER_FULLSCREEN`, and the service worker relays the engine's models to that frame (`RENDER_MODEL`) and its actions back to the engine (`RENDERER_ACTION`). Without it, the top-frame renderer shows above the fullscreen iframe through the popover top layer.
+
 ### Two-tier streaming & diarization pipeline
 
 Cohere Transcribe 2.0 is a bidirectional encoder-decoder ASR model designed for full clips (up to 35 s). Because native GPU inference transcribes multi-second windows in tens of milliseconds, both servers run the same streaming pipeline:
@@ -121,7 +130,7 @@ Cohere Transcribe 2.0 is a bidirectional encoder-decoder ASR model designed for 
 1. When the popup finds `/health` offline, it sends `ENSURE_SERVER` to the service worker, which calls `chrome.runtime.connectNative('com.rtsubs.server')`.
 2. Chrome launches `scripts/native-host.sh`, which runs `./start-server.sh` from the repository root (output in `$TMPDIR/rtsubs-server.log`), unless a server is already answering on `127.0.0.1:8765`.
 3. The popup polls `/health` for up to 90 s while the model loads.
-4. The open native port keeps the service worker alive. A `rtsubs-server-idle` alarm checks every 15 minutes; with no capture session running, the service worker disconnects the port.
+4. The open native port keeps the service worker alive. A `rtsubs-server-idle` alarm fires 5 minutes after the popup was last opened or subtitles were last stopped (re-arming while a capture runs); with no capture session running, the service worker disconnects the port.
 5. When the port closes (idle timeout, extension reload, browser quit), the host stops the server. If the server dies on its own, the host exits too, so the next popup open relaunches it.
 
 ## What `./setup.sh` installs
@@ -155,6 +164,8 @@ Server options:
 ## Studio Lookahead internals
 
 - **Non-DRM MSE sites (YouTube, etc.) — Single-Tab Pre-Loading:** RTSubs registers a lightweight `MAIN`-world `document_start` hook (`content/mse-hook.js`) that taps unencrypted `audio/*` MSE segments (`fMP4` / `WebM`) as the player naturally buffers 15–60 s ahead. Whenever no DRM (`video.mediaKeys`, `pssh`/`enca`/`sinf`, or WebM `ContentEncryption`) is present, RTSubs automatically skips opening a second tab and skips `tabCapture`, decoding buffered audio segments in-tab to 16 kHz PCM and streaming them into the local ASR server in **Studio Long-Chunk Mode** (`studioMode: true`). Subtitles land in IndexedDB ahead of the playhead with **zero warm-up delay** and **no second stream**.
+
+  **Buffer-mode chunking:** contiguous segments stream into one server window (a seek/flush per segment would cut words at every segment boundary), and the extension reports the video position (`mediaSync` with `playheadSec`). The server then sizes each chunk by its lead: it commits once the window holds `clamp(audio received ahead of playback − 3 s, 8 s, 28 s)`, cutting at the latest sentence end that leaves a 1.5–3 s tail (else any sentence end, else a word boundary). Right after a seek (no lead) the first chunk is short (~6 s committed); once the player has buffered well ahead chunks run to ~25 s; a machine that falls behind gets shorter chunks automatically. Only pauses of 2 s or more (scene changes) commit early, instead of the 650 ms live-mode pause.
 - **DRM sites (Netflix, Disney+, Prime Video) — Muted `3×`/`2×` Service Tab Fallback:**
   1. **Muted `3×` service lead tab (with automatic `2×` fallback):** Your current tab becomes the muted lead tab (`tabCapture` without speaker passthrough). RTSubs shrinks its `<video>` to `12×12` (`opacity: 0.01`, keeping playback active behind a full-page white service tab cover) so ABR players drop to the lowest video bitrate, runs playback at `3×` speed with `preservesPitch = false` (automatically falling back to `2×` if the player clamps speed, stalls/rebuffers, or mutes audio), and resamples the captured audio cleanly back down to `1×` 16 kHz PCM in the AudioWorklet (`48 kHz / 3 = 16 kHz` exact 1:1 ratio!) before streaming into the local ASR server in **Studio Long-Chunk Mode** (`studioMode: true`, `studioChunkSec: 10`).
   2. **Foreground viewer tab:** RTSubs opens the same URL in a foreground viewer tab, holds it paused for ~3.5 s while the `3×` lead tab builds the 10 s cushion (`Buffering studio lookahead at 3.0× (4 / 10 s)...`), and automatically resumes playback once ready — rendering 100% definitive, zero-jitter cached subtitles as studio chunks finalize.
@@ -169,8 +180,9 @@ Both native servers expose the exact same local API on `127.0.0.1:8765`:
 - `WS /ws`:
   - **Client → Server (Binary):** 16 kHz mono signed 16-bit little-endian PCM (`s16le`)
   - **Client → Server (Text JSON):**
-    - `{"type":"config","language":"auto","mode":"clean","qualityMode":"nano"|"hybrid"|"2b","scriptFilter":true,"studioMode":false,"studioChunkSec":10,"stepMs":300,"longStepMs":1200,"tailWindowSec":3.5,"silenceCommitMs":650,"maxWindowSec":22,"silenceThreshold":0.008}`
+    - `{"type":"config","language":"auto","mode":"clean","qualityMode":"nano"|"hybrid"|"2b","scriptFilter":true,"studioMode":false,"studioChunkSec":10,"stepMs":300,"longStepMs":1200,"tailWindowSec":3.5,"silenceCommitMs":650,"maxWindowSec":22,"silenceThreshold":0.008}` (`studioChunkSec` is clamped to 5–30 s and applies when no `playheadSec` was sent)
     - `{"type":"mediaSync","currentTime":124.5,"playbackRate":1.0,"paused":false}` — anchor subtitle timestamps to video media time
+    - `{"type":"mediaSync","playheadSec":118.2}` — buffer mode only: the video's playback position, which the streamed audio runs ahead of; studio chunks are then sized by that lead (see Buffer-mode chunking). Cleared by `reset`.
     - `{"type":"seek","currentTime":42.0}` — reset active audio window on seek while preserving learned speaker centroids
     - `{"type":"muteAsr","muted":true}` — pause/resume ASR inference during cached IndexedDB replay
     - `{"type":"reset"}` — reset timeline, audio buffer, and speaker clusters

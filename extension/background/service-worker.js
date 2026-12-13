@@ -33,10 +33,12 @@ const MAX_TRANSCRIPT_ITEMS = 5000;
 const DRM_PURGE_ALARM_NAME = 'rtsubs-drm-purge';
 const NATIVE_HOST_NAME = 'com.rtsubs.server';
 const SERVER_IDLE_ALARM_NAME = 'rtsubs-server-idle';
-const SERVER_IDLE_MINUTES = 15;
+const SERVER_IDLE_MINUTES = 5;
 const DRM_TAB_MAP_KEY = 'rtsubsDrmTabMap';
 const DRM_WINDOW_REFRESH_DELTA_SEC = 6;
 const DYNAMIC_MSE_SCRIPT_ID = 'rtsubs-dynamic-mse-hook';
+const DYNAMIC_FRAME_RENDERER_ID = 'rtsubs-frame-renderer';
+const FULLSCREEN_FRAMES_KEY = 'rtsubsFullscreenFrames'; // { [tabId]: frameId } of a fullscreen frame renderer
 
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:8765',
@@ -57,7 +59,11 @@ const DEFAULT_SETTINGS = {
   fontSize: 22,
   maxLines: 2,
   maxCharsPerLine: 42,
-  overlayOpacity: 0.82
+  overlayOpacity: 0.82,
+  // Fullscreen sizes, kept apart from the windowed ones (null: auto / use fontSize).
+  fullscreenFontSize: null,
+  fullscreenCaptionWidth: null,
+  fullscreenCaptionLines: null
 };
 
 const DEFAULT_SESSION = {
@@ -84,6 +90,7 @@ const DEFAULT_SESSION = {
   lookaheadUrl: '',
   usingCache: false,
   cachedCueCount: 0,
+  transcribedSec: 0,
   detectedAudioLanguage: null,
   detectedAudioLabel: '',
   detectedAudioSource: null, // 'player' | 'text' | null
@@ -139,6 +146,67 @@ async function updateBadge(captureState, wsState, captureMode = 'live') {
   } catch {
     // Ignore badge errors
   }
+}
+
+// Transcription speed stats: the server reports, per final chunk, its wall time
+// (latencyMs) and audio length (audioSec). The running session lives in
+// storage.session; on stop it is summarised into a short history in storage.local.
+const SPEED_STATS_KEY = 'speedStats';
+const SPEED_HISTORY_KEY = 'speedHistory';
+const SPEED_HISTORY_MAX = 20;
+const SPEED_RECENT_MAX = 20;
+// Absolute limits (x real time). Under 1x subtitles fall behind; the popup also compares
+// against this machine's usual speed per model, computed from the history.
+const SLOW_CHUNK_SPEED = 2;
+const VERY_SLOW_CHUNK_SPEED = 1.25;
+let speedStatsChain = Promise.resolve(); // serialises the read-modify-writes below
+
+function recordSpeedSample(mode, sample) {
+  speedStatsChain = speedStatsChain.then(async () => {
+    const { [SPEED_STATS_KEY]: current } = await chrome.storage.session.get(SPEED_STATS_KEY);
+    const stats = current || {
+      startedAt: Date.now(), mode, chunks: 0, audioSec: 0, wallMs: 0, maxMs: 0,
+      slowChunks: 0, verySlowChunks: 0, models: {}, recent: []
+    };
+    stats.chunks += 1;
+    stats.audioSec += sample.audioSec;
+    stats.wallMs += sample.ms;
+    stats.maxMs = Math.max(stats.maxMs, sample.ms);
+    if (sample.ms * SLOW_CHUNK_SPEED > sample.audioSec * 1000) stats.slowChunks += 1;
+    if (sample.ms * VERY_SLOW_CHUNK_SPEED > sample.audioSec * 1000) stats.verySlowChunks += 1;
+    const perModel = stats.models[sample.model] || { chunks: 0, audioSec: 0, wallMs: 0 };
+    perModel.chunks += 1;
+    perModel.audioSec += sample.audioSec;
+    perModel.wallMs += sample.ms;
+    stats.models[sample.model] = perModel;
+    stats.recent = [...stats.recent, sample].slice(-SPEED_RECENT_MAX);
+    stats.updatedAt = Date.now();
+    await chrome.storage.session.set({ [SPEED_STATS_KEY]: stats });
+  }).catch(() => {});
+}
+
+function archiveSpeedStats() {
+  speedStatsChain = speedStatsChain.then(async () => {
+    const { [SPEED_STATS_KEY]: current } = await chrome.storage.session.get(SPEED_STATS_KEY);
+    await chrome.storage.session.remove(SPEED_STATS_KEY);
+    if (!current?.chunks) return;
+    const { recent, ...summary } = current;
+    const { [SPEED_HISTORY_KEY]: history = [] } = await chrome.storage.local.get(SPEED_HISTORY_KEY);
+    await chrome.storage.local.set({ [SPEED_HISTORY_KEY]: [...history, summary].slice(-SPEED_HISTORY_MAX) });
+  }).catch(() => {});
+  return speedStatsChain;
+}
+
+// Seconds of the active video already transcribed (or processed as silence), for the
+// popup's "x% transcribed" line.
+function coveredSec(ranges) {
+  return (Array.isArray(ranges) ? ranges : []).reduce((sum, [start, end]) => sum + Math.max(0, end - start), 0);
+}
+
+async function markCoveredAndTrack(...args) {
+  const cache = await markCoveredSpan(...args);
+  await chrome.storage.session.set({ transcribedSec: coveredSec(cache.coveredRanges) });
+  return cache;
 }
 
 // Chrome launches scripts/native-host.sh on connectNative; the host runs the ASR
@@ -204,10 +272,10 @@ async function closeOffscreenDocument() {
   }
 }
 
-async function sendToTab(tabId, message) {
+async function sendToTab(tabId, message, options = {}) {
   if (tabId == null) return false;
   try {
-    await chrome.tabs.sendMessage(tabId, message);
+    await chrome.tabs.sendMessage(tabId, message, options);
     return true;
   } catch {
     return false;
@@ -385,6 +453,7 @@ async function handleAudioLanguageUpdate(
     const sessionUpdate = {
       ...langPatch,
       cachedCueCount: cache.cues.length,
+      transcribedSec: coveredSec(cache.coveredRanges),
       transcript: isDrm ? [] : cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
       lastSubtitle: null,
       usingCache: isCacheOnly || isLookahead || isMsePreload
@@ -460,35 +529,62 @@ async function syncDynamicMseContentScript() {
       new Set(origins.filter((pattern) => !isStaticOrExcludedMseOrigin(pattern)))
     );
 
-    const existing = await chrome.scripting.getRegisteredContentScripts({
-      ids: [DYNAMIC_MSE_SCRIPT_ID]
-    });
-    const isRegistered = Array.isArray(existing) && existing.length > 0;
+    const ids = [DYNAMIC_MSE_SCRIPT_ID, DYNAMIC_FRAME_RENDERER_ID];
+    const existing = await chrome.scripting.getRegisteredContentScripts({ ids });
+    const registeredIds = (existing || []).map((script) => script.id);
 
     if (matches.length === 0) {
-      if (isRegistered) {
-        await chrome.scripting.unregisterContentScripts({ ids: [DYNAMIC_MSE_SCRIPT_ID] });
+      if (registeredIds.length > 0) {
+        await chrome.scripting.unregisterContentScripts({ ids: registeredIds });
       }
       return;
     }
 
-    const scriptDef = {
-      id: DYNAMIC_MSE_SCRIPT_ID,
-      js: ['content/mse-hook.js'],
-      matches,
-      runAt: 'document_start',
-      world: 'MAIN',
-      persistAcrossSessions: true
-    };
+    const scriptDefs = [
+      {
+        id: DYNAMIC_MSE_SCRIPT_ID,
+        js: ['content/mse-hook.js'],
+        matches,
+        runAt: 'document_start',
+        world: 'MAIN',
+        allFrames: true, // embedded players (cross-origin iframes) buffer audio in their own frame
+        persistAcrossSessions: true
+      },
+      {
+        // Draws the captions inside a fullscreen player frame (overlay-frame-host.js)
+        id: DYNAMIC_FRAME_RENDERER_ID,
+        js: ['content/overlay-renderer.js', 'content/overlay-frame-host.js'],
+        matches,
+        runAt: 'document_idle',
+        world: 'ISOLATED',
+        allFrames: true,
+        persistAcrossSessions: true
+      }
+    ];
 
-    if (isRegistered) {
-      await chrome.scripting.updateContentScripts([scriptDef]);
-    } else {
-      await chrome.scripting.registerContentScripts([scriptDef]);
-    }
+    const toUpdate = scriptDefs.filter((def) => registeredIds.includes(def.id));
+    const toRegister = scriptDefs.filter((def) => !registeredIds.includes(def.id));
+    if (toUpdate.length > 0) await chrome.scripting.updateContentScripts(toUpdate);
+    if (toRegister.length > 0) await chrome.scripting.registerContentScripts(toRegister);
   } catch {
     // Ignore registration errors if permissions are restricted or changing
   }
+}
+
+async function readFullscreenFrames() {
+  const stored = await chrome.storage.session.get(FULLSCREEN_FRAMES_KEY);
+  return { ...(stored?.[FULLSCREEN_FRAMES_KEY] || {}) };
+}
+
+// Forget a tab's fullscreen frame renderer: hide it and hand rendering back to the engine.
+async function forgetFullscreenFrame(tabId) {
+  const frames = await readFullscreenFrames();
+  if (frames[tabId] == null) return;
+  const frameId = frames[tabId];
+  delete frames[tabId];
+  await chrome.storage.session.set({ [FULLSCREEN_FRAMES_KEY]: frames });
+  await sendToTab(tabId, { type: 'RENDER_MODEL', model: { visible: false } }, { frameId });
+  await sendToTab(tabId, { type: 'FULLSCREEN_RENDERER_STATE', active: false }, { frameId: 0 });
 }
 
 async function readDrmTabMap() {
@@ -698,6 +794,7 @@ async function startCapture({
     activeIsDrm: initialIsDrm,
     usingCache: false,
     cachedCueCount: 0,
+    transcribedSec: 0,
     ...initialLangState,
     lastError: '',
     wsState: 'connecting',
@@ -765,6 +862,7 @@ async function startCapture({
       lookaheadUrl: '',
       usingCache: false,
       cachedCueCount: 0,
+      transcribedSec: 0,
       ...RESET_AUDIO_LANG_STATE,
       wsState: 'disconnected',
       lastError: message
@@ -824,6 +922,7 @@ async function startLookahead({
     lookaheadUrl: tabUrl || '',
     usingCache: true,
     cachedCueCount: 0,
+    transcribedSec: 0,
     ...initialLangState,
     lastError: '',
     wsState: 'connecting',
@@ -914,7 +1013,7 @@ async function startLookahead({
     await ensureAudioLangProbe(createdViewerTabId);
     await chrome.scripting.executeScript({
       target: { tabId: createdViewerTabId },
-      files: ['content/overlay.js']
+      files: ['content/overlay-renderer.js', 'content/overlay.js']
     });
 
     const latestAfterInject = await getSession();
@@ -962,6 +1061,7 @@ async function startLookahead({
       lookaheadUrl: targetUrl,
       usingCache: true,
       cachedCueCount: initialCache ? initialCache.cues.length : 0,
+      transcribedSec: initialCache ? coveredSec(initialCache.coveredRanges) : 0,
       effectiveCacheLanguage: effLang.cacheLanguage,
       effectiveAsrLanguage: effLang.asrLanguage,
       transcript: resolvedIsDrm ? [] : (initialCache ? initialCache.cues.slice(-MAX_TRANSCRIPT_ITEMS) : []),
@@ -1031,6 +1131,7 @@ async function startLookahead({
       lookaheadUrl: '',
       usingCache: false,
       cachedCueCount: 0,
+      transcribedSec: 0,
       ...RESET_AUDIO_LANG_STATE,
       wsState: 'disconnected',
       lastError: message
@@ -1293,6 +1394,7 @@ async function startCacheOnly({
     lastDrmWindowCenter: resolvedIsDrm ? 0 : null,
     usingCache: true,
     cachedCueCount: cache.cues.length,
+    transcribedSec: coveredSec(cache.coveredRanges),
     ...initialLangState,
     wsState: 'disconnected',
     lastError: '',
@@ -1366,6 +1468,7 @@ async function startMseLookahead({
     lookaheadUrl: '',
     usingCache: true,
     cachedCueCount: 0,
+    transcribedSec: 0,
     ...initialLangState,
     lastError: '',
     wsState: 'connecting',
@@ -1403,6 +1506,7 @@ async function startMseLookahead({
       lastDrmWindowCenter: null,
       usingCache: true,
       cachedCueCount: initialCache.cues.length,
+      transcribedSec: coveredSec(initialCache.coveredRanges),
       transcript: initialCache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
       lastError: ''
     });
@@ -1443,6 +1547,7 @@ async function startMseLookahead({
       activeMediaTime: null,
       usingCache: false,
       cachedCueCount: 0,
+      transcribedSec: 0,
       ...RESET_AUDIO_LANG_STATE,
       wsState: 'disconnected',
       lastError: message
@@ -1457,6 +1562,9 @@ async function stopCapture({ closedTabId = null } = {}) {
   if (session.captureState === 'idle' || session.captureState === 'stopping') {
     return { ok: true };
   }
+
+  // Restart the idle countdown so the server stops SERVER_IDLE_MINUTES after the last use.
+  if (nativeServerPort) await chrome.alarms.create(SERVER_IDLE_ALARM_NAME, { delayInMinutes: SERVER_IDLE_MINUTES });
 
   const prevTabId = session.activeTabId;
   const leadTabId = session.leadTabId;
@@ -1524,6 +1632,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       wsState: 'disconnected',
       audioRms: 0
     });
+    await archiveSpeedStats();
     await updateBadge('idle', 'disconnected', 'live');
     await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
   }
@@ -1613,6 +1722,15 @@ async function handleAsrEvent(tabId, payload) {
       timestamp: Date.now()
     };
 
+    if (isFinal && payload.latencyMs > 0 && payload.audioSec > 0) {
+      recordSpeedSample(session.captureMode, {
+        audioSec: payload.audioSec,
+        ms: payload.latencyMs,
+        model: payload.modelTier || 'unknown',
+        at: Date.now()
+      });
+    }
+
     const isDrm = resolveIsDrm(session);
     const nextState = isDrm
       ? { lastSubtitle: null, transcript: [], lastError: '' }
@@ -1644,6 +1762,7 @@ async function handleAsrEvent(tabId, payload) {
           nextState.transcript = updatedCache.cues.slice(-MAX_TRANSCRIPT_ITEMS);
         }
         nextState.cachedCueCount = updatedCache.cues.length;
+        nextState.transcribedSec = coveredSec(updatedCache.coveredRanges);
       } else if (!isDrm) {
         const history = Array.isArray(session.transcript) ? [...session.transcript] : [];
         const existingIdx = history.findIndex((item) => item.id === subtitle.id);
@@ -1792,6 +1911,7 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
+  if (changeInfo.status === 'loading') await forgetFullscreenFrame(updatedTabId);
   if (changeInfo.status !== 'complete') return;
   const session = await getSession();
   if (session.captureState !== 'capturing') return;
@@ -1830,6 +1950,7 @@ chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener(async (closedTabId) => {
   await handleDrmTabClosed(closedTabId);
+  await forgetFullscreenFrame(closedTabId);
   const session = await getSession();
   if (session.captureState === 'idle') return;
   const isTrackedTab =
@@ -1880,6 +2001,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        // Fullscreen frame renderer <-> top-frame engine (frame 0), see overlay-frame-host.js.
+        case 'FRAME_RENDERER_FULLSCREEN': {
+          const tabId = sender.tab?.id;
+          if (tabId == null || sender.frameId == null) {
+            sendResponse({ ok: false });
+            break;
+          }
+          const frames = await readFullscreenFrames();
+          if (message.active) {
+            frames[tabId] = sender.frameId;
+          } else if (frames[tabId] === sender.frameId) {
+            delete frames[tabId];
+          } else {
+            sendResponse({ ok: true }); // a frame we no longer track left fullscreen
+            break;
+          }
+          await chrome.storage.session.set({ [FULLSCREEN_FRAMES_KEY]: frames });
+          await sendToTab(tabId, { type: 'FULLSCREEN_RENDERER_STATE', active: Boolean(message.active) }, { frameId: 0 });
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'RENDER_MODEL_RELAY': {
+          const tabId = sender.tab?.id;
+          const frameId = tabId != null && sender.frameId === 0 ? (await readFullscreenFrames())[tabId] : null;
+          if (frameId != null) {
+            await sendToTab(tabId, { type: 'RENDER_MODEL', model: message.model }, { frameId });
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'FRAME_RENDERER_ACTION': {
+          if (sender.tab?.id != null && message.action) {
+            await sendToTab(sender.tab.id, { type: 'RENDERER_ACTION', action: message.action }, { frameId: 0 });
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+
         case 'MSE_DECODED_SEGMENT': {
           const session = await getSession();
           if (
@@ -1914,7 +2075,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (Number.isFinite(startSec) && Number.isFinite(durationSec) && durationSec > 0) {
               const settings = await getSettings();
               const { cacheLanguage } = getSessionEffectiveLanguages(settings, session);
-              const updatedCache = await markCoveredSpan(
+              const updatedCache = await markCoveredAndTrack(
                 session.activeMediaKey,
                 cacheLanguage,
                 session.activeTabTitle,
@@ -2027,6 +2188,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const sessionPatch = {
             transcript: isDrm ? [] : record.cues.slice(-MAX_TRANSCRIPT_ITEMS),
             cachedCueCount: record.cues.length,
+            transcribedSec: coveredSec(record.coveredRanges),
             ...(isDrm ? { activeIsDrm: true, lastSubtitle: null } : {}),
             lastError: ''
           };
@@ -2144,6 +2306,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await chrome.storage.session.set({
                 transcript: isDrm ? [] : cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
                 cachedCueCount: cache.cues.length,
+                transcribedSec: coveredSec(cache.coveredRanges),
                 usingCache: isCacheOnly || isLookahead || isMsePreload,
                 lastSubtitle: null
               });
@@ -2306,7 +2469,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const maxSpanDt = Math.max(3.5, 3.5 * actualRate);
             if (dt >= 0.25 && dt <= maxSpanDt) {
               const { cacheLanguage } = getSessionEffectiveLanguages(settings, activeSession);
-              const updatedCache = await markCoveredSpan(
+              const updatedCache = await markCoveredAndTrack(
                 resolvedMediaKey,
                 cacheLanguage,
                 activeSession.activeTabTitle,
@@ -2389,6 +2552,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const initPatch = {
               activeMediaKey: incomingMediaKey,
               cachedCueCount: cache.cues.length,
+              transcribedSec: coveredSec(cache.coveredRanges),
               transcript: isDrm ? [] : cache.cues.slice(-MAX_TRANSCRIPT_ITEMS)
             };
             await chrome.storage.session.set(initPatch);
@@ -2535,6 +2699,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
 
+          const rawDuration = Number(message.duration);
+          if (Number.isFinite(rawDuration) && rawDuration > 0 && rawDuration !== session.activeMediaDuration) {
+            await chrome.storage.session.set({ activeMediaDuration: rawDuration });
+          }
+
           const isCacheOnly = session.captureMode === 'cache-only';
           const isMsePreload = session.captureMode === 'mse-preload';
           const mediaKey =
@@ -2572,6 +2741,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 activeIsDrm: isDrm,
                 usingCache: isCacheOnly || isMsePreload,
                 cachedCueCount: cache.cues.length,
+                transcribedSec: coveredSec(cache.coveredRanges),
                 transcript: isDrm ? [] : cache.cues.slice(-MAX_TRANSCRIPT_ITEMS),
                 lastSubtitle: null,
                 ...initialLangState
@@ -2609,6 +2779,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 activeMediaTime: null,
                 usingCache: isMsePreload,
                 cachedCueCount: 0,
+                transcribedSec: 0,
                 ...clearedLangState
               });
               if (!isCacheOnly && prevEff.asrLanguage !== clearedLangState.effectiveAsrLanguage) {
@@ -2679,7 +2850,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               const dt = currentTime - session.activeMediaTime;
               if (dt >= 0.25 && dt <= 3.5) {
                 const { cacheLanguage } = getSessionEffectiveLanguages(settings, activeSession);
-                const updatedCache = await markCoveredSpan(
+                const updatedCache = await markCoveredAndTrack(
                   mediaKey,
                   cacheLanguage,
                   activeSession.activeTabTitle,
@@ -2698,7 +2869,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
           }
 
-          if (!isCacheOnly && !isMsePreload && currentTime !== null) {
+          // Buffer mode forwards it too: the server sizes its chunks by how far ahead of playback it is.
+          if (!isCacheOnly && currentTime !== null) {
             await sendToOffscreen({
               type: 'OFFSCREEN_MEDIA_SYNC',
               currentTime,
@@ -2801,6 +2973,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             transcript: [],
             lastSubtitle: null,
             cachedCueCount: 0,
+            transcribedSec: 0,
             usingCache: isCacheOnly || isLookahead || isMsePreload
           });
           if (overlayTabId != null) {

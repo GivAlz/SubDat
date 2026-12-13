@@ -1,8 +1,9 @@
 /**
- * RTSubs floating real-time subtitle overlay (content script).
- * Runs inside an isolated Shadow DOM with Popover API top-layer support so
- * subtitles stay visible even over fullscreen videos, and batches visual DOM
- * updates via requestAnimationFrame.
+ * RTSubs floating real-time subtitle overlay (content script) — the engine.
+ * Owns state, video sync, cached cues and MSE decoding, picks the segments on
+ * screen, and once per animation frame hands a render model to the renderer
+ * (overlay-renderer.js, injected first), which draws it in a closed Shadow DOM
+ * with Popover API top-layer support and does the line layout below.
  *
  * Broadcast-style rolling caption renderer:
  * - Enforces a strict visible line budget (maxLines) by taking the LAST N
@@ -20,8 +21,9 @@
   const HOST_ID = 'rtsubs-overlay-host';
   const MAX_FINAL_ITEMS = 4;
   const FINAL_MAX_AGE_MS = 10000;
+  const RESIZED_HISTORY_SEC = 30; // history kept on screen once the user enlarges the box
+  const RESIZED_MAX_FINAL_ITEMS = 12;
   const AUTO_CLEAR_MS = 4000;
-  const MIN_SENTENCE_BREAK_CHARS = 26;
   const MAX_ANNOUNCED_IDS = 120;
   const MEDIA_SYNC_THROTTLE_MS = 1000;
   const VIEWER_SYNC_THROTTLE_MS = 500;
@@ -38,15 +40,6 @@
   const CUE_MIN_GAP_SEC = 0.04;
   const DRM_KEEPALIVE_INTERVAL_MS = 20000;
 
-  const SPEAKER_PALETTE = [
-    '#FFFFFF',
-    '#FDE047',
-    '#67E8F9',
-    '#FDA4AF',
-    '#86EFAC',
-    '#C4B5FD'
-  ];
-
   const state = {
     visible: false,
     status: 'idle', // 'listening' | 'ready' | 'connecting' | 'reconnecting' | 'error'
@@ -56,16 +49,21 @@
     hasReceivedSubtitle: false,
     finals: [], // [{ id, speakerId, confirmedText, liveText, words, isFinal, updatedAt }]
     live: null, // { id, speakerId, confirmedText, liveText, words, isFinal, updatedAt } | null
-    lastRenderedSpeakerId: null,
+    speakerEpoch: 0, // bumped to make the renderer forget the last rendered speaker
     announcedFinalIds: new Set(),
     pendingAnnouncements: [],
     settings: {
       fontSize: 22,
       maxLines: 2,
       maxCharsPerLine: 42,
-      overlayOpacity: 0.82
+      overlayOpacity: 0.82,
+      captionWidth: null, // px once the user drags a side edge of the caption box
+      captionLines: null, // line count once the user drags the top/bottom edge
+      // Fullscreen keeps its own sizes (null: auto; font size null: use fontSize).
+      fullscreenFontSize: null,
+      fullscreenCaptionWidth: null,
+      fullscreenCaptionLines: null
     },
-    position: null, // { x, y } once user drags
     rafPending: false,
     autoClearTimer: null,
     // Video time sync & cached replay state
@@ -94,13 +92,25 @@
     cachedRenderKey: ''
   };
 
-  let hostEl = null;
-  let shadowRoot = null;
-  let containerEl = null;
-  let linesEl = null;
-  let liveRegionEl = null;
-  let statusBadgeEl = null;
-  let latencyEl = null;
+  // Pure helpers shared with the renderer (overlay-renderer.js is injected first).
+  const {
+    clampMaxLines,
+    clampMaxCharsPerLine,
+    clampFontSize,
+    clampOpacity,
+    clampCaptionLines,
+    normalizeSpeakerId,
+    cleanText,
+    tokenizeText,
+    segmentFullText,
+    cuePageAt
+  } = globalThis.__rtsubsOverlayLayout;
+  const renderer = globalThis.__rtsubsCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
+
+  // True while a renderer inside the fullscreen player frame (overlay-frame-host.js)
+  // draws the captions; the engine then relays its render models through the service worker.
+  let remoteFullscreen = false;
+  let lastRelayedModel = '';
 
   let boundVideo = null;
   let videoEventHandlers = null;
@@ -123,7 +133,77 @@
   let audioLangProbeSeq = 0;
   const audioLangProbePending = new Map();
 
+  // Stand-in for a <video> inside a cross-origin player iframe, fed by REMOTE_VIDEO
+  // messages from mse-hook.js in that frame. Read-only (play()/pause() do nothing):
+  // embedded non-DRM players are buffered via MSE, which never drives playback.
+  class RemoteVideo extends EventTarget {
+    constructor() {
+      super();
+      this.reportedTime = 0;
+      this.paused = true;
+      this.playbackRate = 1;
+      this.duration = NaN;
+      this.readyState = 0;
+      this.mediaKeys = null;
+      this.lastSeen = -Infinity;
+      this.sourceWindow = null;
+    }
+    get isConnected() {
+      return performance.now() - this.lastSeen < 5000;
+    }
+    // Reports arrive ~4x/s: extrapolate while playing so cue timing stays smooth.
+    get currentTime() {
+      if (this.paused) return this.reportedTime;
+      return this.reportedTime + ((performance.now() - this.lastSeen) / 1000) * this.playbackRate;
+    }
+    getBoundingClientRect() {
+      return { width: 0, height: 0 };
+    }
+    play() {
+      return Promise.resolve();
+    }
+    pause() {}
+    update(msg, sourceWindow) {
+      // Follow one player frame; switch only when it goes quiet.
+      if (this.sourceWindow && this.sourceWindow !== sourceWindow && this.isConnected) return;
+      this.sourceWindow = sourceWindow;
+      this.lastSeen = performance.now();
+      this.reportedTime = Number(msg.currentTime) || 0;
+      this.paused = Boolean(msg.paused);
+      this.playbackRate = Number(msg.playbackRate) || 1;
+      this.duration = Number(msg.duration);
+      this.readyState = Number(msg.readyState) || 0;
+      this.mediaKeys = msg.drm ? {} : null;
+      if (msg.event && msg.event !== 'heartbeat') this.dispatchEvent(new Event(msg.event));
+    }
+  }
+  const remoteVideo = new RemoteVideo();
+
+  // Every frame window in this page (cross-origin frames allow frames/length access).
+  function forEachPageFrame(fn, win = window, depth = 0) {
+    if (depth > 3) return;
+    for (let i = 0; i < win.frames.length; i += 1) {
+      fn(win.frames[i]);
+      forEachPageFrame(fn, win.frames[i], depth + 1);
+    }
+  }
+
+  function isPageFrame(source) {
+    let found = false;
+    forEachPageFrame((f) => {
+      if (f === source) found = true;
+    });
+    return found;
+  }
+
+  // MSE hook commands go to this frame and to hooks inside embedded player frames.
+  function postToMseHooks(msg) {
+    window.postMessage(msg, '*');
+    forEachPageFrame((f) => f.postMessage(msg, '*'));
+  }
+
   function hasDrmOnPage() {
+    if (remoteVideo.isConnected && remoteVideo.mediaKeys != null) return true;
     const videos = collectVideos(document);
     for (let i = 0; i < videos.length; i += 1) {
       if (videos[i] && videos[i].mediaKeys != null) {
@@ -188,9 +268,12 @@
     return new Promise((resolve) => {
       mseProbeSeq += 1;
       const requestId = mseProbeSeq;
+      // Several hooks may answer (top frame + embedded player frame): resolve on the
+      // first one with audio available, else with the best answer at the timeout.
+      let fallback = null;
       const timer = setTimeout(() => {
         mseProbePending.delete(requestId);
-        resolve({
+        resolve(fallback || {
           hookInstalled: false,
           available: false,
           encrypted: hasDrmOnPage(),
@@ -200,15 +283,17 @@
       }, timeoutMs);
 
       mseProbePending.set(requestId, (status) => {
-        clearTimeout(timer);
-        resolve(status);
+        if (status.available) {
+          clearTimeout(timer);
+          mseProbePending.delete(requestId);
+          resolve(status);
+        } else if (!fallback || (status.hookInstalled && !fallback.hookInstalled)) {
+          fallback = status;
+        }
       });
 
       try {
-        window.postMessage(
-          { source: 'rtsubs-ext', type: 'MSE_PROBE', requestId },
-          '*'
-        );
+        postToMseHooks({ source: 'rtsubs-ext', type: 'MSE_PROBE', requestId });
       } catch {
         clearTimeout(timer);
         mseProbePending.delete(requestId);
@@ -293,10 +378,7 @@
     }
     const safeFrom = Number.isFinite(Number(fromTime)) ? Math.max(0, Number(fromTime)) : 0;
     try {
-      window.postMessage(
-        { source: 'rtsubs-ext', type: 'MSE_START', fromTime: safeFrom },
-        '*'
-      );
+      postToMseHooks({ source: 'rtsubs-ext', type: 'MSE_START', fromTime: safeFrom });
     } catch {
       // Ignore postMessage failures
     }
@@ -305,7 +387,7 @@
   async function stopMseStream() {
     mseProcessedKeys.clear();
     try {
-      window.postMessage({ source: 'rtsubs-ext', type: 'MSE_STOP' }, '*');
+      postToMseHooks({ source: 'rtsubs-ext', type: 'MSE_STOP' });
     } catch {
       // Ignore postMessage failures
     }
@@ -431,7 +513,10 @@
   }
 
   window.addEventListener('message', (event) => {
-    if (event.source !== window || !event.data) return;
+    if (!event.data) return;
+    const fromPlayerFrame =
+      event.source !== window && event.data.source === 'rtsubs-mse' && isPageFrame(event.source);
+    if (event.source !== window && !fromPlayerFrame) return;
     const msg = event.data;
 
     if (msg.source === 'rtsubs-audio-lang') {
@@ -472,10 +557,14 @@
 
     if (msg.source !== 'rtsubs-mse') return;
 
+    if (msg.type === 'REMOTE_VIDEO') {
+      if (fromPlayerFrame) remoteVideo.update(msg, event.source);
+      return;
+    }
+
     if (msg.type === 'MSE_STATUS') {
       const resolver = mseProbePending.get(msg.requestId);
       if (resolver) {
-        mseProbePending.delete(msg.requestId);
         resolver({
           hookInstalled: Boolean(msg.hookInstalled),
           available: Boolean(msg.available) && !msg.encrypted && !hasDrmOnPage(),
@@ -594,7 +683,7 @@
 
   function findActiveVideo() {
     const videos = collectVideos(document);
-    if (videos.length === 0) return null;
+    if (videos.length === 0) return remoteVideo.isConnected ? remoteVideo : null;
 
     let bestPlaying = null;
     let bestPlayingArea = -1;
@@ -619,7 +708,7 @@
       }
     }
 
-    return bestPlaying || bestVisible;
+    return bestPlaying || bestVisible || (remoteVideo.isConnected ? remoteVideo : null);
   }
 
   function deriveMediaKey(urlString = window.location.href, hasVideo = Boolean(boundVideo || findActiveVideo())) {
@@ -756,6 +845,7 @@
   function findActiveCachedCues(t) {
     if (!Number.isFinite(t) || state.cachedCueTimings.length === 0) return [];
     const active = [];
+    const history = [];
 
     for (let i = 0; i < state.cachedCueTimings.length; i += 1) {
       const entry = state.cachedCueTimings[i];
@@ -786,13 +876,15 @@
           }
         }
         active.push(entry.cue);
+      } else if (effectiveEnd >= t - RESIZED_HISTORY_SEC) {
+        history.push(entry.cue);
       }
     }
 
-    if (active.length > 0) {
-      return active.slice(-2);
-    }
-    return [];
+    // Long cues show the page being spoken, not just their last lines.
+    const settings = { ...state.settings, ...sizeSettings() };
+    const shown = active.slice(-2).map((cue) => cuePageAt(cue, t, settings));
+    return isCaptionResized() ? [...history, ...shown] : shown;
   }
 
   function sendMediaSync(video, force = false) {
@@ -896,13 +988,13 @@
     if (normalized) {
       state.finals = [];
       state.live = null;
-      state.lastRenderedSpeakerId = null;
+      state.speakerEpoch += 1;
       clearAutoClearTimer();
       sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: true });
     } else {
       state.cachedDisplaySegments = [];
       state.cachedRenderKey = '';
-      state.lastRenderedSpeakerId = null;
+      state.speakerEpoch += 1;
       sendRuntimeMessage({ type: 'CACHE_PLAYBACK_STATE', usingCache: false });
       if (video && video.isConnected) {
         sendMediaSync(video, true);
@@ -1087,7 +1179,7 @@
         }
         state.finals = [];
         state.live = null;
-        state.lastRenderedSpeakerId = null;
+        state.speakerEpoch += 1;
         clearAutoClearTimer();
         state.replayableRanges = cloneRanges(state.coveredRanges);
 
@@ -1202,7 +1294,7 @@
         resetAudioLanguageState();
         state.finals = [];
         state.live = null;
-        state.lastRenderedSpeakerId = null;
+        state.speakerEpoch += 1;
         clearAutoClearTimer();
       }
       state.mediaKey = nextMediaKey;
@@ -1215,7 +1307,7 @@
       resetAudioLanguageState();
       state.finals = [];
       state.live = null;
-      state.lastRenderedSpeakerId = null;
+      state.speakerEpoch += 1;
       clearAutoClearTimer();
       state.mediaKey = nextMediaKey;
       if (state.lookaheadViewer) {
@@ -1299,30 +1391,6 @@
     state.mediaKey = null;
   }
 
-  function clampMaxLines(value) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return 2;
-    return Math.max(1, Math.min(4, Math.round(num)));
-  }
-
-  function clampMaxCharsPerLine(value) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return 42;
-    return Math.max(16, Math.min(120, Math.round(num)));
-  }
-
-  function clampFontSize(value) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return 22;
-    return Math.max(14, Math.min(44, Math.round(num)));
-  }
-
-  function clampOpacity(value) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return 0.82;
-    return Math.max(0.1, Math.min(1, num));
-  }
-
   function normalizeSettings(incoming) {
     if (!incoming || typeof incoming !== 'object') return;
     if (incoming.fontSize !== undefined) {
@@ -1337,44 +1405,46 @@
     if (incoming.overlayOpacity !== undefined) {
       state.settings.overlayOpacity = clampOpacity(incoming.overlayOpacity);
     }
-  }
-
-  function normalizeSpeakerId(raw, fallback = 0) {
-    if (raw == null) return fallback;
-    if (typeof raw === 'number' && Number.isFinite(raw)) {
-      return Math.max(0, Math.floor(raw));
+    if (incoming.captionWidth !== undefined) {
+      state.settings.captionWidth = normalizeCaptionWidth(incoming.captionWidth);
     }
-    if (typeof raw === 'string') {
-      const match = raw.match(/\d+/);
-      if (match) {
-        return Math.max(0, parseInt(match[0], 10));
-      }
-      let hash = 0;
-      for (let i = 0; i < raw.length; i += 1) {
-        hash = (hash * 31 + raw.charCodeAt(i)) >>> 0;
-      }
-      return hash;
+    if (incoming.captionLines !== undefined) {
+      state.settings.captionLines = clampCaptionLines(incoming.captionLines);
     }
-    return fallback;
+    if (incoming.fullscreenFontSize !== undefined) {
+      state.settings.fullscreenFontSize = incoming.fullscreenFontSize == null ? null : clampFontSize(incoming.fullscreenFontSize);
+    }
+    if (incoming.fullscreenCaptionWidth !== undefined) {
+      state.settings.fullscreenCaptionWidth = normalizeCaptionWidth(incoming.fullscreenCaptionWidth);
+    }
+    if (incoming.fullscreenCaptionLines !== undefined) {
+      state.settings.fullscreenCaptionLines = clampCaptionLines(incoming.fullscreenCaptionLines);
+    }
   }
 
-  function speakerColor(speakerId) {
-    const idx = normalizeSpeakerId(speakerId, 0) % SPEAKER_PALETTE.length;
-    return SPEAKER_PALETTE[idx];
+  // No viewport clamp here: each renderer clamps the width to its own viewport.
+  function normalizeCaptionWidth(value) {
+    const num = Number(value);
+    return value == null || !Number.isFinite(num) ? null : Math.max(240, Math.round(num));
   }
 
-  function cleanText(text) {
-    if (typeof text !== 'string') return '';
-    return text.replace(/\s+/g, ' ').trim();
+  // Fullscreen here (local renderer) or in the player frame (frame renderer).
+  function isFullscreenMode() {
+    return remoteFullscreen || Boolean(document.fullscreenElement);
   }
 
-  function tokenizeText(text) {
-    const cleaned = cleanText(text);
-    return cleaned ? cleaned.split(' ') : [];
+  // The size settings in effect: windowed or fullscreen.
+  function sizeSettings() {
+    const s = state.settings;
+    return isFullscreenMode()
+      ? { fontSize: s.fullscreenFontSize ?? s.fontSize, captionWidth: s.fullscreenCaptionWidth, captionLines: s.fullscreenCaptionLines }
+      : { fontSize: s.fontSize, captionWidth: s.captionWidth, captionLines: s.captionLines };
   }
 
-  function isSentenceEnd(tokenText) {
-    return /[.!?]["')\]]*$/.test(tokenText);
+  // A user-enlarged box is filled with recent history, not just the current cue.
+  function isCaptionResized() {
+    const { captionWidth, captionLines } = sizeSettings();
+    return Boolean(captionWidth || captionLines);
   }
 
   function normalizeSegment(sub) {
@@ -1464,185 +1534,8 @@
     };
   }
 
-  function segmentFullText(seg) {
-    if (seg.confirmedText && seg.liveText) {
-      return `${seg.confirmedText} ${seg.liveText}`;
-    }
-    if (seg.confirmedText) return seg.confirmedText;
-    if (seg.liveText) return seg.liveText;
-    if (seg.words && seg.words.length > 0) {
-      return seg.words.map((w) => w.text).join(' ');
-    }
-    return '';
-  }
-
-  function buildSpeakerRuns(segments) {
-    const runs = [];
-
-    function appendToken(speakerId, token) {
-      const lastRun = runs[runs.length - 1];
-      if (lastRun && lastRun.speakerId === speakerId) {
-        lastRun.tokens.push(token);
-      } else {
-        runs.push({ speakerId, tokens: [token] });
-      }
-    }
-
-    for (const seg of segments) {
-      if (seg.words && seg.words.length > 0) {
-        for (const w of seg.words) {
-          appendToken(w.speakerId, { text: w.text, isLive: seg.isFinal ? false : w.isLive });
-        }
-      } else {
-        const confirmedTokens = tokenizeText(seg.confirmedText);
-        for (const text of confirmedTokens) {
-          appendToken(seg.speakerId, { text, isLive: false });
-        }
-        if (!seg.isFinal) {
-          const liveTokens = tokenizeText(seg.liveText);
-          for (const text of liveTokens) {
-            appendToken(seg.speakerId, { text, isLive: true });
-          }
-        }
-      }
-    }
-
-    return runs;
-  }
-
-  function splitOversizedTokens(tokens, maxChars) {
-    const limit = Math.max(8, maxChars);
-    const out = [];
-    for (const tok of tokens) {
-      if (tok.text.length <= limit) {
-        out.push(tok);
-      } else {
-        for (let i = 0; i < tok.text.length; i += limit) {
-          out.push({
-            text: tok.text.slice(i, i + limit),
-            isLive: tok.isLive
-          });
-        }
-      }
-    }
-    return out;
-  }
-
-  function tokensToLineObject(tokensSlice, speakerId, runIndex, isRunStart) {
-    const confirmedTokens = [];
-    const liveTokens = [];
-    for (const tok of tokensSlice) {
-      if (tok.isLive) {
-        liveTokens.push(tok.text);
-      } else {
-        confirmedTokens.push(tok.text);
-      }
-    }
-    const confirmedPart = confirmedTokens.join(' ');
-    const livePart = liveTokens.join(' ');
-    const fullText =
-      confirmedPart && livePart
-        ? `${confirmedPart} ${livePart}`
-        : confirmedPart || livePart;
-
-    return {
-      speakerId,
-      runIndex,
-      isRunStart,
-      confirmedPart,
-      livePart,
-      charCount: fullText.length,
-      showDash: false
-    };
-  }
-
-  function wrapSpeakerRun(run, runIndex, maxChars, firstLineMaxChars) {
-    const tokens = splitOversizedTokens(run.tokens, Math.min(maxChars, firstLineMaxChars));
-    const lines = [];
-    let cursor = 0;
-
-    while (cursor < tokens.length) {
-      const isFirstLine = lines.length === 0;
-      const budget = isFirstLine ? firstLineMaxChars : maxChars;
-
-      // Greedy forward word wrapping: words fill the current line up to budget
-      // and stay put as later words append onto the next line. If a sentence
-      // ends (. ? !) after >= MIN_SENTENCE_BREAK_CHARS, start the next sentence
-      // cleanly on a new line without reshuffling earlier words.
-      let end = cursor;
-      let lineLen = 0;
-
-      while (end < tokens.length) {
-        const nextLen =
-          end === cursor ? tokens[end].text.length : lineLen + 1 + tokens[end].text.length;
-        if (nextLen > budget && end > cursor) break;
-        lineLen = nextLen;
-        end += 1;
-        if (
-          lineLen >= MIN_SENTENCE_BREAK_CHARS &&
-          isSentenceEnd(tokens[end - 1].text)
-        ) {
-          break;
-        }
-      }
-
-      const chosenEnd = Math.max(cursor + 1, end);
-      lines.push(
-        tokensToLineObject(
-          tokens.slice(cursor, chosenEnd),
-          run.speakerId,
-          runIndex,
-          isFirstLine
-        )
-      );
-      cursor = chosenEnd;
-    }
-
-    return lines;
-  }
-
-  function layoutCaptionLines(runs, maxLines, maxCharsPerLine, reserveDashOnFirstLine) {
-    const firstBudget = reserveDashOnFirstLine
-      ? Math.max(12, maxCharsPerLine - 2)
-      : maxCharsPerLine;
-
-    const allLines = [];
-    for (let i = 0; i < runs.length; i += 1) {
-      const wrapped = wrapSpeakerRun(runs[i], i, maxCharsPerLine, firstBudget);
-      for (const line of wrapped) {
-        allLines.push(line);
-      }
-    }
-
-    const visibleLines = allLines.slice(-maxLines);
-    if (visibleLines.length === 0) {
-      return { visibleLines: [], showDialogueDashes: false };
-    }
-
-    const visibleSpeakers = new Set(visibleLines.map((l) => l.speakerId));
-    const allSpeakers = new Set(allLines.map((l) => l.speakerId));
-
-    const switchedJustNow =
-      (allSpeakers.size > 1 && visibleLines[0].isRunStart) ||
-      (state.lastRenderedSpeakerId != null &&
-        visibleLines[0].speakerId !== state.lastRenderedSpeakerId &&
-        visibleLines[0].isRunStart);
-
-    const showDialogueDashes = visibleSpeakers.size > 1 || switchedJustNow;
-
-    if (showDialogueDashes) {
-      for (let i = 0; i < visibleLines.length; i += 1) {
-        const prev = i > 0 ? visibleLines[i - 1] : null;
-        if (!prev || prev.runIndex !== visibleLines[i].runIndex) {
-          visibleLines[i].showDash = true;
-        }
-      }
-    }
-
-    return { visibleLines, showDialogueDashes };
-  }
-
-  function computeDisplayLines() {
+  // Which segments are on screen; the renderer lays them out.
+  function computeDisplaySegments() {
     let segments;
 
     if (state.cacheOnly || state.lookaheadViewer || state.msePreload || state.usingCache) {
@@ -1650,9 +1543,11 @@
     } else {
       const now = Date.now();
       // Prune stale finalized utterances while keeping the most recent window
+      const resized = isCaptionResized();
+      const maxAgeMs = resized ? RESIZED_HISTORY_SEC * 1000 : FINAL_MAX_AGE_MS;
       state.finals = state.finals
-        .filter((seg) => now - seg.updatedAt <= FINAL_MAX_AGE_MS)
-        .slice(-MAX_FINAL_ITEMS);
+        .filter((seg) => now - seg.updatedAt <= maxAgeMs)
+        .slice(-(resized ? RESIZED_MAX_FINAL_ITEMS : MAX_FINAL_ITEMS));
 
       segments = [];
       for (const seg of state.finals) {
@@ -1664,369 +1559,7 @@
       }
     }
 
-    if (segments.length === 0) {
-      return { visibleLines: [], showDialogueDashes: false };
-    }
-
-    const runs = buildSpeakerRuns(segments);
-    if (runs.length === 0) {
-      return { visibleLines: [], showDialogueDashes: false };
-    }
-
-    const maxLines = clampMaxLines(state.settings.maxLines);
-    const maxCharsPerLine = clampMaxCharsPerLine(state.settings.maxCharsPerLine);
-
-    let result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, false);
-
-    // If dialogue dashes push any visible dashed line past maxCharsPerLine, re-wrap with 2-char dash budget
-    if (
-      result.showDialogueDashes &&
-      result.visibleLines.some((l) => l.showDash && l.charCount + 2 > maxCharsPerLine)
-    ) {
-      result = layoutCaptionLines(runs, maxLines, maxCharsPerLine, true);
-    }
-
-    return result;
-  }
-
-  function ensureOverlay() {
-    if (hostEl && document.contains(hostEl)) return;
-
-    const existing = document.getElementById(HOST_ID);
-    if (existing) existing.remove();
-
-    hostEl = document.createElement('div');
-    hostEl.id = HOST_ID;
-    hostEl.setAttribute('popover', 'manual');
-    // Reset host popover default UA styles cleanly on the host element
-    Object.assign(hostEl.style, {
-      position: 'fixed',
-      inset: 'auto',
-      margin: '0',
-      padding: '0',
-      border: '0',
-      background: 'transparent',
-      overflow: 'visible',
-      pointerEvents: 'none',
-      zIndex: '2147483647'
-    });
-
-    shadowRoot = hostEl.attachShadow({ mode: 'closed' });
-    shadowRoot.innerHTML = `
-      <style>
-        @layer base, components;
-
-        @layer base {
-          :host {
-            all: initial;
-            color-scheme: dark;
-            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            --rtsubs-font-size: 22px;
-            --rtsubs-bg-alpha: 0.82;
-            --rtsubs-min-lines: 2;
-          }
-        }
-
-        @layer components {
-          .overlay {
-            position: fixed;
-            inset-block-end: 7vh;
-            inset-inline-start: 50%;
-            transform: translateX(-50%);
-            inline-size: min(92vw, 960px);
-            pointer-events: auto;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            gap: 6px;
-            opacity: 1;
-            transition: opacity 200ms ease;
-            user-select: none;
-          }
-
-          .overlay.is-hidden {
-            display: none;
-          }
-
-          .overlay.is-custom-pos {
-            inset-block-end: auto;
-            transform: none;
-          }
-
-          .toolbar {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            padding-block: 4px;
-            padding-inline: 10px;
-            border-radius: 999px;
-            background: rgba(15, 23, 42, 0.88);
-            border: 1px solid rgba(255, 255, 255, 0.16);
-            color: #e2e8f0;
-            font-size: 12px;
-            line-height: 1;
-            opacity: 0;
-            transform: translateY(4px);
-            transition: opacity 150ms ease, transform 150ms ease;
-            cursor: grab;
-            backdrop-filter: blur(8px);
-          }
-
-          .overlay:hover .toolbar,
-          .overlay:focus-within .toolbar,
-          .overlay.show-toolbar .toolbar {
-            opacity: 1;
-            transform: translateY(0);
-          }
-
-          .toolbar:active {
-            cursor: grabbing;
-          }
-
-          .dot {
-            inline-size: 7px;
-            block-size: 7px;
-            border-radius: 50%;
-            background: #2dd4bf;
-            flex-shrink: 0;
-          }
-
-          .dot.is-warn {
-            background: #f59e0b;
-          }
-
-          .dot.is-error {
-            background: #f87171;
-          }
-
-          .status-text {
-            font-weight: 600;
-            white-space: nowrap;
-          }
-
-          .latency {
-            color: #94a3b8;
-            font-variant-numeric: tabular-nums;
-            white-space: nowrap;
-          }
-
-          .tool-btn {
-            appearance: none;
-            border: 0;
-            background: rgba(255, 255, 255, 0.1);
-            color: #f8fafc;
-            border-radius: 6px;
-            min-inline-size: 24px;
-            min-block-size: 24px;
-            padding-inline: 6px;
-            font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-          }
-
-          .tool-btn:hover {
-            background: rgba(255, 255, 255, 0.22);
-          }
-
-          .tool-btn:focus-visible {
-            outline: 2px solid #5eead4;
-            outline-offset: 2px;
-          }
-
-          .caption-box {
-            inline-size: min(86vw, 680px);
-            max-inline-size: 100%;
-            box-sizing: border-box;
-            padding-block: 10px;
-            padding-inline: 18px;
-            border-radius: 12px;
-            background: rgba(8, 12, 20, var(--rtsubs-bg-alpha));
-            box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            color: #ffffff;
-            text-align: start;
-            line-height: 1.36;
-            font-size: var(--rtsubs-font-size);
-            font-weight: 500;
-            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
-            transition: opacity 200ms ease;
-            user-select: text;
-            display: flex;
-            flex-direction: column;
-            align-items: stretch;
-            gap: 2px;
-          }
-
-          .caption-box.has-captions {
-            min-block-size: calc(var(--rtsubs-font-size) * 1.36 * var(--rtsubs-min-lines, 2) + 24px);
-          }
-
-          .overlay.is-drm .caption-box {
-            user-select: none;
-            -webkit-user-select: none;
-          }
-
-          .caption-box:empty {
-            display: none;
-          }
-
-          .caption-line {
-            display: block;
-            inline-size: 100%;
-            max-inline-size: 100%;
-            overflow-wrap: break-word;
-          }
-
-          .dialogue-dash {
-            opacity: 1;
-          }
-
-          .part-confirmed {
-            opacity: 1;
-          }
-
-          .part-live {
-            opacity: 0.78;
-          }
-
-          .line-status {
-            font-size: 0.72em;
-            color: #94a3b8;
-            font-weight: 400;
-          }
-
-          .line-status.is-error {
-            color: #fca5a5;
-          }
-
-          .sr-only {
-            position: absolute;
-            width: 1px;
-            height: 1px;
-            overflow: hidden;
-            clip-path: inset(50%);
-            white-space: nowrap;
-          }
-
-          @media (prefers-reduced-motion: reduce) {
-            .overlay,
-            .toolbar,
-            .caption-box {
-              transition: none;
-            }
-          }
-        }
-      </style>
-      <div class="overlay is-hidden show-toolbar" part="overlay">
-        <div class="toolbar" part="toolbar" title="Drag to reposition subtitles">
-          <span class="dot" aria-hidden="true"></span>
-          <span class="status-text">RTSubs</span>
-          <span class="latency"></span>
-          <button type="button" class="tool-btn" data-action="smaller" aria-label="Decrease subtitle font size">A-</button>
-          <button type="button" class="tool-btn" data-action="larger" aria-label="Increase subtitle font size">A+</button>
-          <button type="button" class="tool-btn" data-action="stop" aria-label="Stop live subtitles">&times;</button>
-        </div>
-        <div class="caption-box" part="captions"></div>
-        <div class="sr-only" aria-live="polite" aria-atomic="false"></div>
-      </div>
-    `;
-
-    const mountTarget = document.fullscreenElement || document.documentElement;
-    mountTarget.appendChild(hostEl);
-
-    containerEl = shadowRoot.querySelector('.overlay');
-    linesEl = shadowRoot.querySelector('.caption-box');
-    liveRegionEl = shadowRoot.querySelector('.sr-only');
-    statusBadgeEl = shadowRoot.querySelector('.status-text');
-    latencyEl = shadowRoot.querySelector('.latency');
-
-    wireToolbarEvents();
-    promoteToTopLayer();
-  }
-
-  function promoteToTopLayer() {
-    if (!hostEl) return;
-    const mountTarget = document.fullscreenElement || document.documentElement;
-    if (hostEl.parentElement !== mountTarget) {
-      mountTarget.appendChild(hostEl);
-    }
-    if (typeof hostEl.showPopover === 'function') {
-      try {
-        if (hostEl.matches(':popover-open')) {
-          hostEl.hidePopover();
-        }
-        hostEl.showPopover();
-      } catch {
-        // Fallback to high z-index fixed positioning
-      }
-    }
-  }
-
-  function wireToolbarEvents() {
-    const toolbar = shadowRoot.querySelector('.toolbar');
-    let dragging = false;
-    let offsetX = 0;
-    let offsetY = 0;
-
-    toolbar.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('button')) return;
-      dragging = true;
-      toolbar.setPointerCapture(e.pointerId);
-      const rect = containerEl.getBoundingClientRect();
-      offsetX = e.clientX - rect.left;
-      offsetY = e.clientY - rect.top;
-      state.position = { x: rect.left, y: rect.top };
-      containerEl.classList.add('is-custom-pos');
-      containerEl.style.left = `${rect.left}px`;
-      containerEl.style.top = `${rect.top}px`;
-      e.preventDefault();
-    });
-
-    toolbar.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
-      const rect = containerEl.getBoundingClientRect();
-      const maxX = Math.max(0, window.innerWidth - rect.width);
-      const maxY = Math.max(0, window.innerHeight - rect.height);
-      const x = Math.max(0, Math.min(maxX, e.clientX - offsetX));
-      const y = Math.max(0, Math.min(maxY, e.clientY - offsetY));
-      state.position = { x, y };
-      containerEl.style.left = `${x}px`;
-      containerEl.style.top = `${y}px`;
-    });
-
-    const endDrag = (e) => {
-      if (!dragging) return;
-      dragging = false;
-      try {
-        toolbar.releasePointerCapture(e.pointerId);
-      } catch {
-        // Ignore
-      }
-    };
-    toolbar.addEventListener('pointerup', endDrag);
-    toolbar.addEventListener('pointercancel', endDrag);
-
-    toolbar.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-action]');
-      if (!btn) return;
-      const action = btn.dataset.action;
-      if (action === 'smaller') {
-        const next = clampFontSize((state.settings.fontSize || 22) - 2);
-        state.settings.fontSize = next;
-        chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: { fontSize: next } });
-        scheduleRender();
-      } else if (action === 'larger') {
-        const next = clampFontSize((state.settings.fontSize || 22) + 2);
-        state.settings.fontSize = next;
-        chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: { fontSize: next } });
-        scheduleRender();
-      } else if (action === 'stop') {
-        chrome.runtime.sendMessage({ type: 'OVERLAY_CLOSE_REQUESTED' });
-      }
-    });
+    return segments;
   }
 
   function clearAutoClearTimer() {
@@ -2061,7 +1594,7 @@
       if (state.finals.length > 0 || state.live !== null) {
         state.finals = [];
         state.live = null;
-        state.lastRenderedSpeakerId = null;
+        state.speakerEpoch += 1;
         scheduleRender();
       }
     }, AUTO_CLEAR_MS);
@@ -2080,12 +1613,6 @@
     state.pendingAnnouncements.push(cleaned);
   }
 
-  function flushAnnouncements() {
-    if (!liveRegionEl || state.pendingAnnouncements.length === 0) return;
-    liveRegionEl.textContent = state.pendingAnnouncements.join(' ');
-    state.pendingAnnouncements = [];
-  }
-
   function scheduleRender() {
     if (state.rafPending) return;
     state.rafPending = true;
@@ -2096,35 +1623,34 @@
   }
 
   function renderNow() {
-    if (!state.visible) {
-      if (containerEl) containerEl.classList.add('is-hidden');
-      if (hostEl && typeof hostEl.hidePopover === 'function') {
-        try {
-          if (hostEl.matches(':popover-open')) hostEl.hidePopover();
-        } catch {
-          // Ignore
-        }
-      }
+    const model = buildRenderModel();
+    if (!remoteFullscreen) {
+      renderer.render(model);
       return;
     }
+    renderer.render({ visible: false });
+    const json = JSON.stringify(model);
+    if (json === lastRelayedModel) return;
+    lastRelayedModel = json;
+    sendRuntimeMessage({ type: 'RENDER_MODEL_RELAY', model });
+  }
 
-    ensureOverlay();
-    containerEl.classList.remove('is-hidden');
-    containerEl.classList.toggle('is-drm', Boolean(state.drmMode || hasDrmOnPage()));
-    hostEl.style.setProperty('--rtsubs-font-size', `${clampFontSize(state.settings.fontSize)}px`);
-    hostEl.style.setProperty('--rtsubs-bg-alpha', String(clampOpacity(state.settings.overlayOpacity)));
-    hostEl.style.setProperty('--rtsubs-min-lines', String(Math.min(2, clampMaxLines(state.settings.maxLines))));
+  // Same-document fullscreen switches the size settings.
+  document.addEventListener('fullscreenchange', scheduleRender);
 
-    const dot = shadowRoot.querySelector('.dot');
-    dot.classList.remove('is-warn', 'is-error');
+  // Everything the renderer needs to draw one frame; see overlay-renderer.js for the shape.
+  function buildRenderModel() {
+    if (!state.visible) return { visible: false, speakerEpoch: state.speakerEpoch };
+
+    let dot = 'ok';
     if (state.status === 'error') {
-      dot.classList.add('is-error');
+      dot = 'error';
     } else if (
       state.status === 'connecting' ||
       state.status === 'reconnecting' ||
       (state.lookaheadViewer && state.lookaheadBuffering)
     ) {
-      dot.classList.add('is-warn');
+      dot = 'warn';
     }
 
     const labelParts = ['RTSubs'];
@@ -2138,54 +1664,42 @@
       if (state.backendLabel) labelParts.push(state.backendLabel);
       if (state.usingCache) labelParts.push('Cached');
     }
-    statusBadgeEl.textContent = labelParts.join(' · ');
-    latencyEl.textContent =
+    const latencyText =
       !state.cacheOnly && !state.lookaheadViewer && !state.msePreload && !state.usingCache && state.latencyMs != null
         ? `${Math.round(state.latencyMs)} ms`
         : '';
 
-    flushAnnouncements();
+    const announcements = state.pendingAnnouncements;
+    state.pendingAnnouncements = [];
 
     const isLookaheadBuffering = state.lookaheadViewer && state.lookaheadBuffering;
-    const { visibleLines } = computeDisplayLines();
-    const hasSubtitles = visibleLines.length > 0;
+    const segments = computeDisplaySegments();
 
-    const showMsePreloadingState =
-      state.msePreload &&
-      !hasSubtitles &&
-      state.cachedCues.length === 0;
-
-    const showInitialWaitingState =
-      showMsePreloadingState ||
+    // Shown when no caption line is visible (the renderer knows after layout).
+    let idleText = null;
+    if (
+      (state.msePreload && state.cachedCues.length === 0) ||
       (!state.cacheOnly &&
         !state.lookaheadViewer &&
         !state.msePreload &&
         !state.usingCache &&
-        !hasSubtitles &&
         (!state.hasReceivedSubtitle ||
           state.status === 'connecting' ||
-          state.status === 'reconnecting'));
-
-    containerEl.classList.toggle(
-      'show-toolbar',
-      state.status === 'error' || isLookaheadBuffering || showInitialWaitingState
-    );
-
-    linesEl.textContent = '';
-    linesEl.classList.toggle(
-      'has-captions',
-      hasSubtitles && !isLookaheadBuffering && !(state.status === 'error' && state.statusMessage)
-    );
-
-    if (state.status === 'error' && state.statusMessage) {
-      const span = document.createElement('span');
-      span.className = 'line-status is-error';
-      span.textContent = state.statusMessage;
-      linesEl.appendChild(span);
-      return;
+          state.status === 'reconnecting'))
+    ) {
+      if (state.status === 'connecting' || state.status === 'reconnecting') {
+        idleText = 'Connecting to local Cohere ASR server...';
+      } else if (state.msePreload) {
+        idleText = 'Pre-loading audio segments...';
+      } else {
+        idleText = 'Listening to tab audio...';
+      }
     }
 
-    if (isLookaheadBuffering) {
+    let message = null;
+    if (state.status === 'error' && state.statusMessage) {
+      message = { kind: 'error', text: state.statusMessage };
+    } else if (isLookaheadBuffering) {
       const delaySec = Math.max(1, Math.round(state.lookaheadDelaySec || 10));
       const viewerTime =
         boundVideo && Number.isFinite(boundVideo.currentTime)
@@ -2196,79 +1710,86 @@
           ? Math.max(0, Math.min(delaySec, state.lookaheadLeadTime - viewerTime))
           : 0;
       const shownAhead = Math.min(delaySec, Math.floor(rawAhead));
-      const span = document.createElement('span');
-      span.className = 'line-status';
-      span.textContent = `Buffering studio lookahead (${shownAhead} / ${delaySec} s)...`;
-      linesEl.appendChild(span);
-      return;
+      message = { kind: 'status', text: `Buffering studio lookahead (${shownAhead} / ${delaySec} s)...` };
     }
 
-    if (!hasSubtitles) {
-      if (showInitialWaitingState) {
-        const span = document.createElement('span');
-        span.className = 'line-status';
-        if (state.status === 'connecting' || state.status === 'reconnecting') {
-          span.textContent = 'Connecting to local Cohere ASR server...';
-        } else if (state.msePreload) {
-          span.textContent = 'Pre-loading audio segments...';
-        } else {
-          span.textContent = 'Listening to tab audio...';
-        }
-        linesEl.appendChild(span);
+    return {
+      visible: true,
+      drm: Boolean(state.drmMode || hasDrmOnPage()),
+      dot,
+      statusLabel: labelParts.join(' · '),
+      latencyText,
+      forceToolbar: state.status === 'error' || isLookaheadBuffering,
+      message,
+      idleText,
+      segments,
+      announcements,
+      speakerEpoch: state.speakerEpoch,
+      settings: {
+        maxLines: state.settings.maxLines,
+        maxCharsPerLine: state.settings.maxCharsPerLine,
+        overlayOpacity: state.settings.overlayOpacity,
+        ...sizeSettings()
       }
-      return;
-    }
-
-    const fragment = document.createDocumentFragment();
-    for (const line of visibleLines) {
-      const lineDiv = document.createElement('div');
-      lineDiv.className = 'caption-line';
-      lineDiv.setAttribute('dir', 'auto');
-      lineDiv.style.color = speakerColor(line.speakerId);
-
-      if (line.showDash) {
-        const dashSpan = document.createElement('span');
-        dashSpan.className = 'dialogue-dash';
-        dashSpan.textContent = '- ';
-        lineDiv.appendChild(dashSpan);
-      }
-
-      if (line.confirmedPart) {
-        const confirmedSpan = document.createElement('span');
-        confirmedSpan.className = 'part-confirmed';
-        confirmedSpan.textContent = line.confirmedPart;
-        lineDiv.appendChild(confirmedSpan);
-      }
-
-      if (line.confirmedPart && line.livePart) {
-        const needsSpace = !/^[,.;:!?]/.test(line.livePart);
-        if (needsSpace) {
-          lineDiv.appendChild(document.createTextNode(' '));
-        }
-      }
-
-      if (line.livePart) {
-        const liveSpan = document.createElement('span');
-        liveSpan.className = 'part-live';
-        liveSpan.textContent = line.livePart;
-        lineDiv.appendChild(liveSpan);
-      }
-
-      fragment.appendChild(lineDiv);
-    }
-
-    linesEl.appendChild(fragment);
-    state.lastRenderedSpeakerId = visibleLines[visibleLines.length - 1].speakerId;
+    };
   }
 
-  document.addEventListener('fullscreenchange', () => {
-    if (state.visible && hostEl) {
-      promoteToTopLayer();
+  // From the local renderer, or relayed from the frame renderer (RENDERER_ACTION).
+  // Sizes changed in fullscreen persist to the fullscreen* keys.
+  // The service worker's UPDATE_SETTINGS is read-modify-write: merge updates that arrive
+  // together (a corner drag sets width and lines) into one message so neither is lost.
+  let pendingSettings = null;
+  function persistSettings(partial) {
+    if (!pendingSettings) {
+      pendingSettings = {};
+      setTimeout(() => {
+        const settings = pendingSettings;
+        pendingSettings = null;
+        sendRuntimeMessage({ type: 'UPDATE_SETTINGS', settings });
+      }, 50);
     }
-  });
+    Object.assign(pendingSettings, partial);
+  }
+
+  function handleRendererAction(action) {
+    const fs = isFullscreenMode();
+    if (action.type === 'setFontSize') {
+      const settingKey = fs ? 'fullscreenFontSize' : 'fontSize';
+      state.settings[settingKey] = clampFontSize(action.value);
+      persistSettings({ [settingKey]: state.settings[settingKey] });
+      scheduleRender();
+    } else if (action.type === 'setCaptionWidth' || action.type === 'setCaptionLines') {
+      const isWidth = action.type === 'setCaptionWidth';
+      const settingKey = isWidth
+        ? (fs ? 'fullscreenCaptionWidth' : 'captionWidth')
+        : (fs ? 'fullscreenCaptionLines' : 'captionLines');
+      state.settings[settingKey] = isWidth ? normalizeCaptionWidth(action.value) : clampCaptionLines(action.value);
+      scheduleRender();
+      if (action.persist) {
+        persistSettings({ [settingKey]: state.settings[settingKey] });
+      }
+    } else if (action.type === 'stop') {
+      chrome.runtime.sendMessage({ type: 'OVERLAY_CLOSE_REQUESTED' });
+    }
+  }
+
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message) return;
+
+    if (message.type === 'FULLSCREEN_RENDERER_STATE') {
+      remoteFullscreen = Boolean(message.active);
+      lastRelayedModel = '';
+      renderNow();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === 'RENDERER_ACTION' && message.action) {
+      handleRendererAction(message.action);
+      sendResponse({ ok: true });
+      return;
+    }
 
     if (message.type === 'PROBE_MEDIA_INFO') {
       (async () => {
@@ -2563,7 +2084,7 @@
       state.cachedDisplaySegments = [];
       state.cachedRenderKey = '';
       state.visibleCueSince.clear();
-      state.lastRenderedSpeakerId = null;
+      state.speakerEpoch += 1;
       state.announcedFinalIds.clear();
       state.pendingAnnouncements = [];
       clearAutoClearTimer();
@@ -2592,7 +2113,7 @@
       state.hasReceivedSubtitle = false;
       state.finals = [];
       state.live = null;
-      state.lastRenderedSpeakerId = null;
+      state.speakerEpoch += 1;
       state.announcedFinalIds.clear();
       state.pendingAnnouncements = [];
       clearAutoClearTimer();

@@ -6,6 +6,7 @@
  */
 
 import { isDrmMediaKey, isDrmUrl } from '../background/subtitle-cache.js';
+import { findPlayerFrameOrigins } from '../background/media-frame.js';
 
 const SPEAKER_COLORS = [
   '#FFFFFF',
@@ -38,6 +39,7 @@ const els = {
   resyncLeadBtn: document.getElementById('resync-lead-btn'),
   cachePlayBtn: document.getElementById('cache-play-btn'),
   liveMeterRow: document.getElementById('live-meter-row'),
+  meterLabel: document.getElementById('meter-label'),
   meterFill: document.getElementById('meter-fill'),
   latencyChip: document.getElementById('latency-chip'),
   mediaCacheStrip: document.getElementById('media-cache-strip'),
@@ -194,6 +196,28 @@ function isCurrentContextDrm() {
     isDrmMediaKey(session?.activeMediaKey) ||
     isDrmUrl(session?.lookaheadUrl)
   );
+}
+
+// Buffered modes: progress of the transcription over the whole video. Streams with no
+// known length (live broadcasts) only report the transcribed time.
+function transcribedProgress(session) {
+  const done = Number(session.transcribedSec) || 0;
+  const total = Number(session.activeMediaDuration);
+  if (!(Number.isFinite(total) && total > 0)) return { pct: 0, label: done > 0 ? formatClock(done) : '' };
+  if (done >= total - 3) return { pct: 100, label: 'Done' };
+  const pct = Math.min(99, Math.floor((done / total) * 100));
+  return { pct, label: `${pct}%` };
+}
+
+// "Watch Swapped S01:E01 - The Road Ahead - Free TV Shows | Tubi" → "Swapped S01:E01 - The Road Ahead"
+function shortTitle(title) {
+  let t = String(title || '').trim();
+  t = t.replace(/^\(\d+\)\s+/, ''); // YouTube's "(3) " notification count
+  t = t.split(/\s+[|•]\s+/)[0]; // " | Site"
+  t = t.replace(/\s+[-–—]\s+(YouTube|Netflix|Prime Video|Disney\+|Tubi|Twitch|Vimeo|RaiPlay|Mediaset Infinity)$/i, '');
+  t = t.replace(/\s+[-–—]\s+[^-–—]*\b(free|online|streaming|stream|watch|tv shows?|movies?|full episodes?)\b[^-–—]*$/i, '');
+  t = t.replace(/^(watch|guarda)\s+/i, '');
+  return t.trim() || String(title || '').trim();
 }
 
 function formatClock(sec) {
@@ -380,6 +404,7 @@ async function probeActiveTabCache() {
         url: '',
         originPattern: null,
         hasHostPermission: false,
+        playerFrameOrigins: [],
         mediaKey: null,
         duration: null,
         cachedCueCount: 0,
@@ -399,25 +424,36 @@ async function probeActiveTabCache() {
     }
 
     const originPattern = getOriginPattern(tab.url);
-    let hasHostPermission = false;
+    let topPermission = false;
     if (originPattern) {
       try {
-        hasHostPermission = await chrome.permissions.contains({ origins: [originPattern] });
+        topPermission = await chrome.permissions.contains({ origins: [originPattern] });
       } catch {
-        hasHostPermission = false;
+        topPermission = false;
       }
     }
 
-    if (hasHostPermission || isYoutubeUrl(tab.url)) {
+    // Embedded players (cross-origin iframe holding the <video>) need access to the
+    // player's site too, or the buffer hook and overlay cannot reach the video.
+    let playerFrameOrigins = [];
+    let hasHostPermission = topPermission;
+    if (topPermission && !isYoutubeUrl(tab.url) && !isDrmUrl(tab.url)) {
+      playerFrameOrigins = await findPlayerFrameOrigins(tab.id);
+      if (playerFrameOrigins.length > 0) {
+        hasHostPermission = await chrome.permissions.contains({ origins: playerFrameOrigins }).catch(() => false);
+      }
+    }
+
+    if (topPermission || isYoutubeUrl(tab.url)) {
       await injectAudioLangProbe(tab.id);
     }
     let mediaInfo = await probeTabMediaInfo(tab.id);
-    if (!mediaInfo && (hasHostPermission || isYoutubeUrl(tab.url))) {
+    if (!mediaInfo && (topPermission || isYoutubeUrl(tab.url))) {
       try {
         await injectAudioLangProbe(tab.id);
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['content/overlay.js']
+          files: ['content/overlay-renderer.js', 'content/overlay.js']
         });
         mediaInfo = await probeTabMediaInfo(tab.id);
       } catch {
@@ -461,6 +497,7 @@ async function probeActiveTabCache() {
       url: tab.url || '',
       originPattern,
       hasHostPermission,
+      playerFrameOrigins,
       mediaKey,
       duration: Number.isFinite(mediaInfo?.duration) && mediaInfo.duration > 0 ? mediaInfo.duration : null,
       cachedCueCount,
@@ -733,17 +770,18 @@ function renderSession() {
     els.cachePlayBtn.textContent = `Play Cached Subtitles (${probed.cachedCueCount} ${cueLabel} · ${scopeLabel})`;
   }
 
-  els.liveMeterRow.hidden = !isCapturing || isCacheOnly || isMsePreload;
-  if (isCapturing && !isCacheOnly && !isMsePreload) {
+  // Buffered modes show transcription progress in place of the tab-audio meter.
+  const isBuffered = isMsePreload || isLookahead;
+  els.liveMeterRow.hidden = !isCapturing || isCacheOnly;
+  els.meterLabel.textContent = isBuffered ? 'Transcribed' : 'Tab audio';
+  if (isBuffered) {
+    const progress = transcribedProgress(session);
+    els.meterFill.style.inlineSize = `${progress.pct}%`;
+    els.latencyChip.textContent = progress.label;
+  } else if (isCapturing && !isCacheOnly) {
     const pct = Math.min(100, Math.round((session.audioRms || 0) * 650));
     els.meterFill.style.inlineSize = `${pct}%`;
-    if (isLookahead) {
-      const cushion =
-        Number.isFinite(session.leadTime) && Number.isFinite(session.viewerTime)
-          ? Math.max(0, Math.round(session.leadTime - session.viewerTime))
-          : 0;
-      els.latencyChip.textContent = `+${cushion} s`;
-    } else if (session.usingCache) {
+    if (session.usingCache) {
       els.latencyChip.textContent = '0 ms';
     } else if (session.lastSubtitle?.latencyMs != null) {
       els.latencyChip.textContent = `${Math.round(session.lastSubtitle.latencyMs)} ms`;
@@ -758,7 +796,7 @@ function renderSession() {
     ? (Number.isFinite(session.cachedCueCount) ? session.cachedCueCount : 0)
     : (probed.cachedCueCount || 0);
   const hasMediaSync = Boolean(displayMediaKey);
-  els.mediaCacheStrip.hidden = !hasMediaSync;
+  els.mediaCacheStrip.hidden = !hasMediaSync || isBuffered;
   if (hasMediaSync) {
     const lang = (currentState.settings?.language || 'auto').toLowerCase();
     const detectedLang = session.activeMediaKey
@@ -816,7 +854,7 @@ function renderSession() {
       } else if (session.wsState === 'connecting') {
         els.statusBanner.textContent = `Connecting pre-loader for${tabLabel}...`;
       } else {
-        els.statusBanner.textContent = `Pre-loading studio subtitles (single tab) for${tabLabel}`;
+        els.statusBanner.textContent = shortTitle(session.activeTabTitle);
       }
     } else if (isLookahead) {
       const delaySec = Math.max(1, Math.round(session.lookaheadDelaySec || 10));
@@ -834,7 +872,7 @@ function renderSession() {
         els.statusBanner.textContent =
           `Buffering studio lookahead${speedLabel} (${Math.min(delaySec, cushion)} / ${delaySec} s)...`;
       } else {
-        els.statusBanner.textContent = `Studio Lookahead (+${cushion} s ahead${speedLabel}) for${tabLabel}`;
+        els.statusBanner.textContent = shortTitle(session.activeTabTitle);
       }
     } else if (session.wsState === 'connected') {
       els.statusBanner.textContent = `Subtitling${tabLabel}`;
@@ -1098,7 +1136,7 @@ async function handleToggleCapture() {
           await injectAudioLangProbe(tab.id);
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
-            files: ['content/overlay.js']
+            files: ['content/overlay-renderer.js', 'content/overlay.js']
           });
           mediaInfo = await probeTabMediaInfo(tab.id);
         } catch {
@@ -1140,7 +1178,7 @@ async function handleToggleCapture() {
     await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['content/overlay.js']
+      files: ['content/overlay-renderer.js', 'content/overlay.js']
     });
 
     const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
@@ -1226,7 +1264,7 @@ async function handleStartLookahead() {
         await injectAudioLangProbe(tab.id);
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['content/overlay.js']
+          files: ['content/overlay-renderer.js', 'content/overlay.js']
         });
         mediaInfo = await probeTabMediaInfo(tab.id);
       } catch {
@@ -1295,19 +1333,20 @@ async function handleEnableSiteBuffer() {
   const probed = currentState.probedTab;
   const originPattern = probed?.originPattern;
 
+  let justGranted = false;
   if (!probed?.hasHostPermission && originPattern) {
+    const origins = [originPattern, ...(probed.playerFrameOrigins || [])];
     try {
-      const granted = await chrome.permissions.request({ origins: [originPattern] });
+      const granted = await chrome.permissions.request({ origins });
       if (!granted) {
         els.errorBanner.hidden = false;
         els.errorBanner.textContent =
-          `Site permission for ${originPattern} is required to enable Buffer Transcribe on this website.`;
+          `Site permission for ${origins.join(', ')} is required to enable Buffer Transcribe on this website.`;
         return;
       }
       currentState.probedTab.hasHostPermission = true;
       await chrome.runtime.sendMessage({ type: 'SYNC_MSE_CONTENT_SCRIPTS' });
-      renderSession();
-      return;
+      justGranted = true; // the buffer hook only attaches on page load: reload now
     } catch (err) {
       els.errorBanner.hidden = false;
       els.errorBanner.textContent = err?.message || String(err);
@@ -1315,7 +1354,7 @@ async function handleEnableSiteBuffer() {
     }
   }
 
-  if (probed?.tabId != null && !probed?.mseHookInstalled) {
+  if (probed?.tabId != null && (justGranted || !probed?.mseHookInstalled)) {
     els.errorBanner.hidden = true;
     els.enableBufferBtn.disabled = true;
     els.statusBanner.textContent = 'Reloading tab to enable Buffer Transcribe...';
@@ -1370,7 +1409,7 @@ async function handleStartCacheOnly() {
     await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['content/overlay.js']
+      files: ['content/overlay-renderer.js', 'content/overlay.js']
     });
 
     const language = currentState.settings?.language || 'auto';
@@ -2022,7 +2061,144 @@ function wireEvents() {
   });
 }
 
+// --- Stats tab: transcription speed (see recordSpeedSample in the service worker) ---
+const MODE_LABELS = { live: 'Live', 'mse-preload': 'Buffer', lookahead: 'Lookahead', 'cache-only': 'Cached' };
+const VERY_SLOW_SPEED = 1.25; // red: barely keeping up with the audio
+const SLOW_SPEED = 2; // yellow: little headroom
+const MUCH_SLOWER_RATIO = 0.3; // yellow: under 30% of this machine's usual speed
+const BASELINE_MIN_AUDIO_SEC = 60; // history needed before "usual" means anything
+
+const speedOf = (audioSec, ms) => (ms > 0 ? (audioSec * 1000) / ms : null);
+const speedText = (speed) => (speed == null ? '–' : `${speed < 10 ? speed.toFixed(1) : Math.round(speed)}×`);
+
+// Usual speed per model on this machine, from finished sessions.
+function usualSpeeds(history) {
+  const totals = {};
+  for (const h of history) {
+    for (const [model, m] of Object.entries(h.models || {})) {
+      if (typeof m !== 'object') continue; // pre-per-model entries
+      const t = (totals[model] ??= { audioSec: 0, wallMs: 0 });
+      t.audioSec += m.audioSec;
+      t.wallMs += m.wallMs;
+    }
+  }
+  const usual = {};
+  for (const [model, t] of Object.entries(totals)) {
+    if (t.audioSec >= BASELINE_MIN_AUDIO_SEC) usual[model] = speedOf(t.audioSec, t.wallMs);
+  }
+  return usual;
+}
+
+// Absolute limits always apply; the comparison with the usual speed only when one is known.
+function speedLevel(speed, usual) {
+  if (speed == null) return null;
+  if (speed < VERY_SLOW_SPEED) return 'bad';
+  if (speed < SLOW_SPEED || (usual && speed < usual * MUCH_SLOWER_RATIO)) return 'warn';
+  return null;
+}
+
+function mainModel(models) {
+  return Object.entries(models || {}).sort((x, y) => (y[1]?.chunks ?? y[1]) - (x[1]?.chunks ?? x[1]))[0]?.[0] || null;
+}
+
+function statsTable(headers, rows) {
+  const table = document.createElement('table');
+  table.className = 'stats-table';
+  if (headers) {
+    const head = table.createTHead().insertRow();
+    for (const h of headers) {
+      const th = document.createElement('th');
+      th.textContent = h;
+      head.appendChild(th);
+    }
+  }
+  const body = table.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    for (const cell of row) {
+      const td = tr.insertCell();
+      td.textContent = typeof cell === 'object' ? cell.text : cell;
+      if (cell?.level) td.className = `stats-${cell.level}`;
+    }
+  }
+  return table;
+}
+
+const statsNote = (text, className = 'server-meta') => Object.assign(document.createElement('p'), { className, textContent: text });
+
+function speedAlert(recentSpeed, usual) {
+  const level = speedLevel(recentSpeed, usual);
+  if (!level) return null;
+  let text;
+  if (level === 'bad') {
+    text = `Transcription is slow (${speedText(recentSpeed)} real time): it is barely keeping up with the audio, so subtitles may lag behind or be skipped. Try a smaller model or close other GPU-heavy apps.`;
+  } else if (recentSpeed < SLOW_SPEED) {
+    text = `Transcription is slow (${speedText(recentSpeed)} real time): subtitles may arrive late. Try a smaller model or close other GPU-heavy apps.`;
+  } else {
+    text = `Transcription is much slower than usual on this machine (${speedText(recentSpeed)}, usually ${speedText(usual)}). Something else may be using the GPU.`;
+  }
+  return statsNote(text, `stats-alert stats-alert-${level}`);
+}
+
+async function renderStats() {
+  const [{ speedStats: cur }, { speedHistory: history = [] }] = await Promise.all([
+    chrome.storage.session.get('speedStats'),
+    chrome.storage.local.get('speedHistory')
+  ]);
+  const usual = usualSpeeds(history);
+
+  const currentEl = document.getElementById('stats-current');
+  if (!cur?.chunks) {
+    currentEl.replaceChildren(statsNote('No transcription running.'));
+  } else {
+    const model = mainModel(cur.models);
+    const recent = cur.recent || [];
+    const recentSpeed = speedOf(recent.reduce((t, c) => t + c.audioSec, 0), recent.reduce((t, c) => t + c.ms, 0));
+    const sessionSpeed = speedOf(cur.audioSec, cur.wallMs);
+    const summary = statsTable(null, [
+      ['Mode · model', `${MODE_LABELS[cur.mode] || cur.mode} · ${Object.keys(cur.models).join(', ')}`],
+      ['Chunks · audio', `${cur.chunks} · ${formatClock(cur.audioSec)}`],
+      ['Speed: recent · session', { text: `${speedText(recentSpeed)} · ${speedText(sessionSpeed)}`, level: speedLevel(Math.min(recentSpeed, sessionSpeed), usual[model]) }],
+      ['Usual on this machine', usual[model] ? speedText(usual[model]) : 'not enough history yet'],
+      ['Avg / max per chunk', `${Math.round(cur.wallMs / cur.chunks)} / ${Math.round(cur.maxMs)} ms`],
+      ['Chunks under 2× · 1.25×', { text: `${cur.slowChunks} · ${cur.verySlowChunks}`, level: cur.verySlowChunks ? 'bad' : cur.slowChunks ? 'warn' : null }]
+    ]);
+    const last = statsTable(['Last chunks', 'Time', 'Speed'], [...recent].reverse().slice(0, 8).map((c) => {
+      const speed = speedOf(c.audioSec, c.ms);
+      // Per chunk only the absolute limits: short chunks carry a fixed cost, so they always
+      // look slower than the usual (whole-session) speed.
+      return [`${c.audioSec.toFixed(1)} s · ${c.model}`, `${Math.round(c.ms)} ms`, { text: speedText(speed), level: speedLevel(speed, null) }];
+    }));
+    currentEl.replaceChildren(...[speedAlert(recentSpeed, usual[model]), summary, last].filter(Boolean));
+  }
+
+  const historyEl = document.getElementById('stats-history');
+  if (history.length === 0) {
+    historyEl.replaceChildren(statsNote('No finished sessions yet.'));
+  } else {
+    historyEl.replaceChildren(statsTable(['When', 'Mode', 'Audio', 'Speed', 'Max', 'Slow'], [...history].reverse().map((h) => {
+      const speed = speedOf(h.audioSec, h.wallMs);
+      return [
+        new Date(h.startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+        `${MODE_LABELS[h.mode] || h.mode} · ${Object.keys(h.models || {}).join(', ')}`,
+        formatClock(h.audioSec),
+        { text: speedText(speed), level: speedLevel(speed, usual[mainModel(h.models)]) },
+        `${Math.round(h.maxMs)} ms`,
+        { text: String(h.slowChunks ?? 0), level: h.verySlowChunks ? 'bad' : h.slowChunks ? 'warn' : null }
+      ];
+    })));
+  }
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
+  renderStats();
+  chrome.storage.onChanged.addListener((changes) => {
+    if (changes.speedStats || changes.speedHistory) renderStats();
+    if (changes.transcribedSec || changes.activeMediaDuration) refreshState(); // "x% transcribed"
+  });
+  document.getElementById('stats-clear-btn').addEventListener('click', async () => {
+    await chrome.storage.local.remove('speedHistory');
+  });
   wireEvents();
   await refreshState();
   await probeActiveTabCache();
