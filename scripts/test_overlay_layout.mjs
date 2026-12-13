@@ -78,6 +78,57 @@ const checks = {
     const short = { text: 'Hello there.', words: [{ text: 'Hello', start: 0 }, { text: 'there.', start: 0.3 }] };
     assert.equal(L.cuePageAt(short, 5, base, measure), short, 'cue that fits is unchanged');
   },
+  'buffered session in a resized box: every word reaches the screen'() {
+    // overlay.js only runs in a page: lift the cue picker out of its source.
+    const src = fs.readFileSync(new URL('../extension/content/overlay.js', import.meta.url), 'utf8');
+    const grab = (name) => {
+      const i = src.indexOf(`  function ${name}(`);
+      let j = src.indexOf('{', i);
+      for (let d = 0; j < src.length; j += 1) if (src[j] === '{') d += 1; else if (src[j] === '}' && --d === 0) break;
+      return src.slice(i, j + 1);
+    };
+    // Glyph widths vary, so maxChars depends on the text measured (as with the real canvas).
+    const W = (c) => ("iljtf.,;:!' ".includes(c) ? 0.28 : 'mwMW'.includes(c) ? 0.85 : c >= 'A' && c <= 'Z' ? 0.68 : 0.52);
+    const glyphs = (t, fs) => [...t].reduce((a, c) => a + W(c), 0) * fs;
+    for (const captionWidth of [500, 700, 1000]) {
+      const S = { ...base, maxCharsPerLine: 42, captionWidth };
+      const picker = new Function('L', 'S', 'measure', `
+        ${src.match(/const (CUE_|MIN_|RESIZED_HISTORY)[A-Z_]+ = [\d.]+;/g).join('\n')}
+        const { cleanText } = L;
+        const cuePageAt = (c, t, s) => L.cuePageAt(c, t, s, measure);
+        const state = { cachedCueTimings: [], visibleCueSince: new Map(), settings: S };
+        const sizeSettings = () => ({ fontSize: S.fontSize, captionWidth: S.captionWidth, captionLines: S.captionLines });
+        const isCaptionResized = () => true;
+        ${grab('computeCachedCueTimings')}
+        ${grab('findActiveCachedCues')}
+        return { state, computeCachedCueTimings, findActiveCachedCues };`)(L, S, glyphs);
+
+      // Studio-like cues: 3-60 words, back to back or after a pause.
+      let seed = 1;
+      const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const vocab = 'the quick brown fox jumps over lazy dog and keeps running Bundesregierung heute gesagt dass'.split(' ');
+      const cues = [];
+      let t = 0;
+      for (let c = 0; c < 40; c += 1) {
+        const words = [];
+        for (let i = 3 + Math.floor(rnd() * 58); i > 0; i -= 1) {
+          const d = 0.15 + rnd() * 0.5;
+          words.push({ text: `${vocab[Math.floor(rnd() * vocab.length)]}${rnd() < 0.1 ? '.' : ''}#${cues.length}.${words.length}`, start: t, end: t + d });
+          t += d + 0.02;
+        }
+        cues.push({ id: `c${c}`, text: words.map((w) => w.text).join(' '), startSec: words[0].start, endSec: words.at(-1).end, words });
+        t += rnd() < 0.3 ? 2 + rnd() * 2 : 0.05;
+      }
+      picker.state.cachedCueTimings = picker.computeCachedCueTimings(cues);
+      const seen = new Set();
+      for (let now = 0; now < t + 3; now += 0.04) {
+        const segs = picker.findActiveCachedCues(now).map((c) => seg(c.id, 0, c.text));
+        for (const l of L.computeDisplayLines(segs, S, null, glyphs).visibleLines) l.confirmedPart.split(' ').forEach((w) => seen.add(w));
+      }
+      const never = cues.flatMap((c) => c.words.map((w) => w.text)).filter((w) => !seen.has(w));
+      assert.equal(never.length, 0, `width ${captionWidth}: never shown: ${never.slice(0, 6).join(' ')}`);
+    }
+  },
 };
 
 let failed = 0;

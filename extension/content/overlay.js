@@ -857,7 +857,6 @@
   function findActiveCachedCues(t) {
     if (!Number.isFinite(t) || state.cachedCueTimings.length === 0) return [];
     const active = [];
-    const history = [];
 
     for (let i = 0; i < state.cachedCueTimings.length; i += 1) {
       const entry = state.cachedCueTimings[i];
@@ -888,15 +887,13 @@
           }
         }
         active.push(entry.cue);
-      } else if (effectiveEnd >= t - RESIZED_HISTORY_SEC) {
-        history.push(entry.cue);
       }
     }
 
-    // Long cues show the page being spoken, not just their last lines.
+    // Long cues show the page being spoken, not just their last lines. No history before it:
+    // it shares the page's speaker run, so the page wrapped past maxLines and lost its first words.
     const settings = { ...state.settings, ...sizeSettings() };
-    const shown = active.slice(-2).map((cue) => cuePageAt(cue, t, settings));
-    return isCaptionResized() ? [...history, ...shown] : shown;
+    return active.slice(-2).map((cue) => cuePageAt(cue, t, settings));
   }
 
   function sendMediaSync(video, force = false) {
