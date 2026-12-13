@@ -169,6 +169,7 @@ function recordSpeedSample(mode, sample) {
       slowChunks: 0, verySlowChunks: 0, models: {}, recent: []
     };
     stats.chunks += 1;
+    stats.engine = sample.engine; // last seen; archived with the summary
     stats.audioSec += sample.audioSec;
     stats.wallMs += sample.ms;
     stats.maxMs = Math.max(stats.maxMs, sample.ms);

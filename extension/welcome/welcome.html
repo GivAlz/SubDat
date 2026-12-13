@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Welcome to RTSubs</title>
+  <link rel="stylesheet" href="welcome.css">
+</head>
+<body>
+  <main>
+    <header>
+      <img src="../icons/icon-48.png" alt="" width="40" height="40">
+      <div>
+        <h1>Welcome to RTSubs</h1>
+        <p class="muted">Live subtitles for any video. Pick how transcription runs.</p>
+      </div>
+    </header>
+
+    <div class="cards">
+      <section class="card" aria-labelledby="browser-h">
+        <h2 id="browser-h">Use in your browser</h2>
+        <p>No install. Runs on your GPU (WebGPU), one-time download of <span id="size-label">the model</span>. Slower than the native engine; speaker colors not available yet.</p>
+        <p id="gpu-warn" class="warn" hidden>WebGPU is not available in this browser: the model will run on the CPU and be much slower.</p>
+        <div class="row">
+          <button id="download-btn" type="button">Download model</button>
+          <span id="ready-badge" class="badge" hidden>Ready</span>
+          <button id="remove-btn" type="button" class="link" hidden>Remove</button>
+        </div>
+        <div id="progress-wrap" hidden>
+          <progress id="progress" max="1" value="0"></progress>
+          <span id="progress-text" class="muted"></span>
+        </div>
+        <p id="model-error" class="error" hidden></p>
+      </section>
+
+      <section class="card" aria-labelledby="native-h">
+        <h2 id="native-h">Install the fast native engine</h2>
+        <ol>
+          <li>Clone the RTSubs repository.</li>
+          <li>Run <code>chmod +x setup.sh start-server.sh &amp;&amp; ./setup.sh</code></li>
+          <li>Load the <code>extension/</code> folder unpacked (already done if you see this).</li>
+        </ol>
+        <p class="muted">Needs macOS 26+ with Xcode 26+ on Apple Silicon, or Linux / WSL2 with a C toolchain (CUDA or ROCm optional), git and python3.</p>
+        <div class="row">
+          <button id="check-btn" type="button">Check again</button>
+          <span id="native-status" class="badge neutral">Checking...</span>
+        </div>
+      </section>
+    </div>
+
+    <section class="card" aria-labelledby="engine-h">
+      <h2 id="engine-h">Engine</h2>
+      <label for="engine-select" class="visually-hidden">Engine</label>
+      <select id="engine-select">
+        <option value="auto">Auto</option>
+        <option value="native">Native</option>
+        <option value="browser">Browser</option>
+      </select>
+      <ul class="muted">
+        <li><b>Auto</b>: native when it is running, else the browser model.</li>
+        <li><b>Native</b>: only the local server (fast, needs the install above).</li>
+        <li><b>Browser</b>: only the in-browser model (slower, no install).</li>
+      </ul>
+    </section>
+  </main>
+  <script src="welcome.js"></script>
+</body>
+</html>
