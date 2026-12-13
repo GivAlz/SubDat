@@ -694,17 +694,19 @@ async function ensureServer(serverUrl) {
 }
 
 // Optional buttons: hidden unless the user enabled their group in Options.
-// A missing/partial settings.visibleButtons falls back to all-off.
-// Contextual applicability wins; the user preference only narrows it.
+// Missing groups fall back to BUTTON_DEFAULTS: all off except lookahead, the only way to start on
+// DRM sites other than Netflix. Contextual applicability wins; the user preference only narrows it.
+const BUTTON_DEFAULTS = { lookahead: true };
+const buttonGroupOn = (group) => currentState.settings?.visibleButtons?.[group] ?? BUTTON_DEFAULTS[group] ?? false;
 function setVisible(el, group, applicable) {
-  el.hidden = !(applicable && currentState.settings?.visibleButtons?.[group] === true);
+  el.hidden = !(applicable && buttonGroupOn(group));
 }
 
 function renderSession() {
   const session = currentState.session;
   if (!session) return;
   for (const box of document.querySelectorAll('[data-btn-group]')) {
-    box.checked = currentState.settings?.visibleButtons?.[box.dataset.btnGroup] === true;
+    box.checked = buttonGroupOn(box.dataset.btnGroup);
   }
 
   const isCapturing = session.captureState === 'capturing';
