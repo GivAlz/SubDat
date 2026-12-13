@@ -26,6 +26,12 @@ let mseMode = false;
 let mseQueue = [];
 let mseProcessing = false;
 let mseGeneration = 0;
+// Contiguous MSE segments stream into one server window and are flushed together:
+// a seek + flush per segment cut every word that straddled a segment boundary.
+let mseRun = []; // items streamed since the last flush
+let mseRunEndSec = null; // media time where the streamed run ends
+let mseIdleTimer = null;
+const MSE_CONTIGUOUS_SEC = 0.3;
 const pendingAsrEvents = new Set();
 
 function base64ToUint8Array(b64) {
@@ -58,10 +64,57 @@ function waitForFlushed(timeoutMs = 8000) {
   });
 }
 
+function resetMseRun() {
+  mseRun = [];
+  mseRunEndSec = null;
+  clearTimeout(mseIdleTimer);
+  mseIdleTimer = null;
+}
+
+// Commits the streamed run on the server, then marks its segments covered.
+async function flushMseRun() {
+  const items = mseRun;
+  resetMseRun();
+  if (items.length === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+  await waitForFlushed(30000);
+  if (pendingAsrEvents.size > 0) {
+    await Promise.allSettled([...pendingAsrEvents]);
+  }
+  for (const item of items) {
+    if (intentionalStop || item.gen !== mseGeneration || currentTabId == null) break;
+    await notifyServiceWorker({
+      type: 'OFFSCREEN_MSE_SEGMENT_DONE',
+      tabId: currentTabId,
+      startSec: item.startSec,
+      durationSec: item.durationSec
+    });
+  }
+}
+
+// ponytail: a player that stops appending (paused with a full buffer, end of stream)
+// goes quiet for longer than one segment; then the run's tail is committed.
+function armMseIdleFlush(lastDurationSec) {
+  clearTimeout(mseIdleTimer);
+  mseIdleTimer = setTimeout(async () => {
+    mseIdleTimer = null;
+    if (mseProcessing) return; // the running loop re-arms when it finishes
+    mseProcessing = true;
+    try {
+      await flushMseRun();
+    } finally {
+      mseProcessing = false;
+      processMseQueue();
+    }
+  }, (lastDurationSec + 2) * 1000);
+}
+
 async function processMseQueue() {
   if (mseProcessing || intentionalStop || !mseMode) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
+  clearTimeout(mseIdleTimer);
+  mseIdleTimer = null;
   mseProcessing = true;
   try {
     while (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
@@ -69,10 +122,18 @@ async function processMseQueue() {
       if (!item || item.gen !== mseGeneration) continue;
       if (!item.pcmBytes || item.pcmBytes.byteLength < 640) continue;
 
-      ws.send(JSON.stringify({
-        type: 'seek',
-        currentTime: item.startSec
-      }));
+      const contiguous = mseRunEndSec !== null && Math.abs(item.startSec - mseRunEndSec) <= MSE_CONTIGUOUS_SEC;
+      if (!contiguous) {
+        await flushMseRun();
+        if (intentionalStop || item.gen !== mseGeneration || !ws || ws.readyState !== WebSocket.OPEN) {
+          break;
+        }
+      }
+      // Contiguous: mediaSync only re-anchors the server timeline if decoded segment
+      // lengths have drifted more than 0.6 s from the player's timestamps.
+      ws.send(JSON.stringify(contiguous
+        ? { type: 'mediaSync', currentTime: item.startSec, paused: false, playbackRate: 1 }
+        : { type: 'seek', currentTime: item.startSec }));
 
       const bytes = item.pcmBytes;
       const chunkSize = 3200; // 100 ms @ 16 kHz Int16
@@ -91,24 +152,15 @@ async function processMseQueue() {
         break;
       }
 
-      await waitForFlushed(30000);
-      if (pendingAsrEvents.size > 0) {
-        await Promise.allSettled([...pendingAsrEvents]);
-      }
-
-      if (!intentionalStop && item.gen === mseGeneration && currentTabId != null) {
-        await notifyServiceWorker({
-          type: 'OFFSCREEN_MSE_SEGMENT_DONE',
-          tabId: currentTabId,
-          startSec: item.startSec,
-          durationSec: item.durationSec
-        });
-      }
+      mseRun.push(item);
+      mseRunEndSec = item.startSec + item.durationSec;
     }
   } finally {
     mseProcessing = false;
     if (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
       processMseQueue();
+    } else if (!intentionalStop && mseMode && mseRun.length > 0) {
+      armMseIdleFlush(mseRun[mseRun.length - 1].durationSec);
     }
   }
 }
@@ -240,6 +292,7 @@ function connectWebSocket() {
       state: 'connected',
       wsUrl
     });
+    resetMseRun(); // a new server session: the old run's window is gone
     if (mseMode && mseQueue.length > 0) {
       processMseQueue();
     }
@@ -383,6 +436,7 @@ async function stopCaptureInternal(notifyEnded = false) {
   mseMode = false;
   mseQueue = [];
   mseGeneration += 1;
+  resetMseRun();
 
   if (notifyEnded && endedTabId != null) {
     await notifyServiceWorker({
@@ -484,6 +538,7 @@ async function startMseSession({ tabId, config }) {
   mseMode = true;
   mseQueue = [];
   mseGeneration += 1;
+  resetMseRun();
   currentTabId = tabId;
   currentConfig = { ...config, studioMode: true };
   connectWebSocket();
@@ -541,8 +596,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       } else if (message.type === 'OFFSCREEN_RESET') {
         mseQueue = [];
         mseGeneration += 1;
+        resetMseRun();
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'reset' }));
+        }
+        sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_MEDIA_SYNC' && mseMode) {
+        // Buffer mode: the streamed audio runs ahead of the video, so this is only the
+        // playback position the server measures its lead against, never a timeline anchor.
+        const playheadSec = Number(message.currentTime);
+        if (Number.isFinite(playheadSec) && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'mediaSync', playheadSec }));
         }
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_MEDIA_SYNC') {

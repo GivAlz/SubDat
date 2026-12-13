@@ -1149,7 +1149,9 @@ typedef struct {
     int script_filter;       /* Language-aware UTF-8 script/noise filter (default 1) */
     int quality_mode;        /* 0 = nano, 1 = hybrid, 2 = 2b */
     int studio_mode;         /* Long-chunk studio mode: zero partials, commit on pause/chunk (default 0) */
-    double studio_chunk_sec; /* Studio chunk duration in seconds (default 10.0, clamped 5.0..20.0) */
+    double studio_chunk_sec; /* Studio chunk duration in seconds (default 10.0, clamped 5.0..30.0) */
+    bool has_playhead;       /* Buffer mode (MSE preload): extension reports the video playback position */
+    double playhead_sec;     /* ...which the buffered audio runs ahead of; drives adaptive studio chunks */
     int drm;                 /* DRM log redaction: never log recognized text when non-zero (default 0) */
     int step_ms;             /* Fast short-chunk tail cadence (default 300 ms) */
     int long_step_ms;       /* Long-context refinement cadence (default 1200 ms) */
@@ -1324,6 +1326,17 @@ static float session_update_vad_threshold(ws_session *s, float rms) {
     float adaptive = floor_val * 2.2f + 0.003f;
     if (adaptive > 0.06f) adaptive = 0.06f;
     return adaptive > s->silence_threshold ? adaptive : s->silence_threshold;
+}
+
+/* Studio chunk length to wait for. In buffer mode it is as long as the received audio runs
+ * ahead of playback, minus a margin, clamped to 8..28 s: right after a seek the first chunk is
+ * short, once well ahead chunks are long, and a machine that falls behind gets shorter chunks.
+ * Without a playhead (lookahead) it is studio_chunk_sec. */
+#define STUDIO_BUFFER_PAUSE_MS 2000
+static double session_studio_target_sec(const ws_session *s) {
+    if (!s->has_playhead) return s->studio_chunk_sec;
+    double target = session_sample_to_sec(s, s->total_samples_received) - s->playhead_sec - 3.0;
+    return target < 8.0 ? 8.0 : (target > 28.0 ? 28.0 : target);
 }
 
 static bool session_append_audio(ws_session *s, const float *samples, size_t count) {
@@ -2707,6 +2720,15 @@ static size_t choose_studio_commit_count(const word_list *words, double start_se
         }
     }
 
+    /* 1b. Else the latest sentence boundary leaving any tail >= 1.5 s: a mid-sentence cut
+     * leaves a lone fragment that recognizes badly (e.g. "...un po' di" | "più" -> "Ciao!") */
+    for (size_t i = words->len; i-- > 0;) {
+        double w_end = words->items[i].end;
+        if (w_end <= max_cut_sec && w_end >= min_cut_sec && is_sentence_boundary(words->items[i].text)) {
+            return i + 1;
+        }
+    }
+
     /* 2. Prefer a clause boundary or >= 0.20 s inter-word pause leaving 1.5..3.0 s tail */
     for (size_t i = words->len; i-- > 0;) {
         double w_end = words->items[i].end;
@@ -2938,7 +2960,6 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
             session_log_verbose(s, log_tag, commit_model_tier,
                                 words.items[words.len - 1].speaker_id, has_sim, spk_sim, wall_ms,
                                 slice_audio_sec, &sf_stats, &words);
-            session_remember_committed_tail(s, &words);
         } else if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
             session_log_verbose(s, log_tag, commit_model_tier, s->last_speaker_id, false, 0.0f,
                                 wall_ms, slice_audio_sec, &sf_stats, NULL);
@@ -2948,6 +2969,9 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
     wl_free(&raw_words);
     wl_free(&words);
     session_reset_window(s, true, false);
+    /* The whole window was committed, so the next one shares no audio with it:
+     * stripping its first words against this tail only deletes real repeats. */
+    session_clear_committed_tail(s);
 }
 
 /* ---------- WebSocket control & PCM16 handlers ---------- */
@@ -3029,7 +3053,7 @@ static void session_handle_text(ws_session *s, const char *text) {
         }
         if (json_get_double(text, "studioChunkSec", &num)) {
             if (num < 5.0) num = 5.0;
-            if (num > 20.0) num = 20.0;
+            if (num > 30.0) num = 30.0;
             s->studio_chunk_sec = num;
         }
         if (json_get_bool(text, "studioMode", &flag)) {
@@ -3054,6 +3078,8 @@ static void session_handle_text(ws_session *s, const char *text) {
         if (quality_changed) {
             session_send_ready(s);
         }
+    } else if (strcmp(type, "mediaSync") == 0 && json_get_double(text, "playheadSec", &s->playhead_sec)) {
+        s->has_playhead = true; /* buffer mode: playback position only, no timeline change */
     } else if (strcmp(type, "mediaSync") == 0) {
         double cur_time = 0.0;
         double rate = 1.0;
@@ -3102,6 +3128,7 @@ static void session_handle_text(ws_session *s, const char *text) {
             s->asr_muted = muted;
         }
     } else if (strcmp(type, "reset") == 0) {
+        s->has_playhead = false;
         session_reset_window(s, s->audio_len > 0, true);
     } else if (strcmp(type, "flush") == 0) {
         if (!s->asr_muted && s->audio_len >= SAMPLE_RATE / 4) {
@@ -3167,6 +3194,11 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     size_t long_step = (size_t)((s->long_step_ms * (long long)SAMPLE_RATE) / 1000LL);
     size_t fast_step = (size_t)((s->step_ms * (long long)SAMPLE_RATE) / 1000LL);
 
+    /* Buffer mode: only long pauses (scene changes) commit; the chunk target cuts the rest */
+    if (s->studio_mode && s->has_playhead) {
+        commit_samples = (size_t)((STUDIO_BUFFER_PAUSE_MS * (long long)SAMPLE_RATE) / 1000LL);
+    }
+
     /* 1. Natural pause commit -> full long-context pass with word timestamps */
     if (s->trailing_silent >= commit_samples && s->audio_len >= min_utt) {
         session_commit_pause(s, true);
@@ -3175,7 +3207,7 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
 
     /* Studio mode: zero partials and zero fast-tail; commit cleanly in long chunks */
     if (s->studio_mode) {
-        size_t studio_chunk_samples = (size_t)(s->studio_chunk_sec * SAMPLE_RATE);
+        size_t studio_chunk_samples = (size_t)(session_studio_target_sec(s) * SAMPLE_RATE);
         if (s->audio_len >= studio_chunk_samples) {
             session_commit_studio_chunk(s);
         }
