@@ -9,7 +9,14 @@ Real-time, 100% local subtitles for any browser tab's audio (Netflix, Disney+, P
 
 # How to use
 
-## 1. Install (one time)
+RTSubs has two transcription engines:
+
+- **Browser engine (no install):** Cohere Transcribe 2.0 Nano (ONNX, Apache-2.0) runs inside the extension on WebGPU (CPU/WASM fallback). One-time download of ~376 MB (~547 MB without `shader-f16`), cached by the browser. Slower than native, no speaker colors yet.
+- **Native engine (fast, needs the install below):** the local server, with Hybrid/2B modes and speaker diarization.
+
+On first install the extension opens a **welcome page** to download the browser model or follow the native install steps; reopen it any time from the popup (**Setup / engines**). The **Engine** setting picks `Auto` (native when running, otherwise the browser model), `Native` or `Browser`. The **Stats** tab tracks speed per engine and suggests the native engine when the browser one is too slow.
+
+## 1. Install the native engine (optional, one time)
 
 Requirements: macOS 26+ with Xcode 26+ on Apple Silicon, or Linux / WSL2 with a C toolchain (plus CUDA or ROCm if you want GPU acceleration), `git`, `python3`, and a Chromium-based browser (Chrome, Chromium, Brave, Edge).
 
@@ -35,13 +42,15 @@ Optional flags for `./setup.sh`:
 ## 3. Watch with subtitles
 
 1. Open any tab with audio and click the **RTSubs** toolbar icon.
-2. The local server **starts automatically** when the popup opens (the status pill shows *Starting server...* for a few seconds while the model loads, then turns green). You never need a terminal; the server stops by itself 5 minutes after subtitles stop, or when the browser quits.
+2. With the native engine, the local server **starts automatically** when the popup opens (the status pill shows *Starting server...* for a few seconds while the model loads, then turns green). You never need a terminal; the server stops by itself 5 minutes after subtitles stop, or when the browser quits.
 3. Pick the language and quality, then click **Start Live Subtitles**.
 4. Hover the subtitles to show the toolbar: drag it to move them, use **A- / A+** for the font size, drag the left/right edge of the subtitle box to make it wider (longer lines), the top/bottom edge to show more lines, or a corner for both at once. An enlarged box also keeps the last ~30 s of subtitles on screen instead of only the current cue; double-click an edge to reset that dimension.
    Windowed and fullscreen sizes (font, width, lines) are remembered separately.
 
 ## Popup options
 
+- **Options** (bottom of the main tab): show/hide the secondary buttons (Lookahead, cached playback, transcript export, import/clear, server re-check). By default only Start/Stop and the buttons needed to proceed are shown.
+- **Engine:** Auto / Native / Browser (see above).
 - **Model quality** (switchable live during a session):
   - **Fast (Nano):** Uses Cohere Transcribe 2.0 Nano for all live and finalized passes for minimum latency and memory footprint.
   - **Hybrid (Nano live + 2B review):** Uses Nano for instant live edge updates while re-transcribing finalized pause and sliding-window commits with Cohere Transcribe 2.0 2B for higher final accuracy and `.srt` quality (lazy-loads 2B on first switch).
@@ -110,6 +119,10 @@ Local Native ASR & Diarization Server (http://127.0.0.1:8765/health + ws://127.0
   └─ Other OSes:   server/other/  (C11 + libcohere_asr*.a — OpenBLAS / CUDA / ROCm / Metal)
 ```
 
+### Browser engine
+
+`offscreen/browser-engine.js` is a WebSocket-shaped stand-in for the native server: `offscreen.js` picks it in `connectWebSocket()` (by the Engine setting, or in Auto when `/health` does not answer and the model is downloaded), and it speaks the same JSON protocol below. Its pipeline is simpler than native: adaptive energy VAD, one transcription per utterance (pause commit, ≤ 28 s windows) or per studio chunk in Buffer/Lookahead mode, word timestamps from the model's alignment, no diarization. It uses the vendored `@huggingface/transformers` 4.3.2 with `cohere_asr_v2` ported from the unmerged transformers.js#1995 (marked `RTSUBS PATCH` in the vendored file; see `extension/vendor/README.md`) and ONNX Runtime Web loaded from the extension (MV3 forbids remote code).
+
 ### Overlay: engine and renderers
 
 `content/overlay.js` is the engine (state, video sync, cached cue timing, MSE); once per frame it builds a small render model that `content/overlay-renderer.js` draws in a closed Shadow DOM, sending user actions (font size, resize, stop) back. The engine and its renderer live in the top frame. Embedded players that go fullscreen inside a cross-origin iframe get a second renderer in that frame (`content/overlay-frame-host.js`, registered for granted origins): the frame reports `FRAME_RENDERER_FULLSCREEN`, and the service worker relays the engine's models to that frame (`RENDER_MODEL`) and its actions back to the engine (`RENDERER_ACTION`). Without it, the top-frame renderer shows above the fullscreen iframe through the popover top layer.
@@ -171,6 +184,11 @@ Server options:
   2. **Foreground viewer tab:** RTSubs opens the same URL in a foreground viewer tab, holds it paused for ~3.5 s while the `3×` lead tab builds the 10 s cushion (`Buffering studio lookahead at 3.0× (4 / 10 s)...`), and automatically resumes playback once ready — rendering 100% definitive, zero-jitter cached subtitles as studio chunks finalize.
   3. **Sync, seeks & language re-sync:** Pausing or drifting throttles the lead tab automatically (`+4 s` / `+12 s` hysteresis); seeking to an already-cached timestamp plays immediately while seeking ahead re-buffers cleanly. If you change the player's audio language after starting, click **Re-sync lead tab (language)** in the popup to reload and re-align the lead tab.
   4. **Trade-offs & permissions:** On DRM sites, adds a ~3.5–5 s warm-up on start and uncached seeks and uses a second concurrent playback stream. Major streaming sites are pre-authorized; other websites request a one-time site permission on click.
+
+## Tests
+
+- `node scripts/test_*.mjs`: self-checks (overlay layout, browser engine segmenter, MSE stream, media navigation, usual speeds).
+- `cd tests/e2e && npm install && npm test`: end-to-end tests in Chrome for Testing (Puppeteer, headless): the popup offers Buffer Transcribe on mock non-DRM MSE pages (top page, cross-origin iframe, click-to-play like ardmediathek.de, not-granted sites) and a long cached cue fills a widened subtitle box. No ASR server needed.
 
 ## WebSocket / HTTP protocol
 
