@@ -111,6 +111,7 @@
   // draws the captions; the engine then relays its render models through the service worker.
   let remoteFullscreen = false;
   let lastRelayedModel = '';
+  let orphaned = false;
 
   let boundVideo = null;
   let videoEventHandlers = null;
@@ -1351,7 +1352,7 @@
 
     if (!watchdogTimer) {
       watchdogTimer = setInterval(() => {
-        checkVideoAttachment();
+        if (!teardownIfOrphaned()) checkVideoAttachment();
       }, VIDEO_WATCHDOG_MS);
     }
 
@@ -1622,7 +1623,21 @@
     });
   }
 
+  // An extension reload/update orphans this copy (chrome.runtime.id is gone) but the page
+  // keeps running it next to the freshly injected overlay: both would keep replacing each
+  // other's host element and the stale copy would flash its own captions. Stop drawing.
+  // (No MSE_STOP: the MAIN-world hook is shared with the new copy.)
+  function teardownIfOrphaned() {
+    if (orphaned) return true;
+    if (chrome.runtime?.id) return false;
+    orphaned = true;
+    stopVideoMonitoring();
+    renderer.destroy();
+    return true;
+  }
+
   function renderNow() {
+    if (teardownIfOrphaned()) return;
     const model = buildRenderModel();
     if (!remoteFullscreen) {
       renderer.render(model);
