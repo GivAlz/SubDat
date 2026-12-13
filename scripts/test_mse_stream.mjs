@@ -82,4 +82,14 @@ assert.deepEqual(done(), [10, 12, 14.04, 30]);
 await call({ type: 'OFFSCREEN_MEDIA_SYNC', currentTime: 31.5, paused: false, playbackRate: 1 });
 assert.equal(sent.at(-1), 'playhead@31.5');
 
+// Far ahead of playback (a delayed live stream topped up in bursts): a quiet gap between appends
+// must not commit a short chunk; the run is committed once playback gets near it.
+await segment(80, 2);
+await segment(82, 2);
+await tick(4100);
+assert.notEqual(sent.at(-1), 'flush', '50 s ahead of the playhead: keep the window open');
+await call({ type: 'OFFSCREEN_MEDIA_SYNC', currentTime: 60, paused: false, playbackRate: 1 });
+await tick(1100);
+assert.equal(sent.at(-1), 'flush', 'playback 24 s from the end of the run: commit it');
+
 console.log('MSE-STREAM-OK');
