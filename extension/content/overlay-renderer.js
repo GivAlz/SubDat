@@ -29,7 +29,7 @@
  *                        saveState: 'idle' | 'saving' | 'saved' | 'error',
  *                        canExplain: boolean,   // AI on: show "Explain with AI" (until ai is set)
  *                        picking: string,       // non-empty while the AI chooses the meaning (fits: its choice)
- *                        saved: null | { film, times },  // the word was saved before (Save adds this example)
+ *                        saved: null | { id, film, times },  // the word was saved before (Save adds this example)
  *                        ai: null | { status: 'loading' | 'ready' | 'unavailable', experimental, note,  // from word-ai.js;
  *                                     fromSaved,                                 // the saved entry's notes
  *                                     lineTranslation, lineVariations: [string], explanation, usageNote,

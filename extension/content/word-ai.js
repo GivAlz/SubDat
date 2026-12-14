@@ -358,7 +358,8 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   }
 
   // Full notes for a word in its line (card button, popup "Add AI notes"): the card's ai shape
-  // ({ status: 'ready' | 'unavailable', experimental, ... }), or null when the model can't run here.
+  // ({ status: 'ready' | 'unavailable', experimental, ... ; error: the engine's message when it failed}),
+  // or null when the model can't run here.
   async function explain({ word, lemma, sentence, lang, target, signal }, onLoading) {
     const experimental = isExperimental(lang, target);
     try {
@@ -366,8 +367,8 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       if (reply == null) return null;
       const ai = normalizeExplain(reply, sentence);
       return ai ? { ...ai, experimental } : { status: 'unavailable', experimental };
-    } catch {
-      return { status: 'unavailable', experimental };
+    } catch (err) {
+      return { status: 'unavailable', experimental, error: String(err?.message || err) }; // shown by the popup's "Add AI notes"
     }
   }
 
@@ -540,6 +541,6 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     // pure, for scripts/test_word_ai.mjs
     sessionOptions, isExperimental, needsPick, candidatesText, applyPick, unitOptions, choosePrompt, normalizeExplain, normalizeTitle,
     median, speedBetween, benchVerdicts, BENCH_SAMPLES,
-    pickPrompt, explainPrompt, titlePrompt, SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT
+    pickPrompt, explainPrompt, titlePrompt, SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT, langName
   };
 })();

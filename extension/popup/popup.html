@@ -131,6 +131,16 @@
     <section id="panel-words" class="tab-panel" role="tabpanel" aria-labelledby="tab-words" hidden>
       <section class="card" aria-labelledby="words-heading">
         <h2 id="words-heading" class="section-title">Saved words (<span id="words-count">0</span>)</h2>
+        <div class="settings-grid words-filters">
+          <div class="field">
+            <label for="words-film">Film</label>
+            <select id="words-film"><option value="">All films</option></select>
+          </div>
+          <div class="field">
+            <label for="words-lang">Language</label>
+            <select id="words-lang"><option value="">All languages</option></select>
+          </div>
+        </div>
         <ul id="words-list" class="words-list"></ul>
         <p id="words-empty" class="server-meta">No saved words yet. Double-click a subtitle word and press Save.</p>
         <div id="words-ai-tools" class="words-ai" hidden>
@@ -148,10 +158,6 @@
         <div class="field">
           <label for="words-format">Format</label>
           <select id="words-format"><option value="anki">Anki (TSV)</option><option value="md">Markdown</option></select>
-        </div>
-        <div class="field field-full">
-          <label for="words-film">Film</label>
-          <select id="words-film"><option value="">All films</option></select>
         </div>
         <div id="words-export-ai-field" class="field field-full" hidden>
           <label class="checkbox-field" for="words-export-ai">

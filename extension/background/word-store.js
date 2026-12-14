@@ -167,9 +167,10 @@ export function markExported(ids, format) {
 // Service worker WORDS_UPDATE { op, args }: the writes the popup asks for.
 export const WORDS_UPDATE_OPS = { deleteWord, markExported, applyAiNotes, setContextTranslation, setFilmTitle };
 
-// format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: a context's film or '' for all.
-export function filterWords(list, { film = '', onlyNew = false, format = 'anki' } = {}) {
-  return list.filter((e) => (!film || filmsOf(e).includes(film)) && (!onlyNew || !e.exported?.[format]));
+// format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: a context's film or '' for all;
+// lang: the word's language or '' for all.
+export function filterWords(list, { film = '', lang = '', onlyNew = false, format = 'anki' } = {}) {
+  return list.filter((e) => (!film || filmsOf(e).includes(film)) && (!lang || e.lang === lang) && (!onlyNew || !e.exported?.[format]));
 }
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

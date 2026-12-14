@@ -247,7 +247,8 @@ avail = 'available';
   assert.deepEqual([creates.length, prompts.length], [0, 0], 'the Prompt API was not used');
   // Engine error -> unavailable; abort -> null at once and the service worker is told to cancel.
   swReply = () => ({ ok: false, error: 'Local server 404: model not found' });
-  assert.equal((await A.explain({ word: 'x', sentence: 's', lang: 'it', target: 'en' })).status, 'unavailable');
+  const failed = await A.explain({ word: 'x', sentence: 's', lang: 'it', target: 'en' });
+  assert.deepEqual([failed.status, failed.error], ['unavailable', 'Local server 404: model not found']);
   swReply = () => new Promise(() => {});
   const stop = new AbortController();
   const late = A.pick({ ...args, signal: stop.signal });
