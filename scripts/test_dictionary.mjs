@@ -16,7 +16,9 @@ const FIXTURES = {
   'dictionary/English/meaning/s/sp/speak.jsonl': 'en_en_speak.jsonl',
   'dictionary/Italian/meaning/a/ac/acqua.jsonl': 'en_it_acqua.jsonl',
   'itwiktionary/Italiano/meaning/a/ac/acqua.jsonl': 'it_it_acqua.jsonl',
-  'dewiktionary/Italienisch/meaning/a/ac/acqua.jsonl': 'de_it_acqua.jsonl'
+  'dewiktionary/Italienisch/meaning/a/ac/acqua.jsonl': 'de_it_acqua.jsonl',
+  'dictionary/Italian/meaning/d/da/dargli.jsonl': 'en_it_dargli.jsonl',
+  'dictionary/Italian/meaning/d/di/dimmelo.jsonl': 'en_it_dimmelo.jsonl'
 };
 const requested = [];
 const fakeFetch = async (url) => {
@@ -96,6 +98,14 @@ assert.deepEqual(wordCandidates("don't", 'en'), ["don't"]);
   const r = await look('Parlo', 'it', 'de');
   assert.equal(r.entries[0].lemma, 'parlare');
   assert.equal(r.entries[0].formNote, 'first-person singular present indicative of parlare');
+}
+
+// Clitic compounds (no form_of, only "compound of ..." + links) -> the verb, gloss as the form note
+{
+  const r = await look('dargli', 'it', 'de');
+  assert.deepEqual([r.entries[0].lemma, r.entries[0].formNote], ['dare', 'compound of the infinitive dare with gli']);
+  assert.deepEqual(r.entries[0].translations, [], 'the compound gloss is no translation');
+  assert.equal((await look('Dimmelo', 'it', 'de')).entries[0].lemma, 'dire', "the verb link, not di'");
 }
 
 // Not found (404 and HTML-with-200) -> entries []

@@ -2,7 +2,7 @@
  * SubDat "AI in context": Chrome's built-in model (Prompt API, `LanguageModel`), exposed as
  * globalThis.__subdatWordAi. Runs in the content script (the API is on Window in the isolated world
  * too, so no messaging; injected after overlay-renderer.js, before overlay.js) for the live card's
- * meaning pick and "Explain with AI", and in the popup page for the deferred "Add AI notes".
+ * headword choice and meaning pick and "Explain with AI", and in the popup page for the deferred "Add AI notes".
  * Nothing here runs unless a caller asks (setting wordAiEnabled). The prompts are the plain
  * templates at the top: tweak freely.
  */
@@ -47,6 +47,14 @@ Fill these fields:
   const translateLinePrompt = (v) => `SOURCE language: ${v.src}. TARGET language: ${v.tgt}.
 Translate this subtitle line naturally into ${v.tgt}: "${v.sentence}"`;
 
+  // Measured on Gemini Nano: choosing among headwords the dictionary has beats generating one.
+  const CHOOSE_SYSTEM_PROMPT = `A learner clicked a word in a subtitle line. Choose which dictionary headword the clicked word belongs to IN THIS LINE. Prefer a longer headword (phrasal verb, separable verb, reflexive verb, expression) only if all of its parts appear in the line; a separable particle may be far away at the end of the clause. Answer with the headword number.`;
+
+  const choosePrompt = ({ src, sentence, word, options }) => `Line (${src}): "${sentence}"
+Clicked word: "${word}"
+Headwords:
+${options.map((o, i) => `${i + 1}. ${o.headword}: ${o.gloss}`).join('\n')}`;
+
   const TITLE_SYSTEM_PROMPT = `You extract the film or show name from a browser tab or video player title.
 Remove site names (Netflix, YouTube, Prime Video, Disney+...), "Watch", notification counts like "(3)" and other page noise.
 Keep season and episode as "S1E3". Never invent a title: answer with an empty string if there is none.`;
@@ -81,6 +89,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     },
     required: ['lineTranslation', 'explanation']
   };
+  const CHOOSE_SCHEMA = { type: 'object', properties: { choice: { type: 'integer', minimum: 1 } }, required: ['choice'] };
   const TRANSLATE_SCHEMA = { type: 'object', properties: { translation: { type: 'string' } }, required: ['translation'] };
   const TITLE_SCHEMA = { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] };
 
@@ -138,6 +147,9 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     const picked = { ...entry, fits: true, [key]: [...idx.map((n) => ({ ...list[n], picked: true })), ...list.filter((_, n) => !idx.includes(n))] };
     return { ...result, entries: [picked, ...entries.filter((_, n) => n !== ei)] };
   }
+
+  // The headwords a lookup could be (dictionary.js lookupInContext), the word's own lemma first.
+  const unitOptions = (result) => [result.unit, ...(result.alternatives || [])].sort((a, b) => Boolean(a.kind) - Boolean(b.kind));
 
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
   const strList = (v, max) => (Array.isArray(v) ? v.map(str).filter(Boolean).slice(0, max) : []);
@@ -203,11 +215,11 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   // every query runs on a clone so it starts from the bare system prompt.
   const bases = new Map();
   const loaded = new Set(); // keys of bases whose create() resolved
-  const baseKey = (lang, target) => JSON.stringify(sessionOptions(lang, target));
-  function baseSession(lang, target) {
-    const key = baseKey(lang, target);
+  const baseKey = (lang, target, system = SYSTEM_PROMPT) => JSON.stringify([sessionOptions(lang, target), system]);
+  function baseSession(lang, target, system = SYSTEM_PROMPT) {
+    const key = baseKey(lang, target, system);
     if (!bases.has(key)) {
-      const p = globalThis.LanguageModel.create({ ...sessionOptions(lang, target), initialPrompts: [{ role: 'system', content: SYSTEM_PROMPT }] });
+      const p = globalThis.LanguageModel.create({ ...sessionOptions(lang, target), initialPrompts: [{ role: 'system', content: system }] });
       p.then(() => loaded.add(key), () => bases.delete(key));
       bases.set(key, p);
     }
@@ -226,13 +238,13 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   // One prompt on a clone of the language pair's base session. onLoading(note) is called once the model
   // is known to be usable here, before the possibly slow load ('' when already loaded). Returns the
   // reply, or null when the model can't run on this device; throws on prompt failure or abort.
-  async function ask(lang, target, text, schema, { signal, onLoading } = {}) {
+  async function ask(lang, target, text, schema, { signal, onLoading, system } = {}) {
     const avail = await availability(sessionOptions(lang, target));
     if (avail === 'unavailable' || signal?.aborted) return null;
-    const key = baseKey(lang, target);
+    const key = baseKey(lang, target, system);
     onLoading?.(avail !== 'available' ? 'AI model downloading…' : loaded.has(key) ? '' : 'Loading AI model…');
     try {
-      const s = await (await baseSession(lang, target)).clone({ signal });
+      const s = await (await baseSession(lang, target, system)).clone({ signal });
       try {
         return await s.prompt(text, { responseConstraint: schema, signal });
       } finally {
@@ -259,6 +271,21 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       const reply = await ask(result.lang, result.target, pickPrompt({ ...v, candidates: candidatesText(result) }), PICK_SCHEMA, { signal, onLoading });
       const next = reply == null || signal?.aborted ? result : applyPick(result, parse(reply));
       return next === result ? null : next;
+    } catch {
+      return null;
+    }
+  }
+
+  // Which headword the clicked word belongs to in its line ("rufe" in "Ich rufe dich an": rufen or
+  // anrufen), asked only when the rules weren't sure (result.ambiguous). The chosen headword, or null:
+  // nothing to choose, model not usable here, bad answer or aborted.
+  async function chooseUnit({ word, sentence, result, signal }, onLoading) {
+    if (!result?.ambiguous || !result.unit) return null;
+    const options = unitOptions(result);
+    try {
+      const text = choosePrompt({ src: langName(result.lang), sentence, word, options });
+      const n = parse(await ask(result.lang, result.target, text, CHOOSE_SCHEMA, { signal, onLoading, system: CHOOSE_SYSTEM_PROMPT }))?.choice;
+      return Number.isInteger(n) && options[n - 1] && !signal?.aborted ? options[n - 1].headword : null;
     } catch {
       return null;
     }
@@ -440,9 +467,9 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   }
 
   globalThis.__subdatWordAi = {
-    hasApi, usable, warmUp, pick, explain, translateLine, filmTitle, benchmark, log,
+    hasApi, usable, warmUp, chooseUnit, pick, explain, translateLine, filmTitle, benchmark, log,
     // pure, for scripts/test_word_ai.mjs
-    sessionOptions, isExperimental, needsPick, candidatesText, applyPick, normalizeExplain, normalizeTitle,
+    sessionOptions, isExperimental, needsPick, candidatesText, applyPick, unitOptions, choosePrompt, normalizeExplain, normalizeTitle,
     median, speedBetween, benchVerdicts, BENCH_SAMPLES,
     pickPrompt, explainPrompt, titlePrompt, SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT
   };

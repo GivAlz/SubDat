@@ -103,7 +103,8 @@
     cleanText,
     tokenizeText,
     segmentFullText,
-    cuePageAt
+    cuePageAt,
+    sentenceInCues
   } = globalThis.__subdatOverlayLayout;
   const renderer = globalThis.__subdatCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
   const wordAi = globalThis.__subdatWordAi; // on-device "AI in context" (word-ai.js, injected before this file)
@@ -1807,6 +1808,8 @@
       saveWordCard();
     } else if (action.type === 'wordExplain') {
       explainWordCard();
+    } else if (action.type === 'wordUnit') {
+      switchWordUnit(wordCardSeq, action.headword, 'user');
     }
   }
 
@@ -1864,12 +1867,56 @@
     patchWordCard(seq, { saved: e ? { film: contexts.at(-1)?.filmTitle || '', times: contexts.length } : null, ai });
   }
 
-  // The only automatic prompt: which meaning fits the line (it may take ~25 s while the model loads).
+  // Automatic prompt: which meaning fits the line (it may take ~25 s while the model loads).
   async function pickWordMeaning(seq) {
     const card = state.wordCard;
+    if (seq !== wordCardSeq || !card?.result?.entries?.length) return;
     const result = await wordAi.pick({ word: card.word, sentence: card.sentence, result: card.result, signal: wordAiAbort.signal },
       (note) => patchWordCard(seq, { picking: `Choosing meaning…${note ? ` (${note})` : ''}` }));
+    if (state.wordCard?.result !== card.result) return; // switched to another headword meanwhile
     patchWordCard(seq, result ? { picking: '', result } : { picking: '' });
+  }
+
+  // Automatic prompt, only when the rules weren't sure: which headword ("rufen" or "anrufen") the word belongs to.
+  async function chooseWordUnit(seq) {
+    const card = state.wordCard;
+    const headword = await wordAi.chooseUnit({ word: card.word, sentence: card.sentence, result: card.result, signal: wordAiAbort.signal },
+      (note) => patchWordCard(seq, { picking: `Choosing word…${note ? ` (${note})` : ''}` }));
+    patchWordCard(seq, { picking: '' });
+    if (headword && headword !== card.result.unit.headword && state.wordCard?.result === card.result) await switchWordUnit(seq, headword, 'ai');
+  }
+
+  // WORD_LOOKUP for the open card (choose: a headword of result.alternatives); null on failure or when the card changed.
+  async function requestWordLookup(seq, choose = '', from = '') {
+    const { word, sentence } = state.wordCard;
+    let res = null;
+    try {
+      res = await chrome.runtime.sendMessage({ type: 'WORD_LOOKUP', word, sentence, choose, from });
+    } catch {
+      // Service worker unavailable
+    }
+    return seq === wordCardSeq && state.wordCard && res?.ok ? res.result : null;
+  }
+
+  // "Also: …" (from 'user') or the AI's choice: the card shows that headword's entries instead.
+  async function switchWordUnit(seq, headword, from) {
+    if (seq !== wordCardSeq || state.wordCard?.status !== 'ready') return;
+    patchWordCard(seq, { picking: 'Looking up…' });
+    const result = await requestWordLookup(seq, headword, from);
+    if (!result) return patchWordCard(seq, { picking: '' });
+    const { saveState } = state.wordCard;
+    patchWordCard(seq, { result, picking: '', saveState: saveState === 'saving' ? saveState : 'idle' });
+    markSavedWord(seq, { word: state.wordCard.word, lemma: result.entries?.[0]?.lemma, lang: result.lang, target: result.target });
+    if (from === 'user' && aiOn()) pickWordMeaning(seq);
+  }
+
+  // The clicked sentence over the whole cues on screen and, when they stop mid-sentence, the next cue.
+  function wordSentence(word, sentence) {
+    const cues = state.cachedCues;
+    const shown = computeDisplaySegments();
+    const indexOf = (s) => (s?.id == null ? -1 : cues.findIndex((c) => c.id === s.id));
+    const last = indexOf(shown.at(-1));
+    return sentenceInCues(shown.map((s) => cues[indexOf(s)]?.text || s.confirmedText || ''), last >= 0 ? cues[last + 1]?.text : '', sentence, word);
   }
 
   // "Explain with AI" (on demand: the video is already paused).
@@ -1967,28 +2014,23 @@
     }
     const time = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
     state.wordCard = {
-      word, sentence: sentence || '', time, status: 'loading', error: null, result: null, saveState: 'idle',
+      word, sentence: wordSentence(word, sentence || ''), time, status: 'loading', error: null, result: null, saveState: 'idle',
       canExplain: false, picking: '', saved: null, ai: null
     };
     scheduleRender();
     markSavedWord(seq, { word });
-    let res = null;
-    try {
-      res = await chrome.runtime.sendMessage({ type: 'WORD_LOOKUP', word, sentence: state.wordCard.sentence });
-    } catch {
-      // Service worker unavailable
-    }
+    const result = await requestWordLookup(seq);
     if (seq !== wordCardSeq || !state.wordCard) return;
-    state.wordCard = res?.ok
-      ? { ...state.wordCard, status: 'ready', result: res.result }
+    state.wordCard = result
+      ? { ...state.wordCard, status: 'ready', result }
       : { ...state.wordCard, status: 'error', error: 'Lookup failed' };
     scheduleRender();
-    if (!res?.ok) return;
-    markSavedWord(seq, { word, lemma: res.result.entries?.[0]?.lemma, lang: res.result.lang, target: res.result.target });
+    if (!result) return;
+    markSavedWord(seq, { word, lemma: result.entries?.[0]?.lemma, lang: result.lang, target: result.target });
     if (!aiOn()) return;
-    const { lang, target } = res.result;
-    wordAi.usable(lang, target).then((ok) => patchWordCard(seq, { canExplain: ok }));
-    if (res.result.entries?.length) pickWordMeaning(seq);
+    wordAi.usable(result.lang, result.target).then((ok) => patchWordCard(seq, { canExplain: ok }));
+    if (result.ambiguous) await chooseWordUnit(seq);
+    pickWordMeaning(seq);
   }
 
   function closeWordCard() {
@@ -2020,6 +2062,7 @@
         ...(entry ? {} : { lemmaSource: 'none' }), // the popup's "Add AI notes" asks the model for the lemma
         pos: entry?.pos || '',
         formNote: entry?.formNote || '',
+        ...(card.result.unit?.kind ? { kind: card.result.unit.kind } : {}), // separable / phrasal / pronominal
         translations: (entry?.translations || []).map((t) => t.text),
         definitions: (entry?.definitions || []).map((d) => d.text),
         sentence: card.sentence,

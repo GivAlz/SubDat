@@ -4,8 +4,10 @@
  * Lemma + inflection note come from the English edition's form_of senses;
  * definitions from the source language's own edition; translations from the
  * target language's edition (its glosses of a foreign word ARE translations)
- * and from the source edition's translation table.
+ * and from the source edition's translation table. lookupInContext adds multi-word units
+ * (multiword.js) the clicked word belongs to in its line.
  */
+import { findUnits } from './multiword.js';
 
 // Section name each kaikki edition uses for our 14 languages, taken from each
 // edition's index page (kaikki.org/<code>wiktionary/). A missing name means the
@@ -34,6 +36,7 @@ const MAX_TRANSLATIONS = 8;
 const MAX_DEFINITIONS = 4;
 const CACHE_MAX = 200;
 const cache = new Map();
+const fetched = new Map(); // kaikki file promises, shared by lookups (multi-word checks re-ask the same files)
 
 export function kaikkiUrl(edition, lang, word) {
   const ed = EDITIONS[edition];
@@ -93,17 +96,37 @@ export function wordCandidates(raw, lang) {
   return out;
 }
 
-// (lemma, pos, formNote) triples a word's entries point at, in Wiktionary order.
+// The word a sense is a form of. Clitic compounds have no form_of, only links: the verb is the last
+// link named before "with" ("compound of di', the ... imperative form of dire, with me and lo" -> dire);
+// "dímelo" has form_of "decir combined with ...", its first link is the verb.
+function baseOf(sense) {
+  const target = (sense.form_of || sense.alt_of)?.[0]?.word;
+  const links = (sense.links || []).map((l) => l?.[0]).filter(Boolean);
+  if (target) return links.length && / combined with /.test(target) ? links[0] : target;
+  if (!sense.tags?.includes('compound-of')) return '';
+  const head = lastGloss(sense).split(' with ')[0];
+  return links.filter((w) => head.includes(w)).at(-1) || '';
+}
+
+const PERSON = { 'first-person': '1', 'second-person': '2', 'third-person': '3' };
+// Grammatical persons a sense's tags name: '1s' first-person singular, ..., '3p'.
+function personsOf(tags = []) {
+  const nums = tags.includes('plural') ? ['p'] : tags.includes('singular') ? ['s'] : ['s', 'p'];
+  return tags.filter((t) => PERSON[t]).flatMap((t) => nums.map((n) => PERSON[t] + n));
+}
+
+// (lemma, pos, formNote, persons) a word's entries point at, in Wiktionary order. persons: every
+// person the word is that lemma's form for ([] unknown, e.g. an infinitive), for pronoun agreement.
 function lemmasOf(entries) {
   const out = [];
   for (const entry of entries) {
     for (const sense of entry.senses || []) {
-      const target = (sense.form_of || sense.alt_of)?.[0]?.word;
+      const target = baseOf(sense);
       const lemma = target && target !== entry.word ? target : entry.word;
-      const formNote = lemma === entry.word ? '' : lastGloss(sense);
-      if (!out.some((l) => l.lemma === lemma && l.pos === entry.pos)) {
-        out.push({ lemma, pos: entry.pos || '', formNote });
-      }
+      const pos = entry.pos || '';
+      let pair = out.find((l) => l.lemma === lemma && l.pos === pos);
+      if (!pair) out.push((pair = { lemma, pos, formNote: lemma === entry.word ? '' : lastGloss(sense), persons: [] }));
+      pair.persons.push(...personsOf(sense.tags));
     }
   }
   return out;
@@ -115,7 +138,7 @@ const samePos = (entries, pos) => {
 };
 
 const lemmaSenses = (entries) =>
-  entries.flatMap((e) => (e.senses || []).filter((s) => !s.form_of && s.glosses?.length));
+  entries.flatMap((e) => (e.senses || []).filter((s) => !s.form_of && !s.tags?.includes('compound-of') && s.glosses?.length));
 
 function dedupe(items, max) {
   const seen = new Set();
@@ -146,6 +169,29 @@ function targetEditionTranslations(entries, target) {
   });
 }
 
+// A kaikki file's entries, fetched once while the service worker lives (a failed fetch is retried).
+function get(fetchImpl, edition, lang, word) {
+  const k = `${edition}|${lang}|${word}`;
+  if (!fetched.has(k)) {
+    const p = fetchEntries(fetchImpl, edition, lang, word);
+    p.catch(() => fetched.delete(k));
+    fetched.set(k, p);
+    if (fetched.size > CACHE_MAX * 4) fetched.delete(fetched.keys().next().value);
+  }
+  return fetched.get(k);
+}
+
+// Which lemma(s) the first known candidate is a form of; found '' when no edition knows any.
+async function findLemmas(fetchImpl, lang, candidates) {
+  for (const edition of lang === 'en' ? ['en'] : ['en', lang]) {
+    for (const w of candidates) {
+      const entries = await get(fetchImpl, edition, lang, w);
+      if (entries.length) return { found: w, pairs: lemmasOf(entries) };
+    }
+  }
+  return { found: '', pairs: [] };
+}
+
 export async function lookupWord({ word, sourceLang, targetLang, fetchImpl = fetch }) {
   const lang = String(sourceLang || 'en').toLowerCase();
   const target = String(targetLang || 'en').toLowerCase();
@@ -157,24 +203,10 @@ export async function lookupWord({ word, sourceLang, targetLang, fetchImpl = fet
     cache.set(key, hit);
     return hit;
   }
-
-  const memo = new Map();
-  const get = (edition, l, w) => {
-    const k = `${edition}|${l}|${w}`;
-    if (!memo.has(k)) memo.set(k, fetchEntries(fetchImpl, edition, l, w));
-    return memo.get(k);
-  };
+  const getIn = (edition, l, w) => get(fetchImpl, edition, l, w);
 
   // Step 1: which lemma(s) is the clicked word a form of?
-  let found = '';
-  let pairs = [];
-  for (const edition of lang === 'en' ? ['en'] : ['en', lang]) {
-    for (const w of candidates) {
-      const entries = await get(edition, lang, w);
-      if (entries.length) { found = w; pairs = lemmasOf(entries); break; }
-    }
-    if (found) break;
-  }
+  let { found, pairs } = await findLemmas(fetchImpl, lang, candidates);
   if (!found && candidates.length) {
     const w = candidates[candidates.length - 1];
     found = w;
@@ -189,8 +221,8 @@ export async function lookupWord({ word, sourceLang, targetLang, fetchImpl = fet
   const safe = (p) => p.catch(() => []);
   const data = new Map(await Promise.all(lemmas.map(async (lemma) => {
     const [src, tgt] = await Promise.all([
-      safe(get(lang, lang, lemma)),
-      target === lang ? [] : safe(get(target, lang, lemma))
+      safe(getIn(lang, lang, lemma)),
+      target === lang ? [] : safe(getIn(target, lang, lemma))
     ]);
     return [lemma, { src, tgt }];
   })));
@@ -207,7 +239,7 @@ export async function lookupWord({ word, sourceLang, targetLang, fetchImpl = fet
     ], MAX_TRANSLATIONS);
     // English glosses stand in for missing target data (pointless when the source is English).
     if (!translations.length && target !== lang && target !== 'en' && lang !== 'en') {
-      const en = samePos(await safe(get('en', lang, lemma)), pos);
+      const en = samePos(await safe(getIn('en', lang, lemma)), pos);
       translations = dedupe(targetEditionTranslations(en, 'en'), MAX_TRANSLATIONS);
       if (translations.length) usedFallback = true;
     }
@@ -226,4 +258,44 @@ export async function lookupWord({ word, sourceLang, targetLang, fetchImpl = fet
   cache.set(key, result);
   if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
   return result;
+}
+
+// First glosses of a headword the English edition has a real entry for (not only form-of /
+// compound-of senses), null when it has none: the existence check for multi-word candidates.
+async function headwordGloss(fetchImpl, lang, headword) {
+  const senses = lemmaSenses(await get(fetchImpl, 'en', lang, headword));
+  return senses.length ? senses.slice(0, 3).map(lastGloss).join('; ') : null;
+}
+
+// lookupWord for a word in its line. When the word belongs to a multi-word unit the dictionary has
+// (multiword.js: "rufe … an" -> anrufen), the result is the unit's lookup, plus
+//   unit: { headword, kind, from: 'rule' | 'ai' | 'user', gloss }  (kind '': the word's own lemma)
+//   alternatives: [{ headword, kind, gloss }]  the other choices
+//   ambiguous: no rule was sure, so the AI may choose (word-ai.js chooseUnit)
+// choose: a headword from alternatives, chosen by `from`.
+export async function lookupInContext({ word, sentence = '', sourceLang, targetLang, choose = '', from = '', fetchImpl = fetch }) {
+  const base = await lookupWord({ word, sourceLang, targetLang, fetchImpl });
+  const { lang } = base;
+  const units = await findUnits({
+    lang, sentence, word: base.word,
+    lemmaOf: async (w) => (await findLemmas(fetchImpl, lang, wordCandidates(w, lang))).pairs,
+    exists: (h) => headwordGloss(fetchImpl, lang, h)
+  });
+  if (!units.length) return base;
+  const plain = [...new Set(base.entries.map((e) => e.lemma))].map((headword) => ({ headword, kind: '', gloss: '' }));
+  const options = [...plain, ...units.map(({ headword, kind, gloss }) => ({ headword, kind, gloss }))];
+  const pick = choose || units.find((u) => u.strong)?.headword;
+  const chosen = options.find((o) => o.headword === pick) || options[0];
+  const [r] = await Promise.all([
+    chosen.kind ? lookupWord({ word: chosen.headword, sourceLang: lang, targetLang: base.target, fetchImpl }) : base,
+    ...plain.map(async (o) => { o.gloss = (await headwordGloss(fetchImpl, lang, o.headword).catch(() => null)) || ''; })
+  ]);
+  if (!r.entries.length) return base;
+  return {
+    ...r,
+    word: base.word,
+    unit: { headword: chosen.headword, kind: chosen.kind, gloss: chosen.gloss, from: choose ? from || 'user' : 'rule' },
+    alternatives: options.filter((o) => o !== chosen),
+    ambiguous: !units.some((u) => u.strong)
+  };
 }

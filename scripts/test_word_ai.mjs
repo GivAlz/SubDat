@@ -9,6 +9,7 @@ let creates = [];
 let prompts = [];
 let titleReply = '{"title":"Dark S1E3"}';
 let explainReply = null;
+let chooseReply = '{"choice":2}';
 const session = (opts) => ({
   clone: async () => session(opts),
   destroy() {},
@@ -17,6 +18,7 @@ const session = (opts) => ({
     await new Promise((r) => setTimeout(r, 5));
     if (signal?.aborted) throw new Error('AbortError');
     if (opts.initialPrompts[0].content.startsWith('You extract')) return titleReply;
+    if (opts.initialPrompts[0].content.startsWith('A learner clicked')) return chooseReply;
     if (text.includes('Dictionary candidates')) return '{"entry":2,"senses":[2]}';
     if (text.includes('Translate this subtitle line')) return '{"translation":" We talked. "}';
     return explainReply;
@@ -71,6 +73,26 @@ const same = A.applyPick(result, { entry: 1, senses: [0, 9] });
 assert.deepEqual([same.entries[0].pos, same.entries[0].fits], ['noun', true], 'first entry confirmed: marked, not moved');
 const defsOnly = { entries: [{ lemma: 'x', translations: [], definitions: [{ text: 'a' }, { text: 'b' }] }] };
 assert.deepEqual(A.applyPick(defsOnly, { entry: 1, senses: [2] }).entries[0].definitions.map((d) => d.text), ['b', 'a']);
+
+// Headword choice (rules unsure): own lemma listed first, its own system prompt, number -> headword.
+{
+  const unitResult = { lang: 'de', target: 'en', ambiguous: true, entries: [{ lemma: 'kommen' }],
+    unit: { headword: 'kommen', kind: '', gloss: 'to come' }, alternatives: [{ headword: 'mitkommen', kind: 'separable', gloss: 'to come along' }] };
+  assert.deepEqual(A.unitOptions({ ...unitResult, unit: unitResult.alternatives[0], alternatives: [unitResult.unit] }).map((o) => o.headword), ['kommen', 'mitkommen']);
+  const args = { word: 'kommt', sentence: 'Er kommt mit uns ins Kino.', result: unitResult };
+  prompts = [];
+  assert.equal(await A.chooseUnit(args), 'mitkommen');
+  assert.equal(prompts[0], 'Line (German): "Er kommt mit uns ins Kino."\nClicked word: "kommt"\nHeadwords:\n1. kommen: to come\n2. mitkommen: to come along');
+  assert.ok(creates.at(-1).initialPrompts[0].content.startsWith('A learner clicked'));
+  for (const bad of ['{"choice":3}', '{"choice":0}', 'nope']) {
+    chooseReply = bad;
+    assert.equal(await A.chooseUnit(args), null, bad);
+  }
+  chooseReply = '{"choice":2}';
+  assert.equal(await A.chooseUnit({ ...args, result: { ...unitResult, ambiguous: false } }), null, 'rules were sure');
+  creates = [];
+  prompts = [];
+}
 
 // Normalizer: required fields, wrong types dropped, limits, strings tolerated, the line itself not a variation.
 assert.equal(A.normalizeExplain('not json'), null);
