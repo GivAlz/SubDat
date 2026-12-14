@@ -672,10 +672,48 @@
     return out.buffer;
   }
 
+  // RaiPlay Sound's fMP4 numbers its only track 0 (tkhd, trex, tfhd): MSE plays it, but
+  // decodeAudioData rejects it ("Unable to decode audio data"). Renumber a lone track 0 to 1,
+  // in place, on the copy about to be posted.
+  function fixZeroTrackId(bytes) {
+    const top = parseMp4Boxes(bytes);
+    const moov = top.find((b) => b.type === 'moov');
+    if (!moov) return;
+    const moovKids = parseMp4Boxes(bytes, moov.contentStart, moov.end);
+    const traks = moovKids.filter((b) => b.type === 'trak');
+    if (traks.length !== 1) return;
+    const tkhd = parseMp4Boxes(bytes, traks[0].contentStart, traks[0].end).find((b) => b.type === 'tkhd');
+    if (!tkhd || tkhd.contentStart + 24 > tkhd.end) return;
+    const tkhdId = tkhd.contentStart + (bytes[tkhd.contentStart] === 1 ? 20 : 12);
+    if (readUint32BE(bytes, tkhdId) !== 0) return;
+    const idOffsets = [tkhdId];
+    const mvex = moovKids.find((b) => b.type === 'mvex');
+    for (const trex of mvex ? parseMp4Boxes(bytes, mvex.contentStart, mvex.end) : []) {
+      if (trex.type === 'trex' && trex.contentStart + 8 <= trex.end) idOffsets.push(trex.contentStart + 4);
+    }
+    for (const moof of top) {
+      if (moof.type !== 'moof') continue;
+      for (const traf of parseMp4Boxes(bytes, moof.contentStart, moof.end)) {
+        if (traf.type !== 'traf') continue;
+        for (const tfhd of parseMp4Boxes(bytes, traf.contentStart, traf.end)) {
+          if (tfhd.type === 'tfhd' && tfhd.contentStart + 8 <= tfhd.end) idOffsets.push(tfhd.contentStart + 4);
+        }
+      }
+    }
+    for (const o of idOffsets) {
+      if (readUint32BE(bytes, o) === 0) bytes[o + 3] = 1;
+    }
+  }
+
   function postSegmentToExtension(seg) {
     if (!seg || !seg.initBytes || !seg.bytes || !Number.isFinite(seg.startSec)) return;
     if (state.encrypted || hasDrmVideo()) return;
     const initAndMediaBuffer = concatBuffers(seg.initBytes, seg.bytes);
+    try {
+      fixZeroTrackId(new Uint8Array(initAndMediaBuffer));
+    } catch {
+      // Never disrupt media playback
+    }
     overlayWindow.postMessage(
       {
         source: 'subdat-mse',
