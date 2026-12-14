@@ -58,9 +58,9 @@ const cardState = (page) => inOverlay(page, `(box, root) => {
 const clickInCard = (page, sel) => inOverlay(page, `(box, root, s) => { root.querySelector('.word-card ' + s).click(); }`, sel);
 const paused = (page) => page.evaluate(() => document.querySelector('video').paused);
 
-async function setup(settings) {
+async function setup(settings, srt = `1\n00:00:00,000 --> 00:01:00,000\n${SENTENCE}\n`, firstWord = 'parlavo') {
   const srtPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-srt-')), 'film.srt');
-  fs.writeFileSync(srtPath, `1\n00:00:00,000 --> 00:01:00,000\n${SENTENCE}\n`);
+  fs.writeFileSync(srtPath, srt);
   const { browser, worker } = await launchWithExtension(EXTENSION_DIR);
   await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}/offline`, language: 'it', wordTargetLang: 'en', ...settings });
   const page = await browser.newPage();
@@ -73,7 +73,7 @@ async function setup(settings) {
   const toggle = () => popup.$eval('#toggle-btn', (b) => b.textContent.trim());
   await waitFor(async () => (await toggle()) === 'Play Cached Subtitles', 'Play Cached Subtitles', 10000);
   await popup.click('#toggle-btn');
-  await waitFor(() => wordRect(page, 'parlavo'), 'caption with parlavo');
+  await waitFor(() => wordRect(page, firstWord), `caption with ${firstWord}`);
   return { browser, worker, page, popup, dir: path.dirname(srtPath) };
 }
 
@@ -161,6 +161,39 @@ test('wordLookupEnabled: false -> dblclick does not open the card', { timeout: 6
     const s = await cardState(page);
     assert.ok(!s || s.hidden, 'card must stay hidden');
     assert.equal(await paused(page), false, 'video must keep playing');
+  } finally {
+    await browser.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// German separable verb split over two cues: "rufe" is looked up as anrufen (the particle is in the
+// next cue), "Also: rufen" switches, Save keeps the unit's headword and kind.
+test('separable verb across cues: anrufen, Also: rufen, saved as anrufen', { timeout: 120000 }, async () => {
+  const srt = '1\n00:00:00,000 --> 00:00:40,000\nIch rufe dich\n\n2\n00:00:40,000 --> 00:01:20,000\nmorgen an.\n';
+  const { browser, worker, page, dir } = await setup({ wordLookupEnabled: true, language: 'de' }, srt, 'rufe');
+  try {
+    const { x, y } = await wordRect(page, 'rufe');
+    await page.mouse.click(x, y, { count: 2 });
+    const unit = await waitFor(async () => {
+      const s = await cardState(page);
+      return /Part of: anrufen \(separable verb\)/.test(s?.text || '') ? s : null;
+    }, 'card with anrufen', 30000);
+    console.log('card text:', JSON.stringify(unit.text));
+    assert.match(unit.text, /Also:\s*rufen/);
+    await clickInCard(page, '.wc-alt');
+    const plain = await waitFor(async () => {
+      const s = await cardState(page);
+      return /Also:\s*anrufen/.test(s?.text || '') && !/Part of/.test(s.text) ? s : null;
+    }, 'switched to rufen', 15000);
+    assert.match(plain.text, /^rufen/m);
+    await clickInCard(page, '.wc-alt');
+    await waitFor(async () => /Part of: anrufen/.test((await cardState(page))?.text || ''), 'back to anrufen', 15000);
+    await clickInCard(page, '.wc-save');
+    await waitFor(async () => (await cardState(page)).saveText === 'Saved ✓', 'Saved ✓', 5000);
+    const [saved] = await worker.evaluate(async () => (await chrome.storage.local.get('savedWords')).savedWords);
+    assert.deepEqual([saved.lemma, saved.kind, saved.forms], ['anrufen', 'separable', ['rufe']]);
+    assert.equal(saved.contexts[0].sentence, 'Ich rufe dich morgen an.');
   } finally {
     await browser.close();
     fs.rmSync(dir, { recursive: true, force: true });

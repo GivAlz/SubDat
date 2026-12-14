@@ -231,6 +231,14 @@ const checks = {
     assert.equal(at(ja, '明').sentence, '明日行きます。');
     assert.equal(at(ja, '。'), null);
   },
+  'word lookup: the sentence runs on into the next cue when the cue stops mid-sentence'() {
+    const cue = 'Wann fangen wir eigentlich mit dem neuen Projekt, über das wir gestern so lange geredet haben,';
+    const page = 'Wann fangen wir eigentlich mit dem neuen Projekt,'; // the page on screen
+    assert.equal(L.sentenceInCues([cue], 'an? Gut.', page, 'fangen'), `${cue} an?`);
+    assert.equal(L.sentenceInCues(['Ich komme.'], 'Morgen auch.', 'Ich komme.', 'komme'), 'Ich komme.', 'sentence ended: next cue not added');
+    assert.equal(L.sentenceInCues(['Erst das.', 'Ich rufe dich'], 'morgen an.', 'Ich rufe dich', 'rufe'), 'Ich rufe dich morgen an.');
+    assert.equal(L.sentenceInCues(['Other text.'], '', 'Not there', 'there'), 'Not there', 'not found: as picked');
+  },
 };
 
 let failed = 0;

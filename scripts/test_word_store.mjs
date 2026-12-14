@@ -84,6 +84,8 @@ assert.ok(!md.includes('common meaning examples'));
 const mdOne = S.toMarkdown(all, { film: 'Other film' });
 assert.ok(mdOne.startsWith('# Other film\n') && !mdOne.includes('# La grande'));
 assert.ok(S.toMarkdown([{ ...all[0], ai: { related: ['old', 'strings'] } }]).includes('- related: old; strings\n'));
+assert.ok(!md.includes('- kind:'), 'kind only when set');
+assert.ok(S.toMarkdown([{ ...all[0], lemma: 'anrufen', kind: 'separable' }]).includes('- pos: verb\n- kind: separable verb\n'));
 
 // Dictionary had no entry: the model's lemma re-keys it, merged into the existing entry.
 const lone = await S.saveWord({ word: 'parlavamo', lemmaSource: 'none', lang: 'it', target: 'de', sentence: 'Ne parlavamo.', filmKey: 'nf:9', filmTitle: 'La grande bellezza' });

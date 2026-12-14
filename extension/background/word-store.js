@@ -21,6 +21,7 @@ export function cleanFilmTitle(tabTitle, fallbackKey = '') {
 //     forms: [clicked forms], contexts: [{ word, sentence, lineTranslation, time, filmKey, filmTitle, savedAt }],
 //     savedAt, exported }
 // lemmaSource: 'none' when the dictionary had no entry (lemma = clicked word), 'ai' once AI notes found it.
+// kind (optional): the lemma is a multi-word unit the clicked word belongs to (dictionary.js lookupInContext).
 const lc = (s) => String(s || '').toLowerCase();
 const keyOf = (e) => `${lc(e.lemma || e.word)}|${e.lang}|${e.target}`;
 
@@ -65,6 +66,7 @@ function mergeInto(old, e) {
   old.translations = union(old.translations, e.translations);
   old.definitions = union(old.definitions, e.definitions);
   old.ai = old.ai || e.ai || null;
+  if (e.kind) old.kind = old.kind || e.kind;
 }
 
 // p: the flat WORD_SAVE payload ({ word, lemma, ..., sentence, time, filmKey, filmTitle, lineTranslation, ai }).
@@ -208,6 +210,8 @@ export function toAnkiTsv(entries) {
   return ['#separator:tab', '#html:true', '#tags column:3', ...rows].join('\n') + '\n';
 }
 
+const KIND_LABELS = { separable: 'separable verb', phrasal: 'phrasal verb', pronominal: 'pronominal verb' };
+
 // Grouped by film: an entry appears under every film it has contexts in (only `film` when given).
 export function toMarkdown(entries, { film = '' } = {}) {
   const films = new Map();
@@ -227,6 +231,7 @@ export function toMarkdown(entries, { film = '' } = {}) {
         ['clicked', (e.forms || []).filter((x) => lc(x) !== lc(e.lemma)).join(', ')],
         ['form', e.formNote],
         ['pos', e.pos],
+        ['kind', KIND_LABELS[e.kind]],
         ['languages', e.lang && e.target ? `${e.lang} → ${e.target}` : ''],
         ['translations', list(e.translations)],
         ['definition', list(e.definitions)],

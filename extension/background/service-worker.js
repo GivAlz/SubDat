@@ -11,7 +11,7 @@ import {
 } from './lang-detect.js';
 import { mediaPageChanged } from './media-nav.js';
 import { saveWord, applyAiNotes, cleanFilmTitle, WORDS_UPDATE_OPS } from './word-store.js';
-import { lookupWord } from './dictionary.js';
+import { lookupInContext } from './dictionary.js';
 
 import {
   getTitleCache,
@@ -2226,7 +2226,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const [settings, session] = await Promise.all([getSettings(), getSession()]);
           let { cacheLanguage: sourceLang } = getSessionEffectiveLanguages(settings, session);
           if (sourceLang === 'auto') sourceLang = detectTextLanguage(message.sentence || message.word)?.language || 'en';
-          const result = await lookupWord({ word: message.word, sourceLang, targetLang: settings.wordTargetLang || 'en' });
+          const result = await lookupInContext({
+            word: message.word, sentence: message.sentence || '', sourceLang, targetLang: settings.wordTargetLang || 'en',
+            choose: message.choose || '', from: message.from || ''
+          });
           sendResponse({ ok: true, result });
           break;
         }

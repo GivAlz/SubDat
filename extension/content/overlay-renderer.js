@@ -24,7 +24,8 @@
  *     wordLookup: boolean,         // double-clicking a caption word asks for a lookup
  *     wordCard: null | { word, sentence, status: 'loading' | 'ready' | 'error', error,
  *                        result: null | { lang, target, fallbackNote,
- *                                         entries: [{ lemma, pos, formNote, fits, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }] },
+ *                                         entries: [{ lemma, pos, formNote, fits, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }],
+ *                                         unit, alternatives: [{ headword, kind }] },  // multi-word unit (dictionary.js lookupInContext)
  *                        saveState: 'idle' | 'saving' | 'saved' | 'error',
  *                        canExplain: boolean,   // AI on: show "Explain with AI" (until ai is set)
  *                        picking: string,       // non-empty while the AI chooses the meaning (fits: its choice)
@@ -45,6 +46,7 @@
  *   { type: 'wordCardClose' }                      // ✕, Esc or a click outside the overlay
  *   { type: 'wordSave' }
  *   { type: 'wordExplain' }                        // "Explain with AI"
+ *   { type: 'wordUnit', headword }                 // "Also: …": look the word up as this headword instead
  *
  * Pure layout helpers are also exposed as globalThis.__subdatOverlayLayout.
  */
@@ -547,8 +549,22 @@
     return { word, sentence: sentence.segment.trim().replace(/^[-–—]\s*/, '') };
   }
 
+  // The sentence a clicked word is in, over whole cues: `texts` are the cues on screen (a long cue
+  // shows a page at a time), `next` the cue after them, added when the last one stops mid-sentence
+  // (a German particle may only come there). `sentence` is the one picked on screen, returned when
+  // it can't be found in them.
+  function sentenceInCues(texts, next, sentence, word) {
+    const parts = texts.filter(Boolean);
+    if (next && !/[.!?…」]["'»”’)\]]*\s*$/.test(parts.at(-1) || '')) parts.push(next);
+    const text = parts.join(' ');
+    const at = text.indexOf(sentence);
+    if (!sentence || at < 0) return sentence;
+    return pickWord(text, at + Math.max(0, sentence.indexOf(word)))?.sentence || sentence;
+  }
+
   globalThis.__subdatOverlayLayout = {
     pickWord,
+    sentenceInCues,
     clampMaxLines,
     clampMaxCharsPerLine,
     clampFontSize,
@@ -985,6 +1001,11 @@
               border-block-start: 1px solid rgba(255, 255, 255, 0.12);
             }
 
+            .wc-alt {
+              margin-inline-end: 4px;
+              font-weight: 400;
+            }
+
             .wc-save,
             .wc-explain {
               margin-block-start: 8px;
@@ -1248,6 +1269,7 @@
         if (action === 'close') onAction({ type: 'wordCardClose' });
         else if (action === 'save') onAction({ type: 'wordSave' });
         else if (action === 'explain') onAction({ type: 'wordExplain' });
+        else if (action === 'unit') onAction({ type: 'wordUnit', headword: e.target.closest('button').dataset.headword });
       });
     }
 
@@ -1314,6 +1336,17 @@
         addEl(cardEl, 'p', 'wc-muted wc-small', ['Saved before', card.saved.film, `${n} time${n === 1 ? '' : 's'}`].filter(Boolean).join(' · '));
       }
       if (card.picking) addEl(cardEl, 'p', 'wc-muted wc-small', card.picking);
+      const unit = result?.unit;
+      if (unit?.kind && entries.length) addEl(cardEl, 'p', 'wc-muted wc-small', `Part of: ${unit.headword} (${UNIT_KINDS[unit.kind] || unit.kind})`);
+      if (result?.alternatives?.length && entries.length) {
+        const also = addEl(cardEl, 'p', 'wc-muted wc-small', 'Also: ');
+        for (const alt of result.alternatives) {
+          const btn = addEl(also, 'button', 'tool-btn wc-alt', alt.headword);
+          btn.type = 'button';
+          btn.dataset.action = 'unit';
+          btn.dataset.headword = alt.headword;
+        }
+      }
       for (const entry of entries) {
         const box = addEl(cardEl, 'div', 'wc-entry');
         if (entry.fits && flashedFor !== `${card.word}|${card.time}`) {
@@ -1364,6 +1397,8 @@
       if (cardEl.getBoundingClientRect().top < 0) cardEl.classList.add('is-below');
       if (takeFocus) cardEl.focus({ preventScroll: true });
     }
+
+    const UNIT_KINDS = { separable: 'separable verb', phrasal: 'phrasal verb', pronominal: 'pronominal verb' };
 
     // "AI in context" section of the word card (on-device model, word-ai.js).
     function renderWordAi(section, ai) {
