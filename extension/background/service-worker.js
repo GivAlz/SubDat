@@ -10,6 +10,7 @@ import {
   detectTextLanguage
 } from './lang-detect.js';
 import { mediaPageChanged } from './media-nav.js';
+import { lookupWord } from './dictionary.js';
 
 import {
   getTitleCache,
@@ -2186,6 +2187,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const result = await startCacheOnly(message);
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse(result);
+          break;
+        }
+
+        case 'WORD_LOOKUP': {
+          const [settings, session] = await Promise.all([getSettings(), getSession()]);
+          let { cacheLanguage: sourceLang } = getSessionEffectiveLanguages(settings, session);
+          if (sourceLang === 'auto') sourceLang = detectTextLanguage(message.sentence || message.word)?.language || 'en';
+          const result = await lookupWord({ word: message.word, sourceLang, targetLang: settings.wordTargetLang || 'en' });
+          sendResponse({ ok: true, result });
           break;
         }
 
