@@ -4,7 +4,7 @@
 // Run: node scripts/test_dictionary.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { lookupWord, kaikkiUrl, wordCandidates } from '../extension/background/dictionary.js';
+import { lookupWord, kaikkiUrl, wordCandidates, headGrammar } from '../extension/background/dictionary.js';
 
 const dir = new URL('../tests/fixtures/kaikki/', import.meta.url);
 const FIXTURES = {
@@ -37,6 +37,30 @@ assert.equal(kaikkiUrl('de', 'it', 'parlare'), 'https://kaikki.org/dewiktionary/
 assert.equal(kaikkiUrl('en', 'it', 'è'), 'https://kaikki.org/dictionary/Italian/meaning/%C3%A8/%C3%A8/%C3%A8.jsonl');
 assert.equal(kaikkiUrl('en', 'el', 'μιλάω'), `https://kaikki.org/dictionary/Greek/meaning/${encodeURIComponent('μ')}/${encodeURIComponent('μι')}/${encodeURIComponent('μιλάω')}.jsonl`);
 assert.equal(kaikkiUrl('ar', 'it', 'parlare'), null, 'no Arabic edition');
+
+// Headword grammar, from real kaikki headword lines
+{
+  const g = (pos, expansion, lang_code = 'de') => headGrammar({ pos, lang_code, head_templates: [{ expansion }] });
+  assert.deepEqual(g('noun', "Haus n (strong, genitive Hauses, plural Häuser, diminutive Häuschen n or Häuslein n or (rare) Häuselin n)"),
+    { gender: ['n'], forms: [['gen', 'Hauses'], ['pl', 'Häuser']] });
+  assert.deepEqual(g('verb', 'anrufen (class 7 strong, third-person singular present ruft an, past tense rief an, past participle angerufen, auxiliary haben)'),
+    { gender: [], forms: [['pres3', 'ruft an'], ['past', 'rief an'], ['pp', 'angerufen'], ['aux', 'haben']] });
+  assert.deepEqual(g('adj', 'schön (strong nominative masculine singular schöner, comparative schöner, superlative am schönsten)'),
+    { gender: [], forms: [['comp', 'schöner'], ['sup', 'am schönsten']] });
+  assert.deepEqual(g('noun', 'Leute pl (plural only, diminutive Leutchen n or Leutlein n)'), { gender: ['pl'], forms: [] });
+  assert.deepEqual(g('verb', "fàre (first-person singular present fàccio, first-person singular past historic féci, past participle fàtto, auxiliary avére)", 'it'),
+    { gender: [], forms: [['pres1', 'faccio'], ['pp', 'fatto'], ['aux', 'avere']] }, 'Italian stress marks dropped');
+  assert.deepEqual(g('adj', 'beau (masculine singular before vowel bel, feminine belle, masculine plural beaux, feminine plural belles)', 'fr'),
+    { gender: [], forms: [['fem', 'belle']] });
+  assert.deepEqual(g('adj', 'grande m or f (masculine and feminine plural grandes, superlative grandísimo or mayor)', 'es'),
+    { gender: [], forms: [['sup', 'grandísimo']] }, 'no gender on adjectives');
+  assert.deepEqual(g('noun', 'grande m or f by sense (plural grandes)', 'es'), { gender: ['m', 'f'], forms: [['pl', 'grandes']] });
+  assert.deepEqual(g('noun', 'σπίτι • (spíti) n (plural σπίτια)', 'el'), { gender: ['n'], forms: [['pl', 'σπίτια']] });
+  assert.deepEqual(g('verb', 'mówić impf (perfective powiedzieć, frequentative mawiać)', 'pl'), { gender: ['impf'], forms: [['perf', 'powiedzieć']] });
+  assert.deepEqual(g('noun', 'dom m inan (diminutive domek)', 'pl'), { gender: ['m'], forms: [] });
+  assert.equal(g('verb', 'aller', 'fr'), null);
+  assert.equal(headGrammar({ pos: 'noun' }), null);
+}
 
 // Word cleanup
 assert.deepEqual(wordCandidates('«Parlo,»', 'it'), ['Parlo', 'parlo']);

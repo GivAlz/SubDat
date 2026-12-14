@@ -3,7 +3,7 @@
 // title (word-store.js guessCollection) until the user sets it. Titles saved since the last visit wait
 // in "New additions" to have their image and collection checked. Also AI notes and export.
 // Reads storage directly; writes go through the service worker (WORDS_UPDATE), the only writer.
-import { listWords, listFilms, filmIdOf, filmImage, genericPageImages, guessCollection, filterWords, toAnkiTsv, toMarkdown } from '../background/word-store.js';
+import { listWords, listFilms, filmIdOf, filmImage, genericPageImages, guessCollection, filterWords, toAnkiTsv, toMarkdown, headword, grammarText } from '../background/word-store.js';
 
 const wordAi = globalThis.__subdatWordAi;
 const i18n = globalThis.__subdatI18n; // ../i18n.js: the page's text, in the interface language
@@ -136,7 +136,7 @@ function wordsTable(words, inScope = null) {
     const ctx = inScope ? w.contexts.filter(inScope) : w.contexts;
     const c = ctx.at(-1) || w.contexts.at(-1) || {};
     return h('tr', {},
-      h('td', { class: 'lem' }, w.lemma, h('div', { class: 'small muted' }, [w.pos, w.formNote].filter(Boolean).join(' · '))),
+      h('td', { class: 'lem' }, headword(w), h('div', { class: 'small muted' }, [...Object.values(grammarText(w)), w.formNote].filter(Boolean).join(' · '))),
       h('td', {}, (w.translations || []).slice(0, 4).join('; ') || h('span', { class: 'muted' }, '—'),
         w.ai?.status === 'ready' && w.ai.explanation ? h('div', { class: 'small muted' }, '✦ ', w.ai.explanation) : null),
       h('td', { class: 'ctx' }, h('q', {}, c.sentence || ''),
@@ -479,11 +479,10 @@ async function exportAs(format) {
     hint.textContent = t('words_nothing_to_export');
     return;
   }
-  if (aiOn() && $('export-ai').checked && rows.some(needsNotes)) {
-    const ids = new Set(rows.map((r) => r.id));
-    await addAiNotes(ids);
-    rows = (await listWords()).filter((w) => ids.has(w.id)); // with the new notes (merged entries drop out)
-  }
+  const ids = new Set(rows.map((r) => r.id));
+  if (aiOn() && $('export-ai').checked && rows.some(needsNotes)) await addAiNotes(ids);
+  await update('fillGrammar', [...ids]); // gender and forms of words saved before they were kept
+  rows = (await listWords()).filter((w) => ids.has(w.id)); // with the new notes (merged entries drop out)
   const isAnki = format === 'anki';
   const keys = rows.flatMap((w) => w.contexts.filter((c) => c.frame >= 0).map((c) => c.frameKey));
   const frames = !isAnki && $('export-pics').checked && keys.length ? await chrome.storage.local.get(keys) : null;
