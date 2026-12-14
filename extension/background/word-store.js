@@ -18,8 +18,10 @@ export function cleanFilmTitle(tabTitle, fallbackKey = '') {
 
 // One entry per lemma+lang+target, with every encounter:
 //   { id, lemma, lang, target, pos, formNote, lemmaSource, translations, definitions, ai,
-//     forms: [clicked forms], contexts: [{ word, sentence, lineTranslation, time, filmKey, filmTitle, savedAt }],
-//     savedAt, exported }
+//     forms: [clicked forms], contexts: [{ word, sentence, lineTranslation, time, filmKey, filmTitle, savedAt,
+//       frameKey?, frame? }], savedAt, exported }
+// frameKey: a storage key of its own holding up to 3 JPEG data URLs, the video around the line (kept out of
+// this list so it stays small to read and write); frame: the one the user picked, -1 none, absent not picked.
 // lemmaSource: 'none' when the dictionary had no entry (lemma = clicked word), 'ai' once AI notes found it.
 // kind (optional): the lemma is a multi-word unit the clicked word belongs to (dictionary.js lookupInContext).
 const lc = (s) => String(s || '').toLowerCase();
@@ -75,7 +77,7 @@ export function saveWord(p) {
   return locked(async () => {
     const list = await load();
     const now = new Date().toISOString();
-    const { word, sentence, time, filmKey, filmTitle, lineTranslation, ...rest } = p;
+    const { word, sentence, time, filmKey, filmTitle, lineTranslation, frames, ...rest } = p;
     const e = {
       pos: '', formNote: '', translations: [], definitions: [], ai: null,
       ...rest,
@@ -89,6 +91,14 @@ export function saveWord(p) {
     const old = list.find((x) => keyOf(x) === keyOf(e));
     if (old) mergeInto(old, e);
     else list.push({ ...e, id: `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, savedAt: now, exported: { anki: null, md: null } });
+    // The frames go to the context this save landed on (addContext's match), unless it has some already.
+    const shots = (Array.isArray(frames) ? frames : []).filter((x) => typeof x === 'string' && x.startsWith('data:image/jpeg')).slice(0, 3);
+    const c = e.contexts[0];
+    const landed = (old || e).contexts.find((x) => x.sentence === c.sentence && x.filmKey === c.filmKey);
+    if (shots.length && landed && !landed.frameKey) {
+      landed.frameKey = `wf_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      await chrome.storage.local.set({ [landed.frameKey]: shots });
+    }
     await store(list);
     return (old || list.at(-1)).id;
   });
@@ -214,7 +224,22 @@ export function updateFilm(id, patch = {}) {
 }
 
 export function deleteWord(id) {
-  return locked(async () => store((await load()).filter((e) => e.id !== id)));
+  return locked(async () => {
+    const list = await load();
+    const keys = (list.find((e) => e.id === id)?.contexts || []).map((c) => c.frameKey).filter(Boolean);
+    if (keys.length) await chrome.storage.local.remove(keys);
+    await store(list.filter((e) => e.id !== id));
+  });
+}
+
+// The Words page's pick among a context's frames: an index, or -1 for none.
+export function pickWordFrame(frameKey, index) {
+  return locked(async () => {
+    if (!frameKey || !Number.isInteger(index) || index < -1 || index > 2) return;
+    const list = await load();
+    for (const e of list) for (const c of e.contexts) if (c.frameKey === frameKey) c.frame = index;
+    await store(list);
+  });
 }
 
 export function markExported(ids, format) {
@@ -228,7 +253,7 @@ export function markExported(ids, format) {
 }
 
 // Service worker WORDS_UPDATE { op, args }: the writes the popup asks for.
-export const WORDS_UPDATE_OPS = { deleteWord, markExported, applyAiNotes, setContextTranslation, setFilmTitle, updateFilm };
+export const WORDS_UPDATE_OPS = { deleteWord, markExported, applyAiNotes, setContextTranslation, setFilmTitle, updateFilm, pickWordFrame };
 
 // format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: a context's film or '' for all;
 // lang: the word's language or '' for all.
@@ -312,8 +337,9 @@ export function boldWord(text, forms, stem = '') {
 
 // One card per word (its most recent context in `film`, or in any film), under one title.
 // film: a title, or a test on a context (the Words page: a video's or a collection's ids, which survive
-// renames); title: the heading, else the film's.
-export function toMarkdown(entries, { film = '', title: heading = '' } = {}) {
+// renames); title: the heading, else the film's. frames: { [frameKey]: data URLs } to put the picked
+// frame under the line (Words page "Include pictures"), inline: one self-contained file.
+export function toMarkdown(entries, { film = '', title: heading = '', frames = null } = {}) {
   const cards = [];
   const films = new Set();
   const inFilm = (c) => !film || (typeof film === 'function' ? film(c) : filmOf(c) === film);
@@ -324,10 +350,10 @@ export function toMarkdown(entries, { film = '', title: heading = '' } = {}) {
     cards.push([e, ctx]);
   }
   const title = heading || (typeof film === 'string' && film) || (films.size === 1 ? [...films][0] : t('export_saved_words'));
-  return [`# ${title}`, '', cards.map(([e, ctx]) => wordCard(e, ctx, films.size > 1)).join('\n---\n\n')].join('\n');
+  return [`# ${title}`, '', cards.map(([e, ctx]) => wordCard(e, ctx, films.size > 1, frames)).join('\n---\n\n')].join('\n');
 }
 
-function wordCard(e, ctx, showFilm) {
+function wordCard(e, ctx, showFilm, frames) {
   const a = e.ai || {};
   const c = ctx.at(-1);
   const forms = (e.forms || []).filter((x) => lc(x) !== lc(e.lemma));
@@ -345,6 +371,8 @@ function wordCard(e, ctx, showFilm) {
   out.push('');
 
   if (c.sentence) out.push(`> "${boldWord(c.sentence, [c.word])}"`, '');
+  const pic = c.frame >= 0 && frames?.[c.frameKey]?.[c.frame];
+  if (pic) out.push(`![](${pic})`, '');
   const fix = one(a.lineVariations?.[0]);
   const stamp = [
     typeof c.time === 'number' ? `\`${hms(c.time)}\`` : '',

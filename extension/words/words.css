@@ -79,6 +79,11 @@ input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); ou
 .choice .poster { --fs: 10px; padding: 5px; border-radius: 6px; box-shadow: none; }
 .choice.on { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
 .choice .lbl { position: absolute; right: 4px; top: 4px; font-size: 10px; background: #000a; color: #fff; padding: 1px 4px; border-radius: 3px; }
+.shots { display: flex; gap: 4px; margin-top: 6px; align-items: stretch; }
+.shot { width: 96px; padding: 0; border: 2px solid transparent; border-radius: 6px; background: none; font-size: 11px; color: inherit; }
+.shot img { display: block; width: 100%; border-radius: 4px; }
+.shot:last-child { width: auto; padding: 0 8px; border-color: color-mix(in srgb, currentColor 20%, transparent); }
+.shot.on { border-color: var(--accent); }
 .fields { display: grid; gap: 5px; }
 .fields label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
 .fields input { width: 100%; }

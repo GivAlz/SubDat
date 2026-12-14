@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 const db = {};
 globalThis.chrome = { storage: { local: {
-  get: async (k) => ({ [k]: db[k] }),
-  set: async (o) => Object.assign(db, structuredClone(o))
+  get: async (k) => Object.fromEntries([k].flat().map((x) => [x, db[x]])),
+  set: async (o) => Object.assign(db, structuredClone(o)),
+  remove: async (ks) => [ks].flat().forEach((x) => delete db[x])
 } } };
 // Export text comes from the English messages.json, as in the extension.
 await import('../extension/i18n.js');
@@ -215,6 +216,28 @@ const two = { ...all[0], contexts: [{ ...all[0].contexts[0], filmKey: 'a', filmT
   { ...all[0].contexts[0], filmKey: 'b', filmTitle: 'Other', sentence: 'Due.' }] };
 const mdColl = S.toMarkdown([two], { film: (c) => c.filmKey === 'a', title: 'Dark' });
 assert.ok(mdColl.startsWith('# Dark\n') && mdColl.includes('Uno.') && !mdColl.includes('Due.'), mdColl);
+// Frames of a lookup: own storage key on the context it landed on; a re-save of that line keeps the first;
+// picked one goes under the line in Markdown when given; deleting the word drops the key.
+const shot = (n) => `data:image/jpeg;base64,S${n}`;
+const fid = await S.saveWord({ ...base, word: 'pomodoro', lemma: 'pomodoro', sentence: 'Un pomodoro.', frames: [shot(1), shot(2), 'javascript:x', shot(3), shot(4)] });
+await S.saveWord({ ...base, word: 'pomodoro', lemma: 'pomodoro', sentence: 'Un pomodoro.', frames: [shot(9)] });
+let pw = (await S.listWords()).find((w) => w.id === fid);
+const fk = pw.contexts[0].frameKey;
+assert.equal(pw.contexts.length, 1);
+assert.deepEqual(db[fk], [shot(1), shot(2), shot(3)]);
+assert.equal(pw.frames, undefined, 'not an entry field');
+assert.ok(!S.toMarkdown([pw], { frames: db }).includes('!['), 'not picked: no picture');
+await S.pickWordFrame(fk, 1);
+await S.pickWordFrame(fk, 7); // ignored
+pw = (await S.listWords()).find((w) => w.id === fid);
+assert.equal(pw.contexts[0].frame, 1);
+assert.ok(S.toMarkdown([pw], { frames: { [fk]: db[fk] } }).includes(`> "Un **pomodoro**."\n\n![](${shot(2)})\n`));
+assert.ok(!S.toMarkdown([pw]).includes('!['), 'pictures off');
+await S.pickWordFrame(fk, -1);
+assert.ok(!S.toMarkdown([(await S.listWords()).find((w) => w.id === fid)], { frames: db }).includes('!['), 'none');
+await S.deleteWord(fid);
+assert.equal(db[fk], undefined);
+
 // Export headings and labels follow the interface language.
 globalThis.__subdatI18n.useMessages({ export_saved_words: { message: 'Parole salvate' }, export_pos_verb: { message: 'verbo' } }, 'it');
 const mdIt = S.toMarkdown(all);

@@ -1954,5 +1954,21 @@
   "bg_bench_with_ai": {
     "message": "Transcripción con la IA en marcha (20 s)…",
     "description": "AI speed test progress: measuring transcription speed while the AI runs, for 20 seconds"
+  },
+  "words_shots_label": {
+    "message": "Imágenes del vídeo",
+    "description": "Words page (saved words, opened from the popup's Words bar): accessible name of the row of video frames taken when a word was looked up"
+  },
+  "words_use_shot": {
+    "message": "Usar la imagen $1",
+    "description": "Words page (saved words, opened from the popup's Words bar): accessible name of a video frame button; picks it as the word's picture; $1 = its number"
+  },
+  "words_shot_none": {
+    "message": "Ninguna",
+    "description": "Words page (saved words, opened from the popup's Words bar): button: the word gets no picture (none of the video frames)"
+  },
+  "words_export_pics": {
+    "message": "Incluir imágenes",
+    "description": "Words page (saved words, opened from the popup's Words bar): export bar checkbox: put each word's picked video frame in the Markdown file"
   }
 }
