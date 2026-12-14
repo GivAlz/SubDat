@@ -239,6 +239,15 @@ const checks = {
     assert.equal(L.sentenceInCues(['Erst das.', 'Ich rufe dich'], 'morgen an.', 'Ich rufe dich', 'rufe'), 'Ich rufe dich morgen an.');
     assert.equal(L.sentenceInCues(['Other text.'], '', 'Not there', 'there'), 'Not there', 'not found: as picked');
   },
+  'title image: black, flat and blown-out frames are rejected, a real one passes'() {
+    const frame = (px) => { const d = new Uint8ClampedArray(32 * 18 * 4); for (let i = 0; i < 32 * 18; i++) d.set([...px(i), 255], i * 4); return d; };
+    assert.equal(L.frameLooksOk(frame(() => [0, 0, 0])), false, 'black (also DRM)');
+    assert.equal(L.frameLooksOk(frame(() => [40, 90, 200])), false, 'one flat colour');
+    assert.equal(L.frameLooksOk(frame(() => [250, 250, 250])), false, 'white');
+    assert.equal(L.frameLooksOk(frame((i) => (i % 32 < 12 ? [5, 5, 5] : [8, 8, 8]))), false, 'nearly black with noise');
+    assert.equal(L.frameLooksOk(frame((i) => [(i * 7) % 256, (i * 3) % 200, 90])), true, 'varied scene');
+    assert.equal(L.frameLooksOk(frame((i) => (Math.floor(i / 32) < 9 ? [30, 60, 120] : [200, 180, 140]))), true, 'sky and sand');
+  },
 };
 
 let failed = 0;

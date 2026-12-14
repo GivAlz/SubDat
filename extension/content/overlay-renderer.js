@@ -563,7 +563,27 @@
     return pickWord(text, at + Math.max(0, sentence.indexOf(word)))?.sentence || sentence;
   }
 
+  // A video frame worth offering as a title's image (rgba: a small getImageData of it): not black (also
+  // what a DRM-protected video draws), not blown out, not one flat colour. Thresholds: luma 0-255.
+  const FRAME_MIN_MEAN = 20;
+  const FRAME_MAX_MEAN = 235;
+  const FRAME_MIN_SD = 12;
+  function frameLooksOk(rgba) {
+    let sum = 0;
+    let sq = 0;
+    const n = rgba.length / 4;
+    for (let i = 0; i < rgba.length; i += 4) {
+      const y = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+      sum += y;
+      sq += y * y;
+    }
+    const mean = sum / n;
+    const sd = Math.sqrt(Math.max(0, sq / n - mean * mean));
+    return n > 0 && mean > FRAME_MIN_MEAN && mean < FRAME_MAX_MEAN && sd > FRAME_MIN_SD;
+  }
+
   globalThis.__subdatOverlayLayout = {
+    frameLooksOk,
     pickWord,
     sentenceInCues,
     clampMaxLines,
