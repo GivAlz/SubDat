@@ -14,10 +14,14 @@ let package = Package(
             name: "CCohereAsr",
             publicHeadersPath: "include"
         ),
+        .target(
+            name: "SubdatVad"
+        ),
         .executableTarget(
             name: "subdat-mac",
             dependencies: [
                 "CCohereAsr",
+                "SubdatVad",
                 .product(name: "CohereMetal", package: "cohere-metal"),
                 .product(name: "CSubdatDiarizer", package: "common"),
             ],
@@ -26,6 +30,10 @@ let package = Package(
                 .linkedFramework("Foundation"),
                 .linkedFramework("Metal"),
             ]
+        ),
+        .testTarget(
+            name: "SubdatVadTests",
+            dependencies: ["SubdatVad"]
         ),
     ],
     swiftLanguageModes: [.v5]

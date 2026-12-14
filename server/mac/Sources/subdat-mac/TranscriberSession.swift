@@ -1,6 +1,7 @@
 import CohereMetal
 import CSubdatDiarizer
 import Foundation
+import SubdatVad
 
 enum QualityMode: String {
     case nano
@@ -221,7 +222,6 @@ enum ScriptFilter {
 ///    timed words for accurate .srt export.
 final class TranscriberSession {
     static let sampleRate = 16000
-    static let rmsHistoryCapacity = 50 // ~5 s at 100 ms frames
     static let supportedLanguages: Set<String> = [
         "auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
     ]
@@ -246,7 +246,6 @@ final class TranscriberSession {
 
     // Absolute session timeline (in samples at 16 kHz, including silence)
     private var totalSamplesReceived: Int64 = 0
-    private var windowStartSample: Int64 = 0
 
     // Media timeline sync & cache-skip state
     private var mediaBaseTimeSec: Double?
@@ -258,16 +257,23 @@ final class TranscriberSession {
     // while the buffered audio it streams runs ahead of it. Drives adaptive studio chunks.
     private var playheadSec: Double?
 
-    // Adaptive noise-floor VAD state
-    private var rmsHistory: [Float] = []
-    private var rmsHistoryIndex = 0
-    private var smoothedNoiseFloor: Float = 0
-    private var hasNoiseFloorEstimate = false
-    private var consecutiveSpeechFrames = 0
-
-    // Long-context audio buffer & state
-    private var longBuffer: [Float] = []
-    private var trailingSilentSamples = 0
+    // Adaptive noise-floor VAD & long-context audio buffer
+    private var gate = AudioGate()
+    private var windowStartSample: Int64 {
+        get { gate.windowStartSample }
+        set { gate.windowStartSample = newValue }
+    }
+    private var smoothedNoiseFloor: Float {
+        gate.smoothedNoiseFloor
+    }
+    private var longBuffer: [Float] {
+        get { gate.buffer }
+        set { gate.buffer = newValue }
+    }
+    private var trailingSilentSamples: Int {
+        get { gate.trailingSilentSamples }
+        set { gate.trailingSilentSamples = newValue }
+    }
     private var samplesSinceFastInfer = 0
     private var samplesSinceLongInfer = 0
     private var lastLongBufferCount = 0
@@ -310,7 +316,7 @@ final class TranscriberSession {
         } else {
             self.diarizerSession = nil
         }
-        self.longBuffer.reserveCapacity(Self.sampleRate * 24)
+        syncGateConfig()
     }
 
     deinit {
@@ -421,6 +427,7 @@ final class TranscriberSession {
                 if let studioChunk = obj["studioChunkSec"] as? NSNumber {
                     self.config.studioChunkSec = max(5.0, min(30.0, studioChunk.doubleValue))
                 }
+                self.syncGateConfig()
                 if let drm = obj["drm"] as? Bool {
                     self.config.drm = drm
                     if self.verbose {
@@ -538,7 +545,7 @@ final class TranscriberSession {
             case "seek":
                 self.resetWindow(incrementId: true, resetTimeline: false)
                 self.lastCommittedTail.removeAll(keepingCapacity: false)
-                self.resetAdaptiveVad()
+                self.gate.resetVad()
                 if let t = (obj["currentTime"] as? NSNumber)?.doubleValue, t.isFinite {
                     self.mediaBaseTimeSec = max(0.0, t)
                     self.mediaBaseSample = self.totalSamplesReceived
@@ -562,25 +569,28 @@ final class TranscriberSession {
         guard data.count >= 2 else { return }
         let sampleCount = data.count / 2
         var floats = [Float](repeating: 0, count: sampleCount)
-        var sumSq: Float = 0
 
         data.withUnsafeBytes { raw in
             let ptr = raw.bindMemory(to: Int16.self)
             for i in 0..<sampleCount {
-                let s = Float(Int16(littleEndian: ptr[i])) / 32768.0
-                floats[i] = s
-                sumSq += s * s
+                floats[i] = Float(Int16(littleEndian: ptr[i])) / 32768.0
             }
         }
-        let rms = sqrtf(sumSq / Float(max(1, sampleCount)))
 
         engineQueue.async { [weak self] in
             guard let self, !self.closed else { return }
-            self.ingest(samples: floats, rms: rms)
+            self.ingest(samples: floats)
         }
     }
 
     // MARK: - Timeline & adaptive VAD helpers
+
+    private func syncGateConfig() {
+        gate.config.silenceThreshold = config.silenceThreshold
+        gate.config.silenceCommitMs = config.silenceCommitMs
+        gate.config.studioMode = config.studioMode
+        gate.config.studioBufferPauseMs = Self.studioBufferPauseMs
+    }
 
     private var effectivePlaybackRate: Double {
         mediaBaseTimeSec != nil ? playbackRate : 1.0
@@ -594,47 +604,9 @@ final class TranscriberSession {
         return Double(sample) / Double(Self.sampleRate)
     }
 
-    private func updateAdaptiveThreshold(rms: Float) -> Float {
-        if rmsHistory.count < Self.rmsHistoryCapacity {
-            rmsHistory.append(rms)
-        } else {
-            rmsHistory[rmsHistoryIndex] = rms
-            rmsHistoryIndex = (rmsHistoryIndex + 1) % Self.rmsHistoryCapacity
-        }
-
-        let noiseFloor: Float
-        if rmsHistory.count >= 8 {
-            let sorted = rmsHistory.sorted()
-            let p20Index = Int(Float(sorted.count - 1) * 0.20)
-            let p20 = sorted[p20Index]
-            if hasNoiseFloorEstimate {
-                // Drop faster when background music fades so quiet dialogue is captured promptly;
-                // rise smoothly when music swells so speech isn't prematurely cut off.
-                let alpha: Float = (p20 < smoothedNoiseFloor) ? 0.35 : 0.15
-                smoothedNoiseFloor += alpha * (p20 - smoothedNoiseFloor)
-            } else {
-                smoothedNoiseFloor = p20
-                hasNoiseFloorEstimate = true
-            }
-            noiseFloor = smoothedNoiseFloor
-        } else {
-            noiseFloor = 0
-        }
-
-        return max(config.silenceThreshold, min(0.06, noiseFloor * 2.2 + 0.003))
-    }
-
-    private func resetAdaptiveVad() {
-        rmsHistory.removeAll(keepingCapacity: true)
-        rmsHistoryIndex = 0
-        smoothedNoiseFloor = 0
-        hasNoiseFloorEstimate = false
-        consecutiveSpeechFrames = 0
-    }
-
     // MARK: - Two-tier streaming pipeline
 
-    private func ingest(samples: [Float], rms: Float) {
+    private func ingest(samples: [Float]) {
         let frameStartSample = totalSamplesReceived
         totalSamplesReceived += Int64(samples.count)
 
@@ -645,91 +617,69 @@ final class TranscriberSession {
             return
         }
 
-        let effectiveThreshold = updateAdaptiveThreshold(rms: rms)
-        let isSilent = rms < effectiveThreshold
+        let outcome = gate.ingest(
+            samples: samples,
+            frameStartSample: frameStartSample,
+            hasPlayhead: playheadSec != nil,
+            studioTargetSec: config.studioMode ? studioTargetSec() : 0
+        )
 
-        // Drop leading silence before speech starts, while still advancing totalSamplesReceived
-        if longBuffer.isEmpty && isSilent {
-            consecutiveSpeechFrames = 0
+        switch outcome {
+        case .droppedLeadingSilence:
             return
-        }
 
-        if longBuffer.isEmpty {
-            windowStartSample = frameStartSample
-        }
+        case .shouldCommitPause(let trimTrailingSilence):
+            samplesSinceFastInfer += samples.count
+            samplesSinceLongInfer += samples.count
+            commitPause(trimTrailingSilence: trimTrailingSilence)
+            return
 
-        longBuffer.append(contentsOf: samples)
-        samplesSinceFastInfer += samples.count
-        samplesSinceLongInfer += samples.count
-
-        if isSilent {
-            consecutiveSpeechFrames = 0
-            trailingSilentSamples += samples.count
-        } else {
-            consecutiveSpeechFrames += 1
-            // Require either clearly above-threshold audio or 2 consecutive voiced frames to
-            // clear trailing silence, preventing single music transients from blocking pause-commits.
-            if trailingSilentSamples == 0 || rms >= effectiveThreshold * 1.25 || consecutiveSpeechFrames >= 2 {
-                trailingSilentSamples = 0
-            }
+        case .shouldCommitStudioChunk:
+            samplesSinceFastInfer += samples.count
+            samplesSinceLongInfer += samples.count
             lastActivityTime = DispatchTime.now()
-        }
+            commitStudioChunk()
+            samplesSinceLongInfer = 0
+            samplesSinceFastInfer = 0
+            return
 
-        let commitSamples = (config.silenceCommitMs * Self.sampleRate) / 1000
-        let minUtteranceSamples = (Self.sampleRate * 3) / 10 // 0.3 s
-
-        if config.studioMode {
-            // Studio mode: accumulate long natural chunks with zero partial slicing.
-            // 1. Natural pause commit once utterance has >= 0.4 s of audio
-            //    (buffer mode: only long pauses such as scene changes; the chunk target cuts the rest)
-            let studioMinUtteranceSamples = (Self.sampleRate * 4) / 10 // 0.4 s
-            let pauseSamples = playheadSec != nil ? (Self.studioBufferPauseMs * Self.sampleRate) / 1000 : commitSamples
-            if trailingSilentSamples >= pauseSamples && longBuffer.count >= studioMinUtteranceSamples {
-                commitPause(trimTrailingSilence: true)
+        case .buffered(let isSilent, let activeSpeech):
+            samplesSinceFastInfer += samples.count
+            samplesSinceLongInfer += samples.count
+            if !isSilent {
+                lastActivityTime = DispatchTime.now()
+            }
+            if config.studioMode {
                 return
             }
 
-            // 2. Continuous speech without pause -> commit clean long studio chunk
-            if Double(longBuffer.count) / Double(Self.sampleRate) >= studioTargetSec() {
-                commitStudioChunk()
+            let minUtteranceSamples = gate.config.minUtteranceSamples
+            let slideTriggerSamples = Int(config.slideTriggerSec * Double(Self.sampleRate))
+            let maxWindowSamples = Int(config.maxWindowSec * Double(Self.sampleRate))
+            let longStepSamples = (config.longStepMs * Self.sampleRate) / 1000
+            let fastStepSamples = (config.stepMs * Self.sampleRate) / 1000
+
+            // 2. Long continuous speech -> slide window cleanly using confirmed word timestamps
+            if longBuffer.count >= slideTriggerSamples {
+                runLongPass(forceSlide: longBuffer.count >= maxWindowSamples)
                 samplesSinceLongInfer = 0
                 samplesSinceFastInfer = 0
+                return
             }
-            return
-        }
 
-        let activeSpeech = !isSilent && trailingSilentSamples == 0
-        let slideTriggerSamples = Int(config.slideTriggerSec * Double(Self.sampleRate))
-        let maxWindowSamples = Int(config.maxWindowSec * Double(Self.sampleRate))
-        let longStepSamples = (config.longStepMs * Self.sampleRate) / 1000
-        let fastStepSamples = (config.stepMs * Self.sampleRate) / 1000
+            // 3. Periodic high-accuracy long-context refinement pass (with LocalAgreement-2 & word timestamps)
+            if activeSpeech && samplesSinceLongInfer >= longStepSamples && longBuffer.count >= (Self.sampleRate * 8) / 10 {
+                runLongPass(forceSlide: false)
+                samplesSinceLongInfer = 0
+                samplesSinceFastInfer = 0
+                return
+            }
 
-        // 1. Natural pause commit -> full long-context pass with exact word timestamps
-        if trailingSilentSamples >= commitSamples && longBuffer.count >= minUtteranceSamples {
-            commitPause(trimTrailingSilence: true)
-            return
-        }
-
-        // 2. Long continuous speech -> slide window cleanly using confirmed word timestamps
-        if longBuffer.count >= slideTriggerSamples {
-            runLongPass(forceSlide: longBuffer.count >= maxWindowSamples)
-            samplesSinceLongInfer = 0
-            samplesSinceFastInfer = 0
-            return
-        }
-
-        // 3. Periodic high-accuracy long-context refinement pass (with LocalAgreement-2 & word timestamps)
-        if activeSpeech && samplesSinceLongInfer >= longStepSamples && longBuffer.count >= (Self.sampleRate * 8) / 10 {
-            runLongPass(forceSlide: false)
-            samplesSinceLongInfer = 0
-            samplesSinceFastInfer = 0
-            return
-        }
-
-        // 4. Fast short-chunk pass for instant edge words ("Hey, mum" -> "Hey, Maria, did you" -> ...)
-        if activeSpeech && samplesSinceFastInfer >= fastStepSamples && longBuffer.count >= minUtteranceSamples {
-            runFastTailPass()
-            samplesSinceFastInfer = 0
+            // 4. Fast short-chunk pass for instant edge words ("Hey, mum" -> "Hey, Maria, did you" -> ...)
+            if activeSpeech && samplesSinceFastInfer >= fastStepSamples && longBuffer.count >= minUtteranceSamples {
+                runFastTailPass()
+                samplesSinceFastInfer = 0
+            }
         }
     }
 
@@ -1268,10 +1218,8 @@ final class TranscriberSession {
                 lastCommittedTail.removeAll(keepingCapacity: false)
                 syncLiveSpeakerToConfirmed()
 
-                longBuffer.removeFirst(cutOffsetSamples)
-                windowStartSample += Int64(cutOffsetSamples)
+                gate.slidePrefix(cutOffsetSamples)
                 utteranceId += 1
-                trailingSilentSamples = min(trailingSilentSamples, longBuffer.count)
                 prevLongWords = []
                 lastLongWords = []
                 lastLongBufferCount = 0
@@ -1343,14 +1291,7 @@ final class TranscriberSession {
 
     private func commitPause(trimTrailingSilence: Bool) {
         let startSec = sampleToTimeSec(windowStartSample)
-        let minUtteranceSamples = (Self.sampleRate * 3) / 10
-        let slice: [Float]
-        if trimTrailingSilence {
-            let trimmedEnd = max(minUtteranceSamples, longBuffer.count - max(0, trailingSilentSamples - Self.sampleRate / 6))
-            slice = Array(longBuffer[0..<min(trimmedEnd, longBuffer.count)])
-        } else {
-            slice = longBuffer
-        }
+        let slice = gate.pauseCommitSlice(trimTrailingSilence: trimTrailingSilence)
 
         let use2BForCommit = useDefinitive2BForFinal
         let emitTier = config.studioMode ? "studio" : "long"
@@ -1978,9 +1919,7 @@ final class TranscriberSession {
     }
 
     private func resetWindow(incrementId: Bool, resetTimeline: Bool) {
-        longBuffer.removeAll(keepingCapacity: true)
-        trailingSilentSamples = 0
-        consecutiveSpeechFrames = 0
+        gate.resetWindow()
         samplesSinceFastInfer = 0
         samplesSinceLongInfer = 0
         lastLongBufferCount = 0
@@ -2004,7 +1943,7 @@ final class TranscriberSession {
             if let ds = diarizerSession {
                 subdat_diarizer_session_reset(ds)
             }
-            resetAdaptiveVad()
+            gate.resetVad()
         }
         syncLiveSpeakerToConfirmed()
     }
