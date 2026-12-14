@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>SubDat — Real-Time Local Subtitles</title>
+  <title>SubDat</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -15,20 +15,20 @@
     </div>
     <div class="header-status">
       <span id="engine-chip" class="pill pill-cache" hidden></span>
-      <span id="server-pill" class="pill pill-checking" role="status" aria-live="polite">Checking...</span>
+      <span id="server-pill" class="pill pill-checking" role="status" aria-live="polite" data-i18n="popup_server_checking"></span>
     </div>
   </header>
 
-  <nav class="tab-bar" role="tablist" aria-label="Popup sections">
-    <button id="tab-main" class="tab-btn" type="button" role="tab" aria-controls="panel-main" aria-selected="true" tabindex="0">Transcribe</button>
-    <button id="tab-session" class="tab-btn" type="button" role="tab" aria-controls="panel-session" aria-selected="false" tabindex="-1">Transcript</button>
-    <button id="tab-settings" class="tab-btn" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button>
-    <button id="tab-stats" class="tab-btn" type="button" role="tab" aria-controls="panel-stats" aria-selected="false" tabindex="-1">Stats</button>
+  <nav class="tab-bar" role="tablist" data-i18n-aria-label="popup_sections">
+    <button id="tab-main" class="tab-btn" type="button" role="tab" aria-controls="panel-main" aria-selected="true" tabindex="0" data-i18n="popup_tab_transcribe"></button>
+    <button id="tab-session" class="tab-btn" type="button" role="tab" aria-controls="panel-session" aria-selected="false" tabindex="-1" data-i18n="popup_tab_transcript"></button>
+    <button id="tab-settings" class="tab-btn" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1" data-i18n="popup_tab_settings"></button>
+    <button id="tab-stats" class="tab-btn" type="button" role="tab" aria-controls="panel-stats" aria-selected="false" tabindex="-1" data-i18n="popup_tab_stats"></button>
   </nav>
 
-  <button id="words-bar" class="words-bar" type="button" title="Open your saved words in a tab">
+  <button id="words-bar" class="words-bar" type="button" data-i18n-title="popup_words_bar_title">
     <span id="words-bar-stack" class="words-bar-stack" aria-hidden="true"></span>
-    <span class="words-bar-label"><strong>Words</strong><span id="words-bar-text"></span></span>
+    <span class="words-bar-label"><strong data-i18n="popup_words_bar_label"></strong><span id="words-bar-text"></span></span>
     <span id="words-bar-review" class="words-bar-review"></span>
     <span class="words-bar-open" aria-hidden="true">↗</span>
   </button>
@@ -36,26 +36,16 @@
   <main class="main">
     <section id="panel-main" class="tab-panel" role="tabpanel" aria-labelledby="tab-main">
       <section class="card" aria-labelledby="capture-heading">
-        <h2 id="capture-heading" class="visually-hidden">Capture Controls</h2>
-        <button id="toggle-btn" type="button" class="primary-btn">
-          Live Transcribe
-        </button>
-        <button id="enable-buffer-btn" type="button" class="secondary-btn" hidden>
-          Enable Buffer for this site
-        </button>
-        <button id="resync-lead-btn" type="button" class="secondary-btn" hidden>
-          Re-sync lead tab (language)
-        </button>
-        <button id="cache-play-btn" type="button" class="secondary-btn" hidden>
-          Play Cached Subtitles (Offline)
-        </button>
+        <h2 id="capture-heading" class="visually-hidden" data-i18n="popup_capture_heading"></h2>
+        <button id="toggle-btn" type="button" class="primary-btn" data-i18n="popup_btn_live_transcribe"></button>
+        <button id="enable-buffer-btn" type="button" class="secondary-btn" hidden data-i18n="popup_btn_enable_buffer"></button>
+        <button id="resync-lead-btn" type="button" class="secondary-btn" hidden data-i18n="popup_btn_resync_lead"></button>
+        <button id="cache-play-btn" type="button" class="secondary-btn" hidden data-i18n="popup_btn_play_cached_offline_plain"></button>
 
-        <button id="lookahead-btn" type="button" class="secondary-btn" title="Opens a muted 2nd tab ahead of playback to buffer cleaner subtitles on supported DRM sites" hidden>
-          Buffer Transcribe (2nd tab)
-        </button>
+        <button id="lookahead-btn" type="button" class="secondary-btn" data-i18n-title="popup_btn_lookahead_title" hidden data-i18n="popup_btn_lookahead"></button>
 
         <div id="live-meter-row" class="meter-row" hidden>
-          <span id="meter-label" class="meter-label">Tab audio</span>
+          <span id="meter-label" class="meter-label" data-i18n="popup_meter_tab_audio"></span>
           <div class="meter-track" aria-hidden="true">
             <div id="meter-fill" class="meter-fill"></div>
           </div>
@@ -64,7 +54,7 @@
 
         <div id="media-cache-strip" class="media-cache-strip" hidden>
           <span id="media-cache-info" class="media-cache-info"></span>
-          <span id="cached-replay-pill" class="pill pill-cache" hidden>Cached replay</span>
+          <span id="cached-replay-pill" class="pill pill-cache" hidden data-i18n="popup_pill_cached_replay"></span>
         </div>
 
         <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
@@ -72,40 +62,40 @@
       </section>
 
       <section class="card settings-grid settings-compact" aria-labelledby="quick-settings-heading">
-        <h2 id="quick-settings-heading" class="visually-hidden">Quick Transcription Controls</h2>
+        <h2 id="quick-settings-heading" class="visually-hidden" data-i18n="popup_quick_settings_heading"></h2>
 
         <div class="field">
-          <label for="language-select">Language</label>
-          <select id="language-select">
-            <option value="auto">Auto-detect</option>
-            <option value="en">English (en)</option>
-            <option value="it">Italian (it)</option>
-            <option value="es">Spanish (es)</option>
-            <option value="fr">French (fr)</option>
-            <option value="de">German (de)</option>
-            <option value="pt">Portuguese (pt)</option>
-            <option value="nl">Dutch (nl)</option>
-            <option value="pl">Polish (pl)</option>
-            <option value="el">Greek (el)</option>
-            <option value="ar">Arabic (ar)</option>
-            <option value="zh">Chinese (zh)</option>
-            <option value="ja">Japanese (ja)</option>
-            <option value="ko">Korean (ko)</option>
-            <option value="vi">Vietnamese (vi)</option>
+          <label for="language-select" data-i18n="popup_language"></label>
+          <select id="language-select" data-i18n-langs>
+            <option value="auto" data-i18n="popup_language_auto"></option>
+            <option value="en"></option>
+            <option value="it"></option>
+            <option value="es"></option>
+            <option value="fr"></option>
+            <option value="de"></option>
+            <option value="pt"></option>
+            <option value="nl"></option>
+            <option value="pl"></option>
+            <option value="el"></option>
+            <option value="ar"></option>
+            <option value="zh"></option>
+            <option value="ja"></option>
+            <option value="ko"></option>
+            <option value="vi"></option>
           </select>
         </div>
 
         <div class="field">
-          <label for="mode-select">Transcript mode</label>
+          <label for="mode-select" data-i18n="popup_mode"></label>
           <select id="mode-select">
-            <option value="clean">Clean (drop fillers)</option>
-            <option value="verbatim">Verbatim (raw)</option>
+            <option value="clean" data-i18n="popup_mode_clean"></option>
+            <option value="verbatim" data-i18n="popup_mode_verbatim"></option>
           </select>
         </div>
 
         <div class="field field-full">
           <label class="checkbox-field" for="script-filter-toggle">
-            <input id="script-filter-toggle" type="checkbox" checked> Use heuristic to filter noise
+            <input id="script-filter-toggle" type="checkbox" checked> <span data-i18n="popup_script_filter"></span>
           </label>
         </div>
       </section>
@@ -114,92 +104,125 @@
     <section id="panel-session" class="tab-panel" role="tabpanel" aria-labelledby="tab-session" hidden>
       <section class="card transcript-card" aria-labelledby="transcript-heading">
         <div class="transcript-header">
-          <h2 id="transcript-heading" class="section-title">Session Transcript</h2>
+          <h2 id="transcript-heading" class="section-title" data-i18n="popup_transcript_heading"></h2>
           <div class="transcript-actions">
-            <button id="copy-btn" type="button" class="ghost-btn">Copy</button>
-            <button id="import-srt-btn" type="button" class="ghost-btn">Import .srt</button>
-            <input id="import-srt-input" type="file" accept=".srt,text/plain" aria-label="Import SRT subtitle file" hidden>
-            <button id="download-srt-btn" type="button" class="ghost-btn">Save .srt</button>
-            <button id="download-btn" type="button" class="ghost-btn">Save .txt</button>
-            <button id="clear-cache-btn" type="button" class="ghost-btn" title="Delete this film's cached subtitles (every language)" hidden disabled>Clear film cache</button>
-            <button id="clear-btn" type="button" class="ghost-btn">Clear</button>
+            <button id="copy-btn" type="button" class="ghost-btn" data-i18n="popup_btn_copy"></button>
+            <button id="import-srt-btn" type="button" class="ghost-btn" data-i18n="popup_btn_import_srt"></button>
+            <input id="import-srt-input" type="file" accept=".srt,text/plain" data-i18n-aria-label="popup_import_srt_label" hidden>
+            <button id="download-srt-btn" type="button" class="ghost-btn" data-i18n="popup_btn_save_srt"></button>
+            <button id="download-btn" type="button" class="ghost-btn" data-i18n="popup_btn_save_txt"></button>
+            <button id="clear-cache-btn" type="button" class="ghost-btn" data-i18n-title="popup_btn_clear_film_cache_title" hidden disabled data-i18n="popup_btn_clear_film_cache"></button>
+            <button id="clear-btn" type="button" class="ghost-btn" data-i18n="popup_btn_clear"></button>
           </div>
         </div>
-        <p id="drm-export-note" class="drm-export-note" hidden>
-          Subtitle export is disabled on DRM-protected sites. Buffered subtitles are stored for this browser session only.
-        </p>
+        <p id="drm-export-note" class="drm-export-note" hidden data-i18n="popup_drm_export_note"></p>
         <div id="transcript-box" class="transcript-box" tabindex="0">
-          <p class="transcript-empty">Subtitles from the current session will appear here.</p>
+          <p class="transcript-empty" data-i18n="popup_transcript_empty"></p>
         </div>
       </section>
     </section>
 
     <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <section class="card settings-grid" aria-labelledby="languages-heading">
+        <h2 id="languages-heading" class="section-title" data-i18n="settings_languages"></h2>
+        <div class="field field-full">
+          <label for="ui-lang-select" data-i18n="settings_ui_lang"></label>
+          <select id="ui-lang-select" data-i18n-langs="native">
+            <option value="auto" data-i18n="settings_ui_lang_auto"></option>
+            <option value="en"></option>
+            <option value="de"></option>
+            <option value="fr"></option>
+            <option value="it"></option>
+            <option value="es"></option>
+          </select>
+        </div>
+        <div class="field field-full">
+          <label for="word-target-select" data-i18n="settings_word_target"></label>
+          <select id="word-target-select" data-i18n-langs aria-describedby="word-target-hint">
+            <option value="en"></option>
+            <option value="it"></option>
+            <option value="es"></option>
+            <option value="fr"></option>
+            <option value="de"></option>
+            <option value="pt"></option>
+            <option value="nl"></option>
+            <option value="pl"></option>
+            <option value="el"></option>
+            <option value="ar"></option>
+            <option value="zh"></option>
+            <option value="ja"></option>
+            <option value="ko"></option>
+            <option value="vi"></option>
+          </select>
+          <span id="word-target-hint" class="field-hint" data-i18n="settings_word_target_hint"></span>
+        </div>
+      </section>
+
       <section class="card settings-grid" aria-labelledby="subtitles-heading">
-        <h2 id="subtitles-heading" class="section-title">Subtitle appearance</h2>
+        <h2 id="subtitles-heading" class="section-title" data-i18n="popup_subtitles_heading"></h2>
 
         <div class="field field-full">
-          <label for="lines-range">Caption lines: <output id="lines-value" for="lines-range">2</output></label>
+          <label for="lines-range"><span data-i18n="popup_caption_lines"></span> <output id="lines-value" for="lines-range">2</output></label>
           <input id="lines-range" type="range" min="2" max="5" step="1" value="2">
         </div>
 
         <div class="field field-full">
-          <label for="font-range">Subtitle size: <output id="font-value" for="font-range">22 px</output></label>
+          <label for="font-range"><span data-i18n="popup_subtitle_size"></span> <output id="font-value" for="font-range">22 px</output></label>
           <input id="font-range" type="range" min="14" max="42" step="2" value="22">
         </div>
 
         <div class="field field-full">
-          <label for="opacity-range">Background opacity: <output id="opacity-value" for="opacity-range">82%</output></label>
+          <label for="opacity-range"><span data-i18n="popup_background_opacity"></span> <output id="opacity-value" for="opacity-range">82%</output></label>
           <input id="opacity-range" type="range" min="30" max="100" step="5" value="82">
         </div>
 
         <div class="field field-full">
-          <button id="clear-all-cache-btn" type="button" class="ghost-btn">Clear all cached subtitles</button>
-          <span class="field-hint">Every film, every language. The Transcript tab's <em>Clear film cache</em> clears only the current film.</span>
+          <button id="clear-all-cache-btn" type="button" class="ghost-btn" data-i18n="popup_btn_clear_all_cache"></button>
+          <span class="field-hint" data-i18n="popup_clear_all_cache_hint"></span>
         </div>
       </section>
 
       <section class="card settings-grid" aria-labelledby="word-lookup-heading">
-        <h2 id="word-lookup-heading" class="section-title">Word lookup</h2>
+        <h2 id="word-lookup-heading" class="section-title" data-i18n="popup_word_lookup_heading"></h2>
         <div class="field field-full">
           <label class="checkbox-field" for="word-lookup-toggle">
-            <input id="word-lookup-toggle" type="checkbox" checked> Double-click a subtitle word to look it up
+            <input id="word-lookup-toggle" type="checkbox" checked> <span data-i18n="popup_word_lookup_toggle"></span>
           </label>
         </div>
         <div class="field field-full">
           <label class="checkbox-field" for="word-ai-toggle">
-            <input id="word-ai-toggle" type="checkbox" checked> Use AI to pick the meaning and explain words
+            <input id="word-ai-toggle" type="checkbox" checked> <span data-i18n="popup_word_ai_toggle"></span>
           </label>
         </div>
         <div class="field field-full">
-          <label for="word-ai-engine-select">AI engine</label>
+          <label for="word-ai-engine-select" data-i18n="popup_ai_engine"></label>
           <select id="word-ai-engine-select">
-            <option value="builtin">Chrome built-in (on-device, no setup)</option>
-            <option value="local">Local server (Ollama or OpenAI-compatible)</option>
-            <option value="gemini">Google Gemini (cloud, free API key)</option>
+            <option value="builtin" data-i18n="popup_ai_engine_builtin"></option>
+            <option value="local" data-i18n="popup_ai_engine_local"></option>
+            <option value="gemini" data-i18n="popup_ai_engine_gemini"></option>
           </select>
         </div>
         <div id="word-ai-local-fields" class="field field-full" hidden>
-          <label for="word-ai-local-api">API style</label>
+          <label for="word-ai-local-api" data-i18n="popup_ai_api_style"></label>
           <select id="word-ai-local-api">
             <option value="ollama">Ollama</option>
-            <option value="openai">OpenAI-compatible: llama.cpp, LM Studio…</option>
+            <option value="openai" data-i18n="popup_ai_api_openai"></option>
           </select>
-          <label for="word-ai-local-url">Server URL</label>
+          <label for="word-ai-local-url" data-i18n="popup_server_url"></label>
           <input id="word-ai-local-url" type="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:11434">
-          <span class="field-hint">Another computer on your network works too, e.g. http://192.168.1.20:11434 (start Ollama there with OLLAMA_HOST=0.0.0.0).</span>
-          <label for="word-ai-local-model">Model</label>
+          <span class="field-hint" data-i18n="popup_ai_local_hint"></span>
+          <label for="word-ai-local-model" data-i18n="popup_ai_model"></label>
           <div class="url-row">
             <input id="word-ai-local-model" type="text" list="word-ai-local-models" spellcheck="false" autocomplete="off" placeholder="ministral-3:8b">
-            <button id="word-ai-load-models" type="button" class="secondary-btn">Load models</button>
+            <button id="word-ai-load-models" type="button" class="secondary-btn" data-i18n="popup_btn_load_models"></button>
           </div>
           <datalist id="word-ai-local-models"></datalist>
         </div>
         <div id="word-ai-gemini-fields" class="field field-full" hidden>
-          <label for="word-ai-gemini-key">Gemini API key</label>
-          <input id="word-ai-gemini-key" type="password" spellcheck="false" autocomplete="off" placeholder="from aistudio.google.com">
-          <span class="field-hint">Subtitle lines and words you look up are sent to Google. On the free tier Google may use them to improve its products.</span>
-          <label for="word-ai-gemini-model">Model</label>
+          <label for="word-ai-gemini-key" data-i18n="popup_gemini_key"></label>
+          <input id="word-ai-gemini-key" type="password" spellcheck="false" autocomplete="off" data-i18n-placeholder="popup_gemini_key_placeholder">
+          <span class="field-hint" data-i18n="popup_gemini_privacy"></span>
+          <label for="word-ai-gemini-model" data-i18n="popup_ai_model"></label>
           <input id="word-ai-gemini-model" type="text" list="word-ai-gemini-models" spellcheck="false" autocomplete="off" placeholder="gemini-3.5-flash-lite">
           <datalist id="word-ai-gemini-models">
             <option value="gemini-3.5-flash-lite"></option>
@@ -208,119 +231,101 @@
           </datalist>
         </div>
         <div id="word-ai-test-row" class="field field-full" hidden>
-          <button id="word-ai-test-btn" type="button" class="secondary-btn">Test connection</button>
+          <button id="word-ai-test-btn" type="button" class="secondary-btn" data-i18n="popup_btn_test_connection"></button>
           <span id="word-ai-test-status" class="field-hint" role="status"></span>
         </div>
         <div class="field field-full">
           <label class="checkbox-field" for="word-ai-warmup-toggle">
-            <input id="word-ai-warmup-toggle" type="checkbox"> Pre-load the AI model when subtitles start (faster first answer, uses extra RAM)
+            <input id="word-ai-warmup-toggle" type="checkbox"> <span data-i18n="popup_word_ai_warmup"></span>
           </label>
         </div>
         <div class="field field-full">
           <label class="checkbox-field" for="word-ai-background-toggle">
-            <input id="word-ai-background-toggle" type="checkbox"> Generate AI notes in the background while watching (experimental; may slow transcription)
+            <input id="word-ai-background-toggle" type="checkbox"> <span data-i18n="popup_word_ai_background"></span>
           </label>
         </div>
         <div class="field field-full">
-          <button id="ai-bench-btn" type="button" class="secondary-btn" hidden>Test AI on this machine</button>
-          <span id="ai-bench-missing" class="field-hint" hidden>Chrome's built-in AI isn't available in this browser.</span>
+          <button id="ai-bench-btn" type="button" class="secondary-btn" hidden data-i18n="popup_btn_test_ai"></button>
+          <span id="ai-bench-missing" class="field-hint" hidden data-i18n="popup_ai_bench_missing"></span>
           <span id="ai-bench-progress" class="field-hint" role="status"></span>
           <div id="ai-bench-result"></div>
-        </div>
-        <div class="field field-full">
-          <label for="word-target-select">Translate words into</label>
-          <select id="word-target-select">
-            <option value="en">English (en)</option>
-            <option value="it">Italian (it)</option>
-            <option value="es">Spanish (es)</option>
-            <option value="fr">French (fr)</option>
-            <option value="de">German (de)</option>
-            <option value="pt">Portuguese (pt)</option>
-            <option value="nl">Dutch (nl)</option>
-            <option value="pl">Polish (pl)</option>
-            <option value="el">Greek (el)</option>
-            <option value="ar">Arabic (ar)</option>
-            <option value="zh">Chinese (zh)</option>
-            <option value="ja">Japanese (ja)</option>
-            <option value="ko">Korean (ko)</option>
-            <option value="vi">Vietnamese (vi)</option>
-          </select>
         </div>
       </section>
 
       <section class="card settings-grid" aria-labelledby="model-heading">
-        <h2 id="model-heading" class="section-title">Model &amp; timing</h2>
+        <h2 id="model-heading" class="section-title" data-i18n="popup_model_heading"></h2>
 
         <div class="field field-full">
-          <label for="engine-select">Engine</label>
+          <label for="engine-select" data-i18n="popup_engine"></label>
           <select id="engine-select" aria-describedby="engine-hint">
-            <option value="auto">Auto — native if running, else browser</option>
-            <option value="native">Native only (fast server)</option>
-            <option value="browser">Browser only (WebGPU)</option>
+            <option value="auto" data-i18n="popup_engine_auto"></option>
+            <option value="native" data-i18n="popup_engine_native"></option>
+            <option value="browser" data-i18n="popup_engine_browser"></option>
           </select>
-          <span id="engine-hint" class="field-hint"><a class="setup-link" href="../welcome/welcome.html" target="_blank">Setup / engines</a></span>
+          <span id="engine-hint" class="field-hint"><a class="setup-link" href="../welcome/welcome.html" target="_blank" data-i18n="popup_link_setup_engines"></a></span>
         </div>
 
         <div class="field field-full">
-          <label for="quality-select">Model quality</label>
+          <label for="quality-select" data-i18n="popup_quality"></label>
           <select id="quality-select" name="qualityMode" aria-describedby="quality-hint">
-            <option value="hybrid">Balanced — 2B buffered/final, Nano live</option>
-            <option value="nano">Fast — Nano everywhere</option>
-            <option value="2b">Max Live — 2B everywhere</option>
+            <option value="hybrid" data-i18n="popup_quality_hybrid"></option>
+            <option value="nano" data-i18n="popup_quality_nano"></option>
+            <option value="2b" data-i18n="popup_quality_2b"></option>
           </select>
           <span id="quality-hint" class="field-hint"></span>
         </div>
 
         <div class="field field-full">
-          <label for="step-select">Live update cadence</label>
+          <label for="step-select" data-i18n="popup_step"></label>
           <select id="step-select" aria-describedby="step-hint">
-            <option value="250">Fast (250 ms — GPU)</option>
-            <option value="400">Balanced (400 ms)</option>
-            <option value="750">Gentle (750 ms — CPU)</option>
+            <option value="250" data-i18n="popup_step_250"></option>
+            <option value="400" data-i18n="popup_step_400"></option>
+            <option value="750" data-i18n="popup_step_750"></option>
           </select>
-          <span id="step-hint" class="field-hint">Applies to Live mode only (ignored when buffering).</span>
+          <span id="step-hint" class="field-hint" data-i18n="popup_step_hint"></span>
         </div>
       </section>
 
       <section class="card settings-grid" aria-labelledby="server-heading">
-        <h2 id="server-heading" class="section-title">Local ASR Server</h2>
+        <h2 id="server-heading" class="section-title" data-i18n="popup_server_heading"></h2>
         <div class="field field-full">
-          <label for="server-url">Server URL</label>
+          <label for="server-url" data-i18n="popup_server_url"></label>
           <div class="url-row">
             <input id="server-url" type="url" value="http://127.0.0.1:8765" spellcheck="false" autocomplete="off">
-            <button id="recheck-btn" type="button" class="secondary-btn">Check</button>
+            <button id="recheck-btn" type="button" class="secondary-btn" data-i18n="popup_btn_check"></button>
           </div>
         </div>
-        <p id="backend-meta" class="server-meta field-full">Mac: cohere-metal · Other: cohere-asr.c</p>
-        <a id="offline-setup-link" class="setup-link field-full" href="../welcome/welcome.html" target="_blank" hidden>Set up transcription</a>
+        <p id="backend-meta" class="server-meta field-full" data-i18n="popup_backend_meta_default"></p>
+        <a id="offline-setup-link" class="setup-link field-full" href="../welcome/welcome.html" target="_blank" hidden data-i18n="popup_link_setup_transcription"></a>
       </section>
 
       <section class="card settings-grid" aria-labelledby="extra-heading">
-        <h2 id="extra-heading" class="section-title">Extra buttons on the Transcribe tab</h2>
-        <label class="checkbox-field field-full"><input type="checkbox" data-btn-group="lookahead"> Lookahead / re-sync lead tab (DRM sites)</label>
-        <label class="checkbox-field field-full"><input type="checkbox" data-btn-group="cachePlay"> Play cached subtitles</label>
+        <h2 id="extra-heading" class="section-title" data-i18n="popup_extra_heading"></h2>
+        <label class="checkbox-field field-full"><input type="checkbox" data-btn-group="lookahead"> <span data-i18n="popup_extra_lookahead"></span></label>
+        <label class="checkbox-field field-full"><input type="checkbox" data-btn-group="cachePlay"> <span data-i18n="popup_extra_cache_play"></span></label>
       </section>
     </section>
 
     <section id="panel-stats" class="tab-panel" role="tabpanel" aria-labelledby="tab-stats" hidden>
       <section class="card" aria-labelledby="stats-current-heading">
-        <h2 id="stats-current-heading" class="section-title">Current session</h2>
-        <div id="stats-current"><p class="server-meta">No transcription running.</p></div>
+        <h2 id="stats-current-heading" class="section-title" data-i18n="popup_stats_current_heading"></h2>
+        <div id="stats-current"><p class="server-meta" data-i18n="popup_stats_none_running"></p></div>
       </section>
 
       <section class="card" aria-labelledby="stats-history-heading">
         <div class="transcript-header">
-          <h2 id="stats-history-heading" class="section-title">Last sessions</h2>
+          <h2 id="stats-history-heading" class="section-title" data-i18n="popup_stats_history_heading"></h2>
           <div class="transcript-actions">
-            <button id="stats-clear-btn" type="button" class="ghost-btn">Clear</button>
+            <button id="stats-clear-btn" type="button" class="ghost-btn" data-i18n="popup_btn_clear"></button>
           </div>
         </div>
-        <div id="stats-history"><p class="server-meta">No finished sessions yet.</p></div>
-        <p class="server-meta">Speed = audio length ÷ time to transcribe it (e.g. 100× = 10 s of audio in 0.1 s). Red: under 1.25× (barely keeping up, subtitles may lag). Yellow: under 2×, or under 30% of this machine's usual speed for that model (learned from the sessions below, after 1 minute of audio).</p>
+        <div id="stats-history"><p class="server-meta" data-i18n="popup_stats_no_history"></p></div>
+        <p class="server-meta" data-i18n="popup_stats_speed_note"></p>
       </section>
     </section>
   </main>
 
+  <script src="../i18n.js"></script>
   <script src="../content/word-ai.js"></script>
   <script src="popup.js" type="module"></script>
 </body>

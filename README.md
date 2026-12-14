@@ -79,6 +79,8 @@ The **Engine** setting picks `Auto` (native when it is running, otherwise the br
 
 `auto` (automatic detection) plus the 14 Cohere Transcribe 2.0 languages: Arabic (`ar`), German (`de`), Greek (`el`), English (`en`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`), Korean (`ko`), Dutch (`nl`), Polish (`pl`), Portuguese (`pt`), Vietnamese (`vi`), Chinese (`zh`). Both engines support all of them.
 
+**Interface language:** English, German, French, Italian and Spanish (Settings → Languages; by default the browser's). Every visible text lives in `extension/_locales/<lang>/messages.json` (Chrome's format, `$1` substitutions, `_one`/`_other` plural keys); `extension/i18n.js` serves them to every page and the video overlay. To add a language, translate `en/messages.json` into a new folder, add the code to `UI_LANGS` in `i18n.js` and to the popup's interface-language menu, then run `node scripts/test_locales.mjs` (same keys and placeholders as English, every key the code uses exists).
+
 ## Troubleshooting
 
 - **Popup says "Auto-start unavailable":** the server launcher is not registered for this extension ID. Run `scripts/install-native-host.sh` and reload the extension. If you moved the repository folder or the extension has a different ID, run `scripts/install-native-host.sh <EXTENSION_ID>` (the ID is shown in `chrome://extensions`).
@@ -235,7 +237,7 @@ Both native servers expose the same local API on `127.0.0.1:8765` (the in-browse
 
 ## Tests
 
-- `for t in scripts/test_*.mjs; do node $t; done`: self-checks (overlay layout, subtitle cache, browser engine segmenter, MSE stream, live-stream detection, media navigation, usual speeds).
+- `for t in scripts/test_*.mjs; do node $t; done`: self-checks (overlay layout, subtitle cache, browser engine segmenter, MSE stream, live-stream detection, media navigation, usual speeds, interface translations).
 - `cd tests/e2e && npm install && npm test`: end-to-end tests in Chrome for Testing (Puppeteer, headless): the popup offers Buffer Transcribe on mock non-DRM MSE pages (top page, cross-origin iframe, click-to-play like ardmediathek.de, not-granted sites), Live Transcribe at the edge of mock live streams (growing or infinite duration) and Buffer Transcribe 5 min behind it, a delayed-live session that keeps subtitling the audio that keeps arriving (fake ASR on the beeps fixture), subtitle timing in Buffer Transcribe, and a long cached cue filling a widened subtitle box. No ASR server needed.
 - Diarizer C tests: `server/common/tests/test_diarizer.c` and `diarizer_cli.c` (real-model checks use the models in `~/.cache/subdat`).
 

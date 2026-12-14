@@ -259,6 +259,8 @@ export async function launchWithExtension(extDir) {
     .waitForTarget((t) => t.url().includes('/welcome/welcome.html'), { timeout: 5000 })
     .catch(() => null);
   if (welcome) await (await welcome.asPage()).close();
+  // The tests read English text; both defaults otherwise follow this machine's language.
+  await patchSettings(worker, { uiLang: 'en', wordTargetLang: 'en' });
   return { browser, worker };
 }
 

@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "SubDat — Real-Time Local Subtitles",
+  "name": "__MSG_appName__",
+  "default_locale": "en",
   "version": "1.0.0",
   "author": "Giovanni Alzetta",
-  "description": "Real-time on-device subtitles for any browser tab using Cohere Transcribe 2.0 (cohere-metal on macOS, cohere-asr.c on other systems).",
+  "description": "__MSG_appDescription__",
   "permissions": [
     "tabCapture",
     "nativeMessaging",
@@ -44,7 +45,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "SubDat — Real-Time Local Subtitles",
+    "default_title": "__MSG_appName__",
     "default_popup": "popup/popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

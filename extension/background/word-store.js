@@ -274,13 +274,21 @@ export function toAnkiTsv(entries) {
   return ['#separator:tab', '#html:true', '#tags column:3', ...rows].join('\n') + '\n';
 }
 
+// Export text follows the interface language (../i18n.js, loaded by every page and the service worker).
+const t = (...a) => globalThis.__subdatI18n.t(...a);
+// The string for key, or `fallback` when there is none (t shows a missing key as itself).
+const tOr = (key, fallback) => (t(key) === key ? fallback : t(key));
+
 const KIND_LABELS = { separable: 'separable verb', phrasal: 'phrasal verb', pronominal: 'pronominal verb' };
 
+// Dictionary pos codes -> the English term; terms with an export_pos_* string are shown translated.
 const POS_LABELS = {
   adj: 'adjective', adv: 'adverb', intj: 'interjection', prep: 'preposition', conj: 'conjunction', pron: 'pronoun',
   det: 'determiner', num: 'numeral', name: 'proper noun', abbrev: 'abbreviation', prep_phrase: 'prepositional phrase'
 };
+// In the film's language, like the corrected line it labels; others use the interface language.
 const FIX_LABELS = { it: 'Più naturale', de: 'Natürlicher', fr: 'Plus naturel', es: 'Más natural' };
+const posLabel = (term) => term && tOr(`export_pos_${term.replace(/ /g, '_')}`, term);
 const PLACEHOLDER = /definizione mancante|aggiungila tu/i; // dictionary filler, not a meaning
 const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -315,7 +323,7 @@ export function toMarkdown(entries, { film = '', title: heading = '' } = {}) {
     ctx.forEach((c) => films.add(filmOf(c)));
     cards.push([e, ctx]);
   }
-  const title = heading || (typeof film === 'string' && film) || (films.size === 1 ? [...films][0] : 'Saved words');
+  const title = heading || (typeof film === 'string' && film) || (films.size === 1 ? [...films][0] : t('export_saved_words'));
   return [`# ${title}`, '', cards.map(([e, ctx]) => wordCard(e, ctx, films.size > 1)).join('\n---\n\n')].join('\n');
 }
 
@@ -329,8 +337,8 @@ function wordCard(e, ctx, showFilm) {
   const bold = (s) => boldWord(s, allForms, stem);
   const fn = one(e.formNote);
   const form = lc(fn).endsWith(` of ${lc(e.lemma)}`) ? fn.slice(0, -(e.lemma.length + 4)) : fn;
-  const from = forms.length ? `*from* ${forms.map((f) => `**${one(f)}**`).join(', ')}${form ? ` *(${form})*` : ''}` : form ? `*${form}*` : '';
-  const pos = KIND_LABELS[e.kind] || POS_LABELS[e.pos] || e.pos;
+  const from = forms.length ? `*${t('export_from')}* ${forms.map((f) => `**${one(f)}**`).join(', ')}${form ? ` *(${form})*` : ''}` : form ? `*${form}*` : '';
+  const pos = posLabel(KIND_LABELS[e.kind] || POS_LABELS[e.pos] || e.pos);
   const out = [`## ${e.lemma}`];
   const sub = [pos && `*${pos}*`, from].filter(Boolean).join(' · ');
   if (sub) out.push(sub);
@@ -341,30 +349,31 @@ function wordCard(e, ctx, showFilm) {
   const stamp = [
     typeof c.time === 'number' ? `\`${hms(c.time)}\`` : '',
     showFilm ? filmOf(c) : '',
-    `saved ${String(c.savedAt || e.savedAt || '').slice(0, 10)}`
+    t('export_saved_on', String(c.savedAt || e.savedAt || '').slice(0, 10))
   ].filter(Boolean).join(' · ');
-  out.push(...[c.lineTranslation && `*${one(c.lineTranslation)}*`, fix && `*${FIX_LABELS[e.lang] || 'More natural'}:* ${fix}`, stamp].filter(Boolean), '');
+  out.push(...[c.lineTranslation && `*${one(c.lineTranslation)}*`, fix && `*${FIX_LABELS[e.lang] || t('export_more_natural')}:* ${fix}`, stamp].filter(Boolean), '');
 
   const section = (heading, lines) => {
     if (lines.length) out.push(`### ${heading}`, ...lines, '');
   };
   const defs = (e.definitions || []).map(one).filter((d) => d && !PLACEHOLDER.test(d));
   const meaning = one(a.meaning) || (e.translations || []).map(one).filter((t) => t && !PLACEHOLDER.test(t)).join(', ');
-  section('Meaning here', [
-    meaning && `**${meaning}**${a.frequency ? ` (${a.frequency} usage)` : ''}`,
+  const freq = a.frequency ? tOr(`export_freq_${a.frequency.replace(/ /g, '_')}`, a.frequency) : '';
+  section(t('export_meaning_here'), [
+    meaning && `**${meaning}**${freq ? ` (${t('export_usage', freq)})` : ''}`,
     one(a.explanation) || defs[0], // no AI notes: the dictionary's definition
     one(a.usageNote)
   ].filter(Boolean));
-  section('Other meanings', [
+  section(t('export_other_meanings'), [
     ...(a.otherMeanings || []).map((m) => `- **${one(m.translation)}**${m.note ? `, ${one(m.note).replace(/\.$/, '')}` : ''}.${m.example ? ` *${one(m.example)}*` : ''}`),
     ...(a.commonExamples || []).map((x) => `- ${bold(typeof x === 'string' ? x : x.text)}${x?.translation ? ` → *${one(x.translation)}*` : ''}`) // older notes
   ]);
-  section('Examples', (a.examples || []).map((x) => `- ${bold(typeof x === 'string' ? x : x.text)}${x?.translation ? ` → *${one(x.translation)}*` : ''}`));
+  section(t('export_examples'), (a.examples || []).map((x) => `- ${bold(typeof x === 'string' ? x : x.text)}${x?.translation ? ` → *${one(x.translation)}*` : ''}`));
   const pitfalls = (a.pitfalls || []).map(one).filter(Boolean);
-  section('Watch out', pitfalls.length === 1 ? pitfalls : pitfalls.map((p) => `- ${p}`));
+  section(t('export_watch_out'), pitfalls.length === 1 ? pitfalls : pitfalls.map((p) => `- ${p}`));
   const related = (a.related || []).map((r) => (typeof r === 'string' ? `*${one(r)}*` : `*${one(r.text)}*${r.gloss ? ` (${one(r.gloss)})` : ''}`));
-  section('Related', related.length ? [related.join(' · ')] : []);
-  section('Also seen', ctx.slice(0, -1).filter((o) => o.sentence).reverse().map((o) => [
+  section(t('export_related'), related.length ? [related.join(' · ')] : []);
+  section(t('export_also_seen'), ctx.slice(0, -1).filter((o) => o.sentence).reverse().map((o) => [
     `- "${boldWord(o.sentence, [o.word])}"`,
     o.lineTranslation && `→ *${one(o.lineTranslation)}*`,
     typeof o.time === 'number' && `\`${hms(o.time)}\``,

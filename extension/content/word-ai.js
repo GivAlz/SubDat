@@ -246,16 +246,18 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   // ---------------------------------------------------------------- engine
 
   // From storage (this file runs in pages and the popup), refreshed when the settings or the key change.
-  let cfg = { engine: 'builtin', configured: false, label: 'Chrome built-in' };
+  // UI text (not the prompts) comes from ../i18n.js, loaded before this file.
+  const i18n = () => globalThis.__subdatI18n;
+  let cfg = { engine: 'builtin', configured: false, label: '' };
   async function loadConfig() {
     try {
       const { settings: st = {}, geminiKey } = await chrome.storage.local.get(['settings', 'geminiKey']);
       const engine = st.wordAiEngine === 'local' || st.wordAiEngine === 'gemini' ? st.wordAiEngine : 'builtin';
       cfg = engine === 'local'
-        ? { engine, configured: Boolean(st.wordAiLocalUrl && st.wordAiLocalModel), label: `Local · ${st.wordAiLocalModel}` }
+        ? { engine, configured: Boolean(st.wordAiLocalUrl && st.wordAiLocalModel), label: i18n().t('bg_ai_engine_local', st.wordAiLocalModel) }
         : engine === 'gemini'
-          ? { engine, configured: Boolean(geminiKey), label: `Gemini · ${st.wordAiGeminiModel}` }
-          : { engine, configured: false, label: 'Chrome built-in' };
+          ? { engine, configured: Boolean(geminiKey), label: i18n().t('bg_ai_engine_gemini', st.wordAiGeminiModel) }
+          : { engine, configured: false, label: i18n().t('bg_ai_engine_builtin') };
     } catch {
       // No extension context (scripts/test_word_ai.mjs) or extension reloaded
     }
@@ -345,7 +347,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       return remoteAsk(system, text, schema, signal);
     }
     const key = baseKey(lang, target, system);
-    onLoading?.(avail !== 'available' ? 'AI model downloading…' : loaded.has(key) ? '' : 'Loading AI model…');
+    onLoading?.(avail !== 'available' ? i18n().t('bg_ai_model_downloading') : loaded.has(key) ? '' : i18n().t('bg_ai_model_loading'));
     try {
       const s = await (await baseSession(lang, target, system)).clone({ signal });
       try {
@@ -503,17 +505,18 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   }
 
   function benchVerdicts(r) {
-    const pick = r.pickMs == null ? 'unavailable' : r.pickMs <= BENCH_PICK_OK_MS ? 'OK' : 'slow';
+    const t = (key, ...subs) => i18n().t(key, ...subs);
+    const pick = t(r.pickMs == null ? 'bg_bench_unavailable' : r.pickMs <= BENCH_PICK_OK_MS ? 'bg_bench_ok' : 'bg_bench_slow');
     const im = r.impact;
     const bg = !im
-      ? 'not measured (start subtitles on a video to also measure the effect on transcription)'
+      ? t('bg_bench_not_measured')
       : im.slowdownPct > BENCH_MAX_SLOWDOWN_PCT || im.during < BENCH_MIN_SPEED
-        ? `not recommended (slows transcription by ${Math.round(im.slowdownPct)}%)`
-        : 'OK';
+        ? t('bg_bench_not_recommended', Math.round(im.slowdownPct))
+        : t('bg_bench_ok');
     return [
-      `Meaning pick while watching: ${pick}`,
-      `Background notes while watching: ${bg}`,
-      `Explain on demand: ${r.explainMs == null ? 'unavailable' : `~${Math.round(r.explainMs / 1000)} s`}`
+      t('bg_bench_pick', pick),
+      t('bg_bench_bg_notes', bg),
+      t('bg_bench_explain', r.explainMs == null ? t('bg_bench_unavailable') : t('bg_bench_seconds', Math.round(r.explainMs / 1000)))
     ];
   }
 
@@ -540,27 +543,27 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     const explainOf = (x) => ask(src, tgt, explainPrompt(vars({ ...x, lang: src, target: tgt })), EXPLAIN_SCHEMA);
     if (r.availability === 'unavailable') return { ...r, verdicts: benchVerdicts(r) };
     try {
-      progress('Loading the AI model…');
+      progress(i18n().t('bg_bench_loading'));
       r.loadMs = await time('model load', () => (remote() ? ping() : baseSession(src, tgt)));
       const picks = [];
       for (const [i, x] of samples.entries()) {
-        progress(`Meaning pick ${i + 1}/${samples.length}…`);
+        progress(i18n().t('bg_bench_progress_pick', i + 1, samples.length));
         picks.push(await time('pick', () => pickOf(x)));
       }
       r.pickMs = median(picks);
       const explains = [];
       for (const [i, x] of samples.slice(0, 2).entries()) {
-        progress(`Explain ${i + 1}/2…`);
+        progress(i18n().t('bg_bench_progress_explain', i + 1, 2));
         explains.push(await time('explain', () => explainOf(x)));
       }
       r.explainMs = median(explains);
       if (speedSamples) {
-        progress('Transcription without AI (20 s)…');
+        progress(i18n().t('bg_bench_without_ai'));
         const t0 = Date.now();
         await sleep(BENCH_IMPACT_MS);
         const t1 = Date.now();
         const base = speedBetween(await speedSamples(), t0, t1);
-        progress('Transcription with AI running (20 s)…');
+        progress(i18n().t('bg_bench_with_ai'));
         for (let i = 0; Date.now() - t1 < BENCH_IMPACT_MS; i += 1) await time('explain under load', () => explainOf(samples[i % 2]));
         const during = speedBetween(await speedSamples(), t1, Date.now());
         if (base && during) {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Welcome to SubDat</title>
+  <title>SubDat</title>
   <link rel="stylesheet" href="welcome.css">
 </head>
 <body>
@@ -11,20 +11,20 @@
     <header>
       <img src="../icons/icon-48.png" alt="" width="40" height="40">
       <div>
-        <h1>Welcome to SubDat</h1>
-        <p class="muted">Live subtitles for any video. Pick how transcription runs.</p>
+        <h1 data-i18n="welcome_page_title"></h1>
+        <p class="muted" data-i18n="welcome_tagline"></p>
       </div>
     </header>
 
     <div class="cards">
       <section class="card" aria-labelledby="browser-h">
-        <h2 id="browser-h">Use in your browser</h2>
-        <p>No install. Runs on your GPU (WebGPU), one-time download of <span id="size-label">the model</span>. Slower than the native engine; speaker colors not available yet.</p>
-        <p id="gpu-warn" class="warn" hidden>WebGPU is not available in this browser: the model will run on the CPU and be much slower.</p>
+        <h2 id="browser-h" data-i18n="welcome_browser_h"></h2>
+        <p id="browser-text"></p>
+        <p id="gpu-warn" class="warn" data-i18n="welcome_gpu_warn" hidden></p>
         <div class="row">
-          <button id="download-btn" type="button">Download model</button>
-          <span id="ready-badge" class="badge" hidden>Ready</span>
-          <button id="remove-btn" type="button" class="link" hidden>Remove</button>
+          <button id="download-btn" type="button"></button>
+          <span id="ready-badge" class="badge" data-i18n="welcome_ready" hidden></span>
+          <button id="remove-btn" type="button" class="link" data-i18n="welcome_remove" hidden></button>
         </div>
         <div id="progress-wrap" hidden>
           <progress id="progress" max="1" value="0"></progress>
@@ -34,35 +34,36 @@
       </section>
 
       <section class="card" aria-labelledby="native-h">
-        <h2 id="native-h">Install the fast native engine</h2>
+        <h2 id="native-h" data-i18n="welcome_native_h"></h2>
         <ol>
-          <li>Clone the SubDat repository.</li>
-          <li>Run <code>chmod +x setup.sh start-server.sh &amp;&amp; ./setup.sh</code></li>
-          <li>Load the <code>extension/</code> folder unpacked (already done if you see this).</li>
+          <li data-i18n="welcome_step_clone"></li>
+          <li data-i18n-rich="welcome_step_run"><code>chmod +x setup.sh start-server.sh &amp;&amp; ./setup.sh</code></li>
+          <li data-i18n-rich="welcome_step_load"><code>extension/</code></li>
         </ol>
-        <p class="muted">Needs macOS 26+ with Xcode 26+ on Apple Silicon, or Linux / WSL2 with a C toolchain (CUDA or ROCm optional), git and python3.</p>
+        <p class="muted" data-i18n="welcome_requirements"></p>
         <div class="row">
-          <button id="check-btn" type="button">Check again</button>
-          <span id="native-status" class="badge neutral">Checking...</span>
+          <button id="check-btn" type="button" data-i18n="welcome_check_again"></button>
+          <span id="native-status" class="badge neutral" data-i18n="welcome_checking"></span>
         </div>
       </section>
     </div>
 
     <section class="card" aria-labelledby="engine-h">
-      <h2 id="engine-h">Engine</h2>
-      <label for="engine-select" class="visually-hidden">Engine</label>
+      <h2 id="engine-h" data-i18n="welcome_engine_h"></h2>
+      <label for="engine-select" class="visually-hidden" data-i18n="welcome_engine_h"></label>
       <select id="engine-select">
-        <option value="auto">Auto</option>
-        <option value="native">Native</option>
-        <option value="browser">Browser</option>
+        <option value="auto" data-i18n="welcome_engine_auto"></option>
+        <option value="native" data-i18n="welcome_engine_native"></option>
+        <option value="browser" data-i18n="welcome_engine_browser"></option>
       </select>
       <ul class="muted">
-        <li><b>Auto</b>: native when it is running, else the browser model.</li>
-        <li><b>Native</b>: only the local server (fast, needs the install above).</li>
-        <li><b>Browser</b>: only the in-browser model (slower, no install).</li>
+        <li data-i18n-rich="welcome_engine_auto_desc"><b data-i18n="welcome_engine_auto"></b></li>
+        <li data-i18n-rich="welcome_engine_native_desc"><b data-i18n="welcome_engine_native"></b></li>
+        <li data-i18n-rich="welcome_engine_browser_desc"><b data-i18n="welcome_engine_browser"></b></li>
       </ul>
     </section>
   </main>
+  <script src="../i18n.js"></script>
   <script src="welcome.js"></script>
 </body>
 </html>

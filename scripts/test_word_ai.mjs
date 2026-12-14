@@ -28,6 +28,9 @@ globalThis.LanguageModel = {
   availability: async () => avail,
   create: async (opts) => (creates.push(opts), session(opts))
 };
+// UI strings from the English messages (word-ai.js runs after ../i18n.js in every page).
+vm.runInThisContext(fs.readFileSync(new URL('../extension/i18n.js', import.meta.url), 'utf8'));
+globalThis.__subdatI18n.useMessages(JSON.parse(fs.readFileSync(new URL('../extension/_locales/en/messages.json', import.meta.url), 'utf8')));
 vm.runInThisContext(fs.readFileSync(new URL('../extension/content/word-ai.js', import.meta.url), 'utf8'));
 const A = globalThis.__subdatWordAi;
 

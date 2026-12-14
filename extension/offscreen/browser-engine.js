@@ -430,7 +430,7 @@ export class BrowserEngine {
       });
     } catch (err) {
       if (this.readyState === BrowserEngine.CLOSED) return;
-      this.lastError = `Browser model failed to load: ${err?.message || err}`;
+      this.lastError = { key: 'err_browser_model_load', subs: [String(err?.message || err)] }; // worded by the service worker
       console.error('[subdat]', this.lastError);
       this.onerror?.({});
       this.close();
@@ -513,7 +513,7 @@ export class BrowserEngine {
           const result = await this.transcribe(job.samples, { language: this.language, mode: this.mode });
           this.emitSubtitle(job, result, performance.now() - t0);
         } catch (err) {
-          this.emit({ type: 'error', message: `Browser ASR failed: ${err?.message || err}` });
+          this.emit({ type: 'error', message: { key: 'err_browser_asr_failed', subs: [String(err?.message || err)] } });
         }
       }
     })().finally(() => {

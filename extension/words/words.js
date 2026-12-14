@@ -6,6 +6,8 @@
 import { listWords, listFilms, filmIdOf, filmImage, genericPageImages, guessCollection, filterWords, toAnkiTsv, toMarkdown } from '../background/word-store.js';
 
 const wordAi = globalThis.__subdatWordAi;
+const i18n = globalThis.__subdatI18n; // ../i18n.js: the page's text, in the interface language
+const { t, tn, rich } = i18n; // some functions have a local `t` (a title): they say i18n.t
 const update = async (op, ...args) => (await chrome.runtime.sendMessage({ type: 'WORDS_UPDATE', op, args }))?.result;
 const $ = (id) => document.getElementById(id);
 
@@ -30,10 +32,9 @@ let scope = { words: [], label: '', film: '', title: '' }; // what the export ba
 const picks = new Map(); // review strip: film id -> chosen candidate
 
 const hue = (s) => [...String(s)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
-const langName = (l) => wordAi?.langName(l) || l;
+const langName = (l) => i18n.langName(l);
 const isExported = (w) => Boolean(w.exported?.anki || w.exported?.md);
 const needsNotes = (w) => w.ai?.status !== 'ready' || w.contexts.some((c) => c.sentence && !c.lineTranslation);
-const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 function fmtTime(s) {
   if (!Number.isFinite(s)) return '';
   const n = Math.floor(s);
@@ -53,7 +54,7 @@ function buildTitles(words, films) {
     for (const c of w.contexts) {
       const id = filmIdOf(c);
       let t = by.get(id);
-      if (!t) by.set(id, (t = { id, filmKey: c.filmKey || '', title: c.filmTitle || c.filmKey || 'Unknown title', words: new Set(), last: '', lang: w.lang, rec: films[id] }));
+      if (!t) by.set(id, (t = { id, filmKey: c.filmKey || '', title: c.filmTitle || c.filmKey || i18n.t('words_unknown_title'), words: new Set(), last: '', lang: w.lang, rec: films[id] }));
       t.words.add(w);
       if ((c.savedAt || '') >= t.last) {
         t.last = c.savedAt || '';
@@ -122,13 +123,14 @@ function tile(it) {
     h('div', { class: 'cap' },
       h('b', {}, it.name),
       h('span', { class: 'muted' }, h('span', { class: 'lang' }, (it.lang || '?').toUpperCase()), ' ',
-        it.kind === 'collection' ? `${plural(it.titles.length, 'video')} · ` : '', plural(it.words.length, 'word'),
-        fresh ? ` · ${fresh} not exported` : '', toReview ? h('span', { class: 'new' }, ' · new') : null),
+        [it.kind === 'collection' && tn('words_n_videos', it.titles.length), tn('words_n_words', it.words.length),
+          fresh && tn('words_n_not_exported', fresh)].filter(Boolean).join(' · '),
+        toReview ? h('span', { class: 'new' }, ` · ${t('words_new')}`) : null),
       h('div', { class: 'prog' }, h('i', { style: `width:${exportedShare(it.words)}%` }))));
 }
 
 function wordsTable(words, inScope = null) {
-  if (!words.length) return h('p', { class: 'pad muted' }, view.q ? 'No word matches the search.' : 'No words here.');
+  if (!words.length) return h('p', { class: 'pad muted' }, t(view.q ? 'words_no_match' : 'words_none_here'));
   const latest = (w) => w.contexts.at(-1)?.savedAt || w.savedAt || '';
   const rows = words.slice().sort((a, b) => latest(b).localeCompare(latest(a))).map((w) => {
     const ctx = inScope ? w.contexts.filter(inScope) : w.contexts;
@@ -139,16 +141,16 @@ function wordsTable(words, inScope = null) {
         w.ai?.status === 'ready' && w.ai.explanation ? h('div', { class: 'small muted' }, '✦ ', w.ai.explanation) : null),
       h('td', { class: 'ctx' }, h('q', {}, c.sentence || ''),
         c.lineTranslation ? h('div', { class: 'small muted' }, c.lineTranslation) : null,
-        h('div', { class: 'small muted' }, c.filmTitle || '', w.contexts.length > 1 ? ` · seen ${w.contexts.length}×` : '')),
+        h('div', { class: 'small muted' }, c.filmTitle || '', w.contexts.length > 1 ? ` · ${t('words_seen_times', w.contexts.length)}` : '')),
       h('td', { class: 'tm' }, fmtTime(c.time)),
-      h('td', { class: 'st' }, isExported(w) ? 'exported' : h('span', { class: 'new' }, 'new')),
+      h('td', { class: 'st' }, isExported(w) ? t('words_exported') : h('span', { class: 'new' }, t('words_new'))),
       h('td', {}, h('button', {
-        class: 'icon-btn', type: 'button', title: 'Delete', 'aria-label': `Delete ${w.lemma}`,
+        class: 'icon-btn', type: 'button', title: t('words_delete'), 'aria-label': t('words_delete_word', w.lemma),
         onclick: () => update('deleteWord', w.id)
       }, '✕')));
   });
   return h('table', { class: 'words' },
-    h('thead', {}, h('tr', {}, ['Word', 'Meaning', 'Context', 'Time', '', ''].map((x) => h('th', {}, x)))),
+    h('thead', {}, h('tr', {}, [t('words_col_word'), t('words_col_meaning'), t('words_col_context'), t('words_col_time'), '', ''].map((x) => h('th', {}, x)))),
     h('tbody', {}, rows));
 }
 
@@ -156,12 +158,13 @@ function wordsTable(words, inScope = null) {
 
 function reviewCard(t) {
   const rec = t.rec;
-  const choices = [...(rec.frames || []).map((src) => ({ src, lbl: 'frame' })),
-    ...(rec.pageImage && !data.generic.has(rec.pageImage) ? [{ src: rec.pageImage, lbl: 'page image' }] : []), { src: '', lbl: 'generated' }];
+  const choices = [...(rec.frames || []).map((src) => ({ src, lbl: i18n.t('words_choice_frame') })),
+    ...(rec.pageImage && !data.generic.has(rec.pageImage) ? [{ src: rec.pageImage, lbl: i18n.t('words_choice_page_image') }] : []),
+    { src: '', lbl: i18n.t('words_choice_generated') }];
   let pick = Math.min(picks.get(t.id) ?? 0, choices.length - 1);
   const guess = guessCollection(t.title);
   const buttons = choices.map((ch, i) => h('button', {
-    class: `choice${i === pick ? ' on' : ''}`, type: 'button', 'aria-pressed': String(i === pick), 'aria-label': `Use ${ch.lbl} ${i + 1}`,
+    class: `choice${i === pick ? ' on' : ''}`, type: 'button', 'aria-pressed': String(i === pick), 'aria-label': i18n.t('words_use_choice', ch.lbl, i + 1),
     onclick: () => {
       pick = i;
       picks.set(t.id, i);
@@ -171,8 +174,8 @@ function reviewCard(t) {
       });
     }
   }, poster(guess || t.title, ch.src, '10px'), h('span', { class: 'lbl' }, ch.lbl)));
-  const titleIn = h('input', { value: t.title, disabled: !t.filmKey, 'aria-label': 'Title' });
-  const collIn = h('input', { value: t.collection, list: 'collections', placeholder: '— single video —', 'aria-label': 'Collection' });
+  const titleIn = h('input', { value: t.title, disabled: !t.filmKey, 'aria-label': i18n.t('words_field_title') });
+  const collIn = h('input', { value: t.collection, list: 'collections', placeholder: i18n.t('words_single_video_placeholder'), 'aria-label': i18n.t('words_field_collection') });
   const frames = rec.frames?.length || 0;
   const accept = async () => {
     const title = titleIn.value.trim();
@@ -186,13 +189,13 @@ function reviewCard(t) {
   const el = h('div', { class: 'rcard' },
     h('div', {}, h('div', { class: 'choices' }, buttons),
       h('div', { class: 'small muted', style: 'margin-top:6px' }, frames
-        ? `${plural(frames, 'frame')} picked at random while you watched`
-        : 'No usable video frame (protected or embedded player): the page image or a generated one.')),
+        ? i18n.tn('words_n_frames_picked', frames)
+        : i18n.t('words_no_frame'))),
     h('div', { class: 'fields' },
-      h('label', {}, 'Title'), titleIn,
-      h('label', {}, 'Collection'), collIn,
-      h('div', { class: 'small muted' }, langName(t.lang), ' · ', guess ? 'collection guessed from the title' : 'no episode marker: a single video')),
-    h('button', { class: 'btn primary', type: 'button', onclick: accept }, 'Looks good'));
+      h('label', {}, i18n.t('words_field_title')), titleIn,
+      h('label', {}, i18n.t('words_field_collection')), collIn,
+      h('div', { class: 'small muted' }, langName(t.lang), ' · ', i18n.t(guess ? 'words_coll_guessed' : 'words_no_marker'))),
+    h('button', { class: 'btn primary', type: 'button', onclick: accept }, i18n.t('words_looks_good')));
   return { el, accept };
 }
 
@@ -202,42 +205,43 @@ function reviewStrip(titles) {
   const cards = pending.map(reviewCard);
   return h('section', { class: 'review', 'aria-labelledby': 'review-h' },
     h('div', { class: 'review-head' },
-      h('h2', { id: 'review-h' }, `New additions (${pending.length})`),
-      h('span', { class: 'muted small' }, 'Sorted automatically while you watched: fix what is off, or just ignore this.'),
+      h('h2', { id: 'review-h' }, t('words_new_additions', pending.length)),
+      h('span', { class: 'muted small' }, t('words_review_hint')),
       h('span', { class: 'sp' }),
       h('button', {
         class: 'btn', type: 'button',
         onclick: async () => {
           for (const c of cards) await c.accept();
         }
-      }, 'Accept all')),
+      }, t('words_accept_all'))),
     cards.map((c) => c.el));
 }
 
 // ------------------------------------------------------------------ views
 
-const KINDS = { '': 'All titles', collection: 'Collections', video: 'Videos' };
-const LISTS = { all: 'All words', new: 'Not exported', noai: 'No AI notes' };
+// Message keys of the library views and word lists.
+const KINDS = { '': 'words_all_titles', collection: 'words_collections', video: 'words_videos' };
+const LISTS = { all: 'words_all_words', new: 'words_not_exported', noai: 'words_no_ai_notes' };
 
 function renderLibrary(content, items, titles) {
   const shown = items.filter((i) => !view.kind || i.kind === view.kind);
-  $('view-title').textContent = KINDS[view.kind];
+  $('view-title').textContent = t(KINDS[view.kind]);
   const strip = view.kind ? null : reviewStrip(titles);
   if (strip) content.append(strip);
-  for (const [kind, label] of [['collection', 'Collections'], ['video', 'Videos']]) {
+  for (const kind of ['collection', 'video']) {
     const part = shown.filter((i) => i.kind === kind);
-    if (part.length) content.append(h('h2', { class: 'section' }, label), h('div', { class: 'grid' }, part.map(tile)));
+    if (part.length) content.append(h('h2', { class: 'section' }, t(KINDS[kind])), h('div', { class: 'grid' }, part.map(tile)));
   }
-  if (!shown.length && data.words.length) content.append(h('p', { class: 'pad muted' }, view.q ? 'Nothing matches the search.' : 'Nothing here yet.'));
+  if (!shown.length && data.words.length) content.append(h('p', { class: 'pad muted' }, t(view.q ? 'words_nothing_matches' : 'words_nothing_yet')));
   const words = [...new Set(shown.flatMap((i) => i.words))];
-  return { words, label: `${plural(words.length, 'word')} in ${plural(shown.length, 'title')}`, film: '', title: '' };
+  return { words, label: t('words_scope_library', tn('words_n_words', words.length), tn('words_n_titles', shown.length)), film: '', title: '' };
 }
 
 function renderList(content, words) {
   const list = words.filter((w) => view.list === 'all' || (view.list === 'new' ? !isExported(w) : needsNotes(w)));
-  $('view-title').textContent = LISTS[view.list];
+  $('view-title').textContent = t(LISTS[view.list]);
   content.append(wordsTable(list));
-  return { words: list, label: plural(list.length, 'word'), film: '', title: '' };
+  return { words: list, label: tn('words_n_words', list.length), film: '', title: '' };
 }
 
 // A field that saves on change (Enter or leaving it).
@@ -253,7 +257,7 @@ function renderItem(content, it) {
   const ids = new Set(ts.map((t) => t.id));
   const inScope = (c) => ids.has(filmIdOf(c));
   const words = it.words.filter((w) => w.contexts.some(inScope));
-  $('view-title').textContent = it.kind === 'collection' ? 'Collection' : 'Video';
+  $('view-title').textContent = t(it.kind === 'collection' ? 'words_collection' : 'words_video');
 
   const moveTo = async (targets, name) => {
     for (const t of targets) await update('updateFilm', t.id, { collection: name });
@@ -266,31 +270,31 @@ function renderItem(content, it) {
   const one = ep || (it.kind === 'video' ? it.titles[0] : null);
   const edit = h('div', { class: 'edit' });
   if (one) {
-    edit.append(field('Title', one.title, rename(one), { disabled: !one.filmKey }),
-      field('Collection', one.collection, (name) => moveTo([one], name), { list: 'collections', placeholder: '— single video —' }));
+    edit.append(field(t('words_field_title'), one.title, rename(one), { disabled: !one.filmKey }),
+      field(t('words_field_collection'), one.collection, (name) => moveTo([one], name), { list: 'collections', placeholder: t('words_single_video_placeholder') }));
   } else {
-    edit.append(field('Collection name', it.name, (name) => moveTo(it.titles, name), { list: 'collections', placeholder: 'empty: split into single videos' }));
+    edit.append(field(t('words_field_collection_name'), it.name, (name) => moveTo(it.titles, name), { list: 'collections', placeholder: t('words_split_placeholder') }));
   }
 
   content.append(h('div', { class: 'title-hd', style: `--h:${hue(it.name)}` },
     poster(it.name, ep ? ep.image : it.image),
     h('div', {},
-      h('div', { class: 'crumb' }, h('button', { type: 'button', onclick: () => go({ open: '', ep: '' }) }, 'Library'), ' / ', langName(it.lang)),
+      h('div', { class: 'crumb' }, h('button', { type: 'button', onclick: () => go({ open: '', ep: '' }) }, t('words_library')), ' / ', langName(it.lang)),
       h('h2', {}, ep ? `${it.name} · ${episodeLabel(ep)}` : it.name),
-      h('div', { class: 'muted' }, it.kind === 'collection' ? `${plural(it.titles.length, 'video')} · ` : '',
-        plural(words.length, 'word'), ` · ${words.filter((w) => !isExported(w)).length} not exported`),
+      h('div', { class: 'muted' }, [it.kind === 'collection' && tn('words_n_videos', it.titles.length), tn('words_n_words', words.length),
+        tn('words_n_not_exported', words.filter((w) => !isExported(w)).length)].filter(Boolean).join(' · ')),
       edit)));
 
   if (it.kind === 'collection') {
-    content.append(h('div', { class: 'eprail', role: 'group', 'aria-label': 'Videos in this collection' },
+    content.append(h('div', { class: 'eprail', role: 'group', 'aria-label': t('words_eprail_label') },
       h('button', { class: 'ep', type: 'button', 'aria-pressed': String(!ep), onclick: () => go({ ep: '' }) },
-        h('div', { class: 'all' }, 'All'), h('div', { class: 'l' }, plural(it.words.length, 'word'))),
+        h('div', { class: 'all' }, t('words_all')), h('div', { class: 'l' }, tn('words_n_words', it.words.length))),
       it.titles.map((t) => h('button', { class: 'ep', type: 'button', 'aria-pressed': String(ep === t), onclick: () => go({ ep: t.id }) },
         poster(episodeLabel(t), t.image), h('div', { class: 'l' }, h('b', {}, episodeLabel(t)), ` · ${t.words.size}`)))));
   }
   content.append(wordsTable(words, inScope));
   return {
-    words, label: `${plural(words.length, 'word')} from ${ep ? `${it.name} · ${episodeLabel(ep)}` : it.name}`,
+    words, label: t('words_scope_item', tn('words_n_words', words.length), ep ? `${it.name} · ${episodeLabel(ep)}` : it.name),
     film: inScope, title: ep || it.kind === 'video' ? '' : it.name // a single video's heading: its (possibly AI-cleaned) title
   };
 }
@@ -302,15 +306,15 @@ function renderSide(langs, inLang, items) {
   const count = (l) => data.words.filter((w) => w.lang === l).length;
   const ai = aiOn();
   $('side').replaceChildren(...[
-    h('div', { class: 'brand' }, 'Sub', h('span', {}, 'Dat'), ' · Words'),
-    h('h2', { class: 'grp' }, 'Languages'),
-    nav('All languages', !view.lang, () => go({ lang: '', open: '' }), data.words.length, '◎'),
+    h('div', { class: 'brand' }, 'Sub', h('span', {}, 'Dat'), ` · ${t('words_title')}`),
+    h('h2', { class: 'grp' }, t('words_languages')),
+    nav(t('words_all_languages'), !view.lang, () => go({ lang: '', open: '' }), data.words.length, '◎'),
     langs.map((l) => nav(langName(l), view.lang === l, () => go({ lang: l, open: '' }), count(l), h('span', { class: 'lang' }, l.toUpperCase()))),
-    h('h2', { class: 'grp' }, 'Library'),
-    Object.entries(KINDS).map(([k, label]) => nav(label, !view.list && !view.open && view.kind === k,
+    h('h2', { class: 'grp' }, t('words_library')),
+    Object.entries(KINDS).map(([k, label]) => nav(t(label), !view.list && !view.open && view.kind === k,
       () => go({ kind: k, list: '', open: '' }), items.filter((i) => !k || i.kind === k).length, { '': '▦', collection: '❐', video: '▶' }[k])),
-    h('h2', { class: 'grp' }, 'Words'),
-    Object.entries(LISTS).filter(([k]) => k !== 'noai' || ai).map(([k, label]) => nav(label, view.list === k && !view.open,
+    h('h2', { class: 'grp' }, t('words_title')),
+    Object.entries(LISTS).filter(([k]) => k !== 'noai' || ai).map(([k, label]) => nav(t(label), view.list === k && !view.open,
       () => go({ list: k, open: '' }),
       inLang.filter((w) => k === 'all' || (k === 'new' ? !isExported(w) : needsNotes(w))).length, { all: '≡', new: '●', noai: '✦' }[k]))
   ].flat());
@@ -332,7 +336,7 @@ function render() {
   const colls = [...new Set(buildTitles(data.words, data.films).map((t) => t.collection).filter(Boolean))].sort();
   $('collections').replaceChildren(...colls.map((c) => h('option', { value: c })));
   renderSide(langs, inLang, items);
-  $('view-sub').textContent = view.lang ? langName(view.lang) : 'All languages';
+  $('view-sub').textContent = view.lang ? langName(view.lang) : t('words_all_languages');
   const content = $('content');
   content.replaceChildren();
   const it = view.open && items.find((i) => i.id === view.open);
@@ -374,12 +378,12 @@ function aiOn() {
 }
 
 function renderExportBar() {
-  $('scope').replaceChildren('Export ', h('b', {}, scope.label));
+  $('scope').replaceChildren(...rich('words_export_scope', h('b', {}, scope.label)));
   const on = aiOn();
   $('ai-tools').hidden = !on;
   $('export-ai-field').hidden = !on;
   const missing = scope.words.filter(needsNotes).length;
-  $('ai-btn').textContent = `Add AI notes (${missing})`;
+  $('ai-btn').textContent = t('words_ai_btn', missing);
   $('ai-btn').disabled = !missing || Boolean(aiRun);
 }
 
@@ -423,11 +427,11 @@ async function addAiNotes(ids) {
       wordAi.log('note', w.lemma, Math.round(performance.now() - t0), 'ms', ai?.status ?? 'model unavailable');
       if (signal.aborted) break;
       if (!ai) {
-        progress.textContent = 'The AI engine is not available here (popup → Settings → Word lookup).';
+        progress.textContent = t('words_ai_unavailable');
         break;
       }
       failedInRow = ai.status === 'ready' ? 0 : failedInRow + 1;
-      if (ai.status !== 'ready') failure = `${w.lemma} failed: ${ai.error || 'no usable answer'}`;
+      if (ai.status !== 'ready') failure = t('words_ai_word_failed', w.lemma, ai.error || t('words_ai_no_answer'));
       if (ai.status === 'ready') {
         id = (await update('applyAiNotes', w.id, ai, recent.sentence)) || w.id;
         explained = recent.sentence;
@@ -442,11 +446,11 @@ async function addAiNotes(ids) {
     done += 1;
     show();
     if (failedInRow >= 3) {
-      progress.textContent = `AI failed ${failedInRow} times in a row, stopped at ${done}/${todo.length}. ${failure}`;
+      progress.textContent = t('words_ai_failed_row', failedInRow, done, todo.length, failure);
       break;
     }
   }
-  if (signal.aborted) progress.textContent = `Stopped at ${done}/${todo.length}.`;
+  if (signal.aborted) progress.textContent = t('words_stopped_at', done, todo.length);
   aiRun = null;
   $('ai-stop').hidden = true;
   renderExportBar();
@@ -457,7 +461,7 @@ async function exportAs(format) {
   const { film, title } = scope;
   let rows = filterWords(scope.words, { onlyNew: $('only-new').checked, format });
   if (!rows.length) {
-    hint.textContent = 'Nothing to export.';
+    hint.textContent = t('words_nothing_to_export');
     return;
   }
   if (aiOn() && $('export-ai').checked && rows.some(needsNotes)) {
@@ -474,7 +478,7 @@ async function exportAs(format) {
   a.click();
   URL.revokeObjectURL(a.href);
   await update('markExported', rows.map((r) => r.id), format);
-  hint.textContent = `Exported ${plural(rows.length, 'word')}.`;
+  hint.textContent = tn('words_exported_n', rows.length);
 }
 
 // ------------------------------------------------------------------ start
@@ -497,6 +501,16 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   if (changes.savedWords || changes.savedFilms || changes.settings) load();
 });
 
+await i18n.ready;
+const applyLanguage = () => {
+  i18n.apply();
+  document.title = `SubDat · ${t('words_title')}`;
+};
+applyLanguage();
+i18n.onChange(() => {
+  applyLanguage();
+  render();
+});
 await wordAi?.ready(); // engine settings, before the first AI-dependent render
 settings = (await chrome.runtime.sendMessage({ type: 'GET_STATE' }).catch(() => null))?.settings || {};
 await load();

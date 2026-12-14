@@ -1,21 +1,34 @@
 const $ = (id) => document.getElementById(id);
 const DEFAULT_SERVER = 'http://127.0.0.1:8765';
+const i18n = globalThis.__subdatI18n; // ../i18n.js: the page's text, in the interface language
+const { t } = i18n;
+let lastModel = null;
+let nativeKey = 'welcome_checking';
+
+// The page's text (data-i18n-rich: a message around the element's own <code> or <b>).
+function applyLanguage() {
+  i18n.apply();
+  document.title = t('welcome_page_title');
+  renderModel(lastModel);
+  $('native-status').textContent = t(nativeKey);
+}
 
 if (!navigator.gpu) $('gpu-warn').hidden = false;
 
 // --- Browser model: state comes from chrome.storage.local `browserModel` ---
 function renderModel(m) {
+  lastModel = m;
   const state = m?.state || 'none';
-  $('size-label').textContent = m?.sizeLabel || 'the model';
+  $('browser-text').textContent = (m?.sizeLabel ? t('welcome_browser_text', m.sizeLabel) : t('welcome_browser_text_nosize'));
   $('download-btn').hidden = state === 'ready';
   $('download-btn').disabled = state === 'downloading';
-  $('download-btn').textContent = state === 'error' ? 'Retry download' : 'Download model';
+  $('download-btn').textContent = t(state === 'error' ? 'welcome_retry' : 'welcome_download');
   $('ready-badge').hidden = $('remove-btn').hidden = state !== 'ready';
   $('progress-wrap').hidden = state !== 'downloading';
   $('progress').value = m?.progress || 0;
   $('progress-text').textContent = `${Math.round((m?.progress || 0) * 100)}%`;
   $('model-error').hidden = state !== 'error';
-  $('model-error').textContent = m?.error || 'Download failed.';
+  $('model-error').textContent = m?.error || t('welcome_download_failed');
 }
 
 $('download-btn').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'BROWSER_MODEL_DOWNLOAD' }));
@@ -29,12 +42,13 @@ async function checkNative() {
   try {
     const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) });
     if (!r.ok) throw new Error(r.status);
-    el.textContent = 'Connected';
+    nativeKey = 'welcome_connected';
     el.className = 'badge';
   } catch {
-    el.textContent = 'Not running';
+    nativeKey = 'welcome_not_running';
     el.className = 'badge off';
   }
+  el.textContent = t(nativeKey);
 }
 $('check-btn').addEventListener('click', checkNative);
 
@@ -48,8 +62,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 (async () => {
+  await i18n.ready;
   const { browserModel, settings } = await chrome.storage.local.get(['browserModel', 'settings']);
-  renderModel(browserModel);
+  lastModel = browserModel;
+  applyLanguage();
+  i18n.onChange(applyLanguage);
   $('engine-select').value = settings?.engine || 'auto';
   checkNative();
   setInterval(checkNative, 5000);

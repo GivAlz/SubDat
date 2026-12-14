@@ -109,6 +109,7 @@
   } = globalThis.__subdatOverlayLayout;
   const renderer = globalThis.__subdatCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
   const wordAi = globalThis.__subdatWordAi; // on-device "AI in context" (word-ai.js, injected before this file)
+  const i18n = globalThis.__subdatI18n; // interface strings (i18n.js, injected first)
   const aiOn = () => state.settings.wordAiEnabled && Boolean(wordAi?.hasApi());
 
   // True while a renderer inside the fullscreen player frame (overlay-frame-host.js)
@@ -1665,7 +1666,7 @@
       renderNow();
     });
   }
-
+  i18n.onChange(scheduleRender); // interface language changed in Settings
   // An extension reload/update orphans this copy (chrome.runtime.id is gone) but the page
   // keeps running it next to the freshly injected overlay: both would keep replacing each
   // other's host element and the stale copy would flash its own captions. Stop drawing.
@@ -1715,14 +1716,14 @@
 
     const labelParts = ['SubDat'];
     if (state.msePreload) {
-      labelParts.push('Pre-loaded');
+      labelParts.push(i18n.t('overlay_badge_preloaded'));
     } else if (state.lookaheadViewer) {
-      labelParts.push('Studio Lookahead');
+      labelParts.push(i18n.t('overlay_badge_lookahead'));
     } else if (state.cacheOnly) {
-      labelParts.push('Cached');
+      labelParts.push(i18n.t('overlay_badge_cached'));
     } else {
       if (state.backendLabel) labelParts.push(state.backendLabel);
-      if (state.usingCache) labelParts.push('Cached');
+      if (state.usingCache) labelParts.push(i18n.t('overlay_badge_cached'));
     }
     const latencyText =
       !state.cacheOnly && !state.lookaheadViewer && !state.msePreload && !state.usingCache && state.latencyMs != null
@@ -1748,11 +1749,11 @@
           state.status === 'reconnecting'))
     ) {
       if (state.status === 'connecting' || state.status === 'reconnecting') {
-        idleText = 'Connecting to local Cohere ASR server...';
+        idleText = i18n.t('overlay_connecting');
       } else if (state.msePreload) {
-        idleText = 'Pre-loading audio segments...';
+        idleText = i18n.t('overlay_preloading');
       } else {
-        idleText = 'Listening to tab audio...';
+        idleText = i18n.t('overlay_listening');
       }
     }
 
@@ -1770,7 +1771,7 @@
           ? Math.max(0, Math.min(delaySec, state.lookaheadLeadTime - viewerTime))
           : 0;
       const shownAhead = Math.min(delaySec, Math.floor(rawAhead));
-      message = { kind: 'status', text: `Buffering studio lookahead (${shownAhead} / ${delaySec} s)...` };
+      message = { kind: 'status', text: i18n.t('overlay_lookahead_buffering', shownAhead, delaySec) };
     }
 
     return {
@@ -1969,7 +1970,7 @@
     const card = state.wordCard;
     if (seq !== wordCardSeq || !card?.result?.entries?.length) return;
     const result = await wordAi.pick({ word: card.word, sentence: card.sentence, result: card.result, signal: wordAiAbort.signal },
-      (note) => patchWordCard(seq, { picking: `Choosing meaning…${note ? ` (${note})` : ''}` }));
+      (note) => patchWordCard(seq, { picking: note ? i18n.t('card_choosing_meaning_note', note) : i18n.t('card_choosing_meaning') }));
     if (state.wordCard?.result !== card.result) return; // switched to another headword meanwhile
     patchWordCard(seq, result ? { picking: '', result } : { picking: '' });
   }
@@ -1978,7 +1979,7 @@
   async function chooseWordUnit(seq) {
     const card = state.wordCard;
     const headword = await wordAi.chooseUnit({ word: card.word, sentence: card.sentence, result: card.result, signal: wordAiAbort.signal },
-      (note) => patchWordCard(seq, { picking: `Choosing word…${note ? ` (${note})` : ''}` }));
+      (note) => patchWordCard(seq, { picking: note ? i18n.t('card_choosing_word_note', note) : i18n.t('card_choosing_word') }));
     patchWordCard(seq, { picking: '' });
     if (headword && headword !== card.result.unit.headword && state.wordCard?.result === card.result) await switchWordUnit(seq, headword, 'ai');
   }
@@ -1998,7 +1999,7 @@
   // "Also: …" (from 'user') or the AI's choice: the card shows that headword's entries instead.
   async function switchWordUnit(seq, headword, from) {
     if (seq !== wordCardSeq || state.wordCard?.status !== 'ready') return;
-    patchWordCard(seq, { picking: 'Looking up…' });
+    patchWordCard(seq, { picking: i18n.t('card_looking_up') });
     const result = await requestWordLookup(seq, headword, from);
     if (!result) return patchWordCard(seq, { picking: '' });
     const { saveState } = state.wordCard;
@@ -2123,7 +2124,7 @@
     if (seq !== wordCardSeq || !state.wordCard) return;
     state.wordCard = result
       ? { ...state.wordCard, status: 'ready', result }
-      : { ...state.wordCard, status: 'error', error: 'Lookup failed' };
+      : { ...state.wordCard, status: 'error', error: i18n.t('card_lookup_failed') };
     scheduleRender();
     if (!result) return;
     markSavedWord(seq, { word, lemma: result.entries?.[0]?.lemma, lang: result.lang, target: result.target });

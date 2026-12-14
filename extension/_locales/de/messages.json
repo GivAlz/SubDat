@@ -1,0 +1,1958 @@
+{
+  "appName": {
+    "message": "SubDat — Lokale Echtzeit-Untertitel",
+    "description": "Extension name (Chrome Web Store, toolbar tooltip). Keep \"SubDat\"."
+  },
+  "appDescription": {
+    "message": "Echtzeit-Untertitel auf dem Gerät für jeden Browser-Tab mit Cohere Transcribe 2.0 (cohere-metal unter macOS, cohere-asr.c auf anderen Systemen).",
+    "description": "Extension description in the Chrome Web Store. Keep product names."
+  },
+  "settings_languages": {
+    "message": "Sprachen",
+    "description": "Popup Settings tab: heading of the first card"
+  },
+  "settings_ui_lang": {
+    "message": "Oberflächensprache",
+    "description": "Label: the language of SubDat's own menus, buttons and pages"
+  },
+  "settings_ui_lang_auto": {
+    "message": "Wie der Browser",
+    "description": "Option of the interface-language menu: follow Chrome's language"
+  },
+  "settings_word_target": {
+    "message": "Wörter übersetzen in",
+    "description": "Label: the language word translations and AI explanations are written in"
+  },
+  "settings_word_target_hint": {
+    "message": "Wortkarten werden in diese Sprache übersetzt, und KI-Erklärungen werden in ihr geschrieben.",
+    "description": "Hint under the 'Translate words into' menu"
+  },
+  "popup_server_checking": {
+    "message": "Prüfe...",
+    "description": "Popup header pill while checking whether the local transcription server is running"
+  },
+  "popup_sections": {
+    "message": "Popup-Bereiche",
+    "description": "Screen-reader label of the popup's tab bar"
+  },
+  "popup_tab_transcribe": {
+    "message": "Transkribieren",
+    "description": "Popup tab: start/stop subtitles"
+  },
+  "popup_tab_transcript": {
+    "message": "Transkript",
+    "description": "Popup tab: text of the current session"
+  },
+  "popup_tab_settings": {
+    "message": "Einstellungen",
+    "description": "Popup tab"
+  },
+  "popup_tab_stats": {
+    "message": "Statistik",
+    "description": "Popup tab: transcription speed statistics"
+  },
+  "popup_words_bar_title": {
+    "message": "Gespeicherte Wörter in einem Tab öffnen",
+    "description": "Tooltip of the Words bar in the popup"
+  },
+  "popup_words_bar_label": {
+    "message": "Wörter",
+    "description": "Popup bar that opens the page of saved vocabulary words"
+  },
+  "popup_words_saved_one": {
+    "message": "$1 gespeichert",
+    "description": "Words bar: number of saved words. $1 = count"
+  },
+  "popup_words_saved_other": {
+    "message": "$1 gespeichert",
+    "description": "Words bar: number of saved words. $1 = count"
+  },
+  "popup_words_not_exported_one": {
+    "message": "$1 nicht exportiert",
+    "description": "Words bar: saved words not yet exported to Anki/Markdown. $1 = count"
+  },
+  "popup_words_not_exported_other": {
+    "message": "$1 nicht exportiert",
+    "description": "Words bar: saved words not yet exported to Anki/Markdown. $1 = count"
+  },
+  "popup_words_hint": {
+    "message": "Untertitelwort doppelklicken, um es zu speichern",
+    "description": "Words bar when nothing is saved yet (follows 'Words · ', lowercase)"
+  },
+  "popup_words_to_review_one": {
+    "message": "$1 zu prüfen",
+    "description": "Words bar badge: films/titles whose image and collection should be checked. $1 = count"
+  },
+  "popup_words_to_review_other": {
+    "message": "$1 zu prüfen",
+    "description": "Words bar badge: films/titles whose image and collection should be checked. $1 = count"
+  },
+  "popup_words_review_title": {
+    "message": "Neue Titel: Bild und Sammlung prüfen",
+    "description": "Tooltip of the 'to review' badge"
+  },
+  "popup_capture_heading": {
+    "message": "Aufnahmesteuerung",
+    "description": "Screen-reader heading of the start/stop buttons"
+  },
+  "popup_btn_live_transcribe": {
+    "message": "Live-Transkription",
+    "description": "Main button: start subtitles from the tab's live audio"
+  },
+  "popup_btn_buffer_transcribe": {
+    "message": "Puffer-Transkription",
+    "description": "Main button: start subtitles that transcribe ahead of playback from buffered audio"
+  },
+  "popup_btn_enable_buffer": {
+    "message": "Puffer für diese Seite aktivieren",
+    "description": "Button: grant site access needed for Buffer Transcribe"
+  },
+  "popup_btn_enable_buffer_title": {
+    "message": "Seitenzugriff erlauben, damit SubDat unverschlüsseltes Audio in 1 Tab vorladen kann",
+    "description": "Tooltip of 'Enable Buffer for this site'"
+  },
+  "popup_btn_reload_for_buffer": {
+    "message": "Tab neu laden für Puffer-Transkription",
+    "description": "Button: reload the page so Buffer Transcribe can attach"
+  },
+  "popup_btn_reload_for_buffer_title": {
+    "message": "Diesen Tab einmal neu laden, damit sich der Audiopuffer-Hook des Tabs vor der Wiedergabe einklinkt",
+    "description": "Tooltip of 'Reload tab for Buffer Transcribe'"
+  },
+  "popup_btn_resync_lead": {
+    "message": "Lead-Tab neu synchronisieren (Sprache)",
+    "description": "Button (Lookahead mode on DRM sites): re-synchronise the hidden lead tab"
+  },
+  "popup_btn_resyncing": {
+    "message": "Lead-Tab wird neu synchronisiert...",
+    "description": "Re-sync button while working"
+  },
+  "popup_btn_play_cached_offline_plain": {
+    "message": "Gecachte Untertitel abspielen (offline)",
+    "description": "Button: play subtitles saved earlier for this video, without transcribing"
+  },
+  "popup_btn_play_cached": {
+    "message": "Gecachte Untertitel abspielen",
+    "description": "Main button when the server is off but the whole video's subtitles are cached"
+  },
+  "popup_btn_play_cached_session_one": {
+    "message": "Gecachte Untertitel abspielen ($1 Untertitel · Sitzung)",
+    "description": "Button: play cached subtitles kept for this browser session only. $1 = number of subtitle cues"
+  },
+  "popup_btn_play_cached_session_other": {
+    "message": "Gecachte Untertitel abspielen ($1 Untertitel · Sitzung)",
+    "description": "Button: play cached subtitles kept for this browser session only. $1 = number of subtitle cues"
+  },
+  "popup_btn_play_cached_offline_one": {
+    "message": "Gecachte Untertitel abspielen ($1 Untertitel · offline)",
+    "description": "Button: play cached subtitles stored on disk. $1 = number of subtitle cues"
+  },
+  "popup_btn_play_cached_offline_other": {
+    "message": "Gecachte Untertitel abspielen ($1 Untertitel · offline)",
+    "description": "Button: play cached subtitles stored on disk. $1 = number of subtitle cues"
+  },
+  "popup_btn_lookahead": {
+    "message": "Puffer-Transkription (2. Tab)",
+    "description": "Button (DRM sites): transcribe ahead using a second muted tab"
+  },
+  "popup_btn_lookahead_title": {
+    "message": "Öffnet einen stummen 2. Tab vor der Wiedergabe, um auf unterstützten DRM-Seiten sauberere Untertitel zu puffern",
+    "description": "Tooltip of 'Buffer Transcribe (2nd tab)'"
+  },
+  "popup_btn_starting_buffer": {
+    "message": "Puffer startet...",
+    "description": "Main button while Buffer Transcribe starts"
+  },
+  "popup_btn_starting_lookahead": {
+    "message": "Lookahead startet...",
+    "description": "Main button while Lookahead (2nd tab) starts"
+  },
+  "popup_btn_starting": {
+    "message": "Startet...",
+    "description": "Main button while subtitles start"
+  },
+  "popup_btn_starting_offline": {
+    "message": "Offline-Wiedergabe startet...",
+    "description": "Play-cached button while starting"
+  },
+  "popup_btn_stopping": {
+    "message": "Stoppt...",
+    "description": "Main button while stopping"
+  },
+  "popup_btn_stop_cached": {
+    "message": "Gecachte Untertitel stoppen",
+    "description": "Main button while cached subtitles play"
+  },
+  "popup_btn_stop_buffer": {
+    "message": "Puffer-Transkription stoppen",
+    "description": "Main button while Buffer Transcribe runs"
+  },
+  "popup_btn_stop_lookahead": {
+    "message": "Lookahead stoppen",
+    "description": "Main button while Lookahead runs"
+  },
+  "popup_btn_stop_live": {
+    "message": "Live-Transkription stoppen",
+    "description": "Main button while Live Transcribe runs"
+  },
+  "popup_btn_server_off": {
+    "message": "Server aus",
+    "description": "Main button when the local transcription server is not running"
+  },
+  "popup_btn_server_off_title": {
+    "message": "Den lokalen ASR-Server starten (./start-server.sh) — Klick zum erneuten Prüfen",
+    "description": "Tooltip of 'Server off'. ASR = automatic speech recognition; keep ./start-server.sh"
+  },
+  "popup_meter_tab_audio": {
+    "message": "Tab-Audio",
+    "description": "Label of the audio level meter"
+  },
+  "popup_meter_transcribed": {
+    "message": "Transkribiert",
+    "description": "Label of the transcription progress bar (buffered modes)"
+  },
+  "popup_behind_live": {
+    "message": "$1 hinter Live",
+    "description": "Progress label for a live stream watched with a delay. $1 = duration like '5 min' or '40 s'"
+  },
+  "popup_progress_done": {
+    "message": "Fertig",
+    "description": "Progress label: the whole video is transcribed"
+  },
+  "popup_pill_cached_replay": {
+    "message": "Cache-Wiedergabe",
+    "description": "Small badge: subtitles come from the cache"
+  },
+  "popup_pill_session_replay": {
+    "message": "Sitzungs-Wiedergabe",
+    "description": "Small badge: subtitles replayed from this browser session's buffer (DRM sites)"
+  },
+  "popup_pill_offline_srt": {
+    "message": "Offline-SRT",
+    "description": "Small badge: subtitles played from the stored cache. SRT is a subtitle file format"
+  },
+  "popup_pill_preloaded": {
+    "message": "Vorgeladen",
+    "description": "Small badge: Buffer Transcribe mode"
+  },
+  "popup_pill_studio_lookahead": {
+    "message": "Studio-Lookahead",
+    "description": "Small badge: Lookahead (2nd tab) mode"
+  },
+  "popup_lang_auto_detected": {
+    "message": "auto → $1",
+    "description": "Cache info: language was auto-detected. $1 = language code like 'it'"
+  },
+  "popup_cache_count_cached_one": {
+    "message": "$1 im Cache",
+    "description": "Cache info: number of subtitle cues stored for this video. $1 = count"
+  },
+  "popup_cache_count_cached_other": {
+    "message": "$1 im Cache",
+    "description": "Cache info: number of subtitle cues stored for this video. $1 = count"
+  },
+  "popup_cache_count_session_one": {
+    "message": "$1 nur Sitzung",
+    "description": "Cache info: number of subtitle cues kept only for this browser session. $1 = count"
+  },
+  "popup_cache_count_session_other": {
+    "message": "$1 nur Sitzung",
+    "description": "Cache info: number of subtitle cues kept only for this browser session. $1 = count"
+  },
+  "popup_status_playing_buffered": {
+    "message": "Spiele gepufferte Untertitel (nur Sitzung) für $1 ab",
+    "description": "Status. $1 = the page title in quotes (or its site name)"
+  },
+  "popup_status_playing_cached": {
+    "message": "Spiele gecachte Untertitel (offline) für $1 ab",
+    "description": "Status. $1 = the page title in quotes (or its site name)"
+  },
+  "popup_status_reconnecting": {
+    "message": "Verbinde erneut mit dem lokalen ASR-Server...",
+    "description": "Status. ASR = speech recognition"
+  },
+  "popup_status_connecting_preloader": {
+    "message": "Verbinde Vorlader für $1...",
+    "description": "Status while Buffer Transcribe connects. $1 = the page title in quotes (or its site name)"
+  },
+  "popup_status_live_edge": {
+    "message": "Am Live-Rand: Untertitel können hinterherhinken. Spul im Player zurück oder stoppe und nutze die Live-Transkription.",
+    "description": "Status: Buffer Transcribe on a live stream caught up with the live edge"
+  },
+  "popup_status_buffering_lookahead": {
+    "message": "Studio-Lookahead puffert ($1 / $2 s)...",
+    "description": "Status: Lookahead mode filling its buffer. $1 = seconds buffered, $2 = target seconds"
+  },
+  "popup_status_buffering_lookahead_speed": {
+    "message": "Studio-Lookahead puffert mit $3× ($1 / $2 s)...",
+    "description": "Same, while capturing faster than real time. $1 = seconds buffered, $2 = target seconds, $3 = speed like 1.5"
+  },
+  "popup_status_subtitling": {
+    "message": "Untertitel für $1",
+    "description": "Status while live subtitles run. $1 = the page title in quotes (or its site name)"
+  },
+  "popup_status_connecting": {
+    "message": "Verbinde für $1...",
+    "description": "Status. $1 = the page title in quotes (or its site name)"
+  },
+  "popup_status_start_video": {
+    "message": "Starte das Video, um die Puffer-Transkription zu aktivieren",
+    "description": "Status"
+  },
+  "popup_status_delayed_live": {
+    "message": "Zeitversetzt live: $1 hinter Live; transkribiert dir voraus und läuft weiter.",
+    "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"
+  },
+  "popup_status_live_tip": {
+    "message": "Livestream. Tipp: Spul im Player 5–10 Min. zurück, um die Puffer-Transkription zu nutzen (genauere Untertitel; sie hält mit dem laufenden Stream Schritt).",
+    "description": "Status on a live stream"
+  },
+  "popup_status_reloading_for_buffer": {
+    "message": "Lade Tab neu, um die Puffer-Transkription zu aktivieren...",
+    "description": "Status"
+  },
+  "popup_err_server_off": {
+    "message": "Server ist aus — siehe Serverstatus unten",
+    "description": "Error banner"
+  },
+  "popup_err_no_tab": {
+    "message": "Kein aktiver Browser-Tab gefunden.",
+    "description": "Error banner"
+  },
+  "popup_err_internal_page": {
+    "message": "Interne Browserseiten können nicht aufgenommen werden. Öffne eine normale Webseite mit Audio.",
+    "description": "Error banner (e.g. on chrome:// pages)"
+  },
+  "popup_err_internal_page_play": {
+    "message": "Auf internen Browserseiten können keine Untertitel abgespielt werden. Öffne eine Webseite mit Video.",
+    "description": "Error banner"
+  },
+  "popup_err_start_buffer": {
+    "message": "Puffer-Transkription konnte nicht gestartet werden.",
+    "description": "Error banner"
+  },
+  "popup_err_start_capture": {
+    "message": "Untertitel-Aufnahme konnte nicht gestartet werden.",
+    "description": "Error banner"
+  },
+  "popup_err_lookahead_permission": {
+    "message": "Für den Lookahead-Modus auf dieser Website ist die Seitenberechtigung für $1 nötig.",
+    "description": "Error banner. $1 = site address pattern"
+  },
+  "popup_err_lookahead_http": {
+    "message": "Der Lookahead-Modus braucht eine normale http(s)-Webseite.",
+    "description": "Error banner"
+  },
+  "popup_err_lookahead_grant": {
+    "message": "Klicke erneut auf Lookahead, um den Seitenzugriff für $1 zu erlauben.",
+    "description": "Error banner. $1 = site address pattern"
+  },
+  "popup_err_start_lookahead": {
+    "message": "Lookahead-Modus konnte nicht gestartet werden.",
+    "description": "Error banner"
+  },
+  "popup_err_buffer_permission": {
+    "message": "Für die Puffer-Transkription auf dieser Website ist die Seitenberechtigung für $1 nötig.",
+    "description": "Error banner. $1 = site address pattern(s)"
+  },
+  "popup_err_resync": {
+    "message": "Lead-Tab konnte nicht neu synchronisiert werden.",
+    "description": "Error banner"
+  },
+  "popup_err_no_video": {
+    "message": "Im aktiven Tab wurde kein Video erkannt.",
+    "description": "Error banner"
+  },
+  "popup_err_start_cached": {
+    "message": "Wiedergabe der gecachten Untertitel konnte nicht gestartet werden.",
+    "description": "Error banner"
+  },
+  "popup_err_import_no_page": {
+    "message": "Öffne eine Webseite mit Video, bevor du eine .srt-Datei importierst.",
+    "description": "Error banner. .srt = subtitle file"
+  },
+  "popup_err_no_video_key": {
+    "message": "Für den aktiven Tab konnte kein Video-Schlüssel ermittelt werden.",
+    "description": "Error banner"
+  },
+  "popup_err_import": {
+    "message": ".srt-Datei konnte nicht importiert werden.",
+    "description": "Error banner"
+  },
+  "popup_unknown_error": {
+    "message": "unbekannter Fehler",
+    "description": "Used inside other messages when no error detail is known"
+  },
+  "popup_quick_settings_heading": {
+    "message": "Schnellsteuerung Transkription",
+    "description": "Screen-reader heading"
+  },
+  "popup_language": {
+    "message": "Sprache",
+    "description": "Label: language spoken in the video (transcription language)"
+  },
+  "popup_language_auto": {
+    "message": "Automatisch erkennen",
+    "description": "Option: detect the spoken language automatically"
+  },
+  "popup_mode": {
+    "message": "Transkript-Modus",
+    "description": "Label"
+  },
+  "popup_mode_clean": {
+    "message": "Bereinigt (ohne Füllwörter)",
+    "description": "Transcript mode option: remove 'uh', 'um'..."
+  },
+  "popup_mode_verbatim": {
+    "message": "Wörtlich (roh)",
+    "description": "Transcript mode option: keep every word"
+  },
+  "popup_script_filter": {
+    "message": "Heuristik gegen Störgeräusche nutzen",
+    "description": "Checkbox: drop subtitle lines that look like noise"
+  },
+  "popup_transcript_heading": {
+    "message": "Sitzungstranskript",
+    "description": "Heading of the Transcript tab"
+  },
+  "popup_btn_copy": {
+    "message": "Kopieren",
+    "description": "Button: copy the transcript"
+  },
+  "popup_btn_copied": {
+    "message": "Kopiert!",
+    "description": "Copy button right after copying"
+  },
+  "popup_btn_import_srt": {
+    "message": ".srt importieren",
+    "description": "Button: load a subtitle file"
+  },
+  "popup_import_srt_label": {
+    "message": "SRT-Untertiteldatei importieren",
+    "description": "Screen-reader label of the file picker"
+  },
+  "popup_btn_imported": {
+    "message": "Importiert ($1)",
+    "description": "Import button after importing. $1 = number of subtitle cues"
+  },
+  "popup_btn_save_srt": {
+    "message": ".srt speichern",
+    "description": "Button: download subtitles as .srt"
+  },
+  "popup_btn_save_txt": {
+    "message": ".txt speichern",
+    "description": "Button: download the transcript as text"
+  },
+  "popup_btn_clear_film_cache": {
+    "message": "Film-Cache leeren",
+    "description": "Button: delete this film's cached subtitles"
+  },
+  "popup_btn_clear_film_cache_title": {
+    "message": "Gecachte Untertitel dieses Films löschen (alle Sprachen)",
+    "description": "Tooltip of 'Clear film cache'"
+  },
+  "popup_btn_clear": {
+    "message": "Leeren",
+    "description": "Button: empty the list"
+  },
+  "popup_drm_export_note": {
+    "message": "Der Untertitel-Export ist auf DRM-geschützten Seiten deaktiviert. Gepufferte Untertitel werden nur für diese Browser-Sitzung gespeichert.",
+    "description": "Note in the Transcript tab on copy-protected streaming sites"
+  },
+  "popup_transcript_empty": {
+    "message": "Untertitel der aktuellen Sitzung erscheinen hier.",
+    "description": "Empty Transcript tab"
+  },
+  "popup_drm_cues_active_one": {
+    "message": "$1 gepufferter Untertitel für die Wiedergabe aktiv. Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert (im RAM verschlüsselt; 5 Min. nach dem Schließen des Tabs gelöscht).",
+    "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
+  },
+  "popup_drm_cues_active_other": {
+    "message": "$1 gepufferte Untertitel für die Wiedergabe aktiv. Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert (im RAM verschlüsselt; 5 Min. nach dem Schließen des Tabs gelöscht).",
+    "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
+  },
+  "popup_drm_transcript_disabled": {
+    "message": "Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert. Untertitel werden verschlüsselt im RAM gepuffert und 5 Min. nach dem Schließen des Tabs gelöscht.",
+    "description": "Transcript tab on copy-protected sites"
+  },
+  "popup_subtitles_heading": {
+    "message": "Untertitel-Darstellung",
+    "description": "Settings card heading"
+  },
+  "popup_caption_lines": {
+    "message": "Untertitelzeilen:",
+    "description": "Slider label, followed by a number"
+  },
+  "popup_subtitle_size": {
+    "message": "Untertitelgröße:",
+    "description": "Slider label, followed by e.g. '22 px'"
+  },
+  "popup_background_opacity": {
+    "message": "Hintergrund-Deckkraft:",
+    "description": "Slider label, followed by a percentage"
+  },
+  "popup_btn_clear_all_cache": {
+    "message": "Alle gecachten Untertitel leeren",
+    "description": "Button"
+  },
+  "popup_btn_clear_all_confirm": {
+    "message": "Nochmal klicken, um die Untertitel aller Filme zu löschen",
+    "description": "Same button after the first click (confirmation)"
+  },
+  "popup_btn_clear_all_done": {
+    "message": "Alle gecachten Untertitel geleert",
+    "description": "Same button after deleting"
+  },
+  "popup_clear_all_cache_hint": {
+    "message": "Jeder Film, jede Sprache. „Film-Cache leeren“ im Tab Transkript leert nur den aktuellen Film.",
+    "description": "Hint under 'Clear all cached subtitles'. Quote the translated name of the 'Clear film cache' button"
+  },
+  "popup_word_lookup_heading": {
+    "message": "Wortsuche",
+    "description": "Settings card heading: dictionary and AI for subtitle words"
+  },
+  "popup_word_lookup_toggle": {
+    "message": "Untertitelwort doppelklicken, um es nachzuschlagen",
+    "description": "Checkbox"
+  },
+  "popup_word_ai_toggle": {
+    "message": "KI nutzen, um die Bedeutung zu wählen und Wörter zu erklären",
+    "description": "Checkbox"
+  },
+  "popup_ai_engine": {
+    "message": "KI-Engine",
+    "description": "Label: which AI model explains words"
+  },
+  "popup_ai_engine_builtin": {
+    "message": "Chrome integriert (auf dem Gerät, ohne Einrichtung)",
+    "description": "AI engine option"
+  },
+  "popup_ai_engine_local": {
+    "message": "Lokaler Server (Ollama oder OpenAI-kompatibel)",
+    "description": "AI engine option. Keep product names"
+  },
+  "popup_ai_engine_gemini": {
+    "message": "Google Gemini (Cloud, kostenloser API-Schlüssel)",
+    "description": "AI engine option. Keep product names"
+  },
+  "popup_ai_api_style": {
+    "message": "API-Typ",
+    "description": "Label: protocol of the local AI server"
+  },
+  "popup_ai_api_openai": {
+    "message": "OpenAI-kompatibel: llama.cpp, LM Studio…",
+    "description": "API style option. Keep product names"
+  },
+  "popup_server_url": {
+    "message": "Server-URL",
+    "description": "Label of a server address field"
+  },
+  "popup_ai_local_hint": {
+    "message": "Ein anderer Computer in deinem Netzwerk geht auch, z. B. http://192.168.1.20:11434 (starte Ollama dort mit OLLAMA_HOST=0.0.0.0).",
+    "description": "Hint. Keep the address and OLLAMA_HOST=0.0.0.0 unchanged"
+  },
+  "popup_ai_model": {
+    "message": "Modell",
+    "description": "Label: AI model name"
+  },
+  "popup_btn_load_models": {
+    "message": "Modelle laden",
+    "description": "Button: list the models the local AI server has"
+  },
+  "popup_gemini_key": {
+    "message": "Gemini-API-Schlüssel",
+    "description": "Label"
+  },
+  "popup_gemini_key_placeholder": {
+    "message": "von aistudio.google.com",
+    "description": "Placeholder of the Gemini key field: where to get a key. Keep the address"
+  },
+  "popup_gemini_privacy": {
+    "message": "Untertitelzeilen und nachgeschlagene Wörter werden an Google gesendet. Im kostenlosen Tarif darf Google sie zur Verbesserung seiner Produkte verwenden.",
+    "description": "Privacy hint for the Gemini engine"
+  },
+  "popup_btn_test_connection": {
+    "message": "Verbindung testen",
+    "description": "Button: check the AI engine settings"
+  },
+  "popup_ai_testing": {
+    "message": "Teste…",
+    "description": "Status while testing the AI connection"
+  },
+  "popup_ai_fill_fields": {
+    "message": "Fülle zuerst die Felder oben aus.",
+    "description": "AI connection test status"
+  },
+  "popup_ai_failed": {
+    "message": "Fehlgeschlagen: $1",
+    "description": "AI connection test status. $1 = error detail"
+  },
+  "popup_ai_no_answer": {
+    "message": "keine Antwort",
+    "description": "Used as $1 of 'Failed: $1' when the server did not reply"
+  },
+  "popup_ai_models_one": {
+    "message": "$1 Modell: $2",
+    "description": "Models found on the local AI server. $1 = count, $2 = comma-separated names"
+  },
+  "popup_ai_models_other": {
+    "message": "$1 Modelle: $2",
+    "description": "Models found on the local AI server. $1 = count, $2 = comma-separated names"
+  },
+  "popup_ai_no_models": {
+    "message": "Der Server hat keine Modelle.",
+    "description": "Local AI server has no models installed"
+  },
+  "popup_word_ai_warmup": {
+    "message": "KI-Modell beim Start der Untertitel vorladen (schnellere erste Antwort, braucht zusätzlichen RAM)",
+    "description": "Checkbox"
+  },
+  "popup_word_ai_background": {
+    "message": "KI-Notizen beim Schauen im Hintergrund erstellen (experimentell; kann die Transkription verlangsamen)",
+    "description": "Checkbox"
+  },
+  "popup_btn_test_ai": {
+    "message": "KI auf diesem Rechner testen",
+    "description": "Button: run a speed benchmark of the AI engine"
+  },
+  "popup_ai_bench_missing": {
+    "message": "Die integrierte KI von Chrome ist in diesem Browser nicht verfügbar.",
+    "description": "Shown instead of the benchmark button"
+  },
+  "popup_bench_tested": {
+    "message": "Getestet",
+    "description": "Benchmark table row: when the test ran"
+  },
+  "popup_bench_engine": {
+    "message": "Engine",
+    "description": "Benchmark table row: AI engine"
+  },
+  "popup_bench_engine_builtin": {
+    "message": "Chrome integriert",
+    "description": "Benchmark table: Chrome's on-device AI"
+  },
+  "popup_bench_model_load": {
+    "message": "Modell laden",
+    "description": "Benchmark table row: time to load the model"
+  },
+  "popup_bench_pick": {
+    "message": "Bedeutungswahl (Median aus 3)",
+    "description": "Benchmark table row: time to choose a word's meaning"
+  },
+  "popup_bench_explain": {
+    "message": "Erklären (Median aus 2)",
+    "description": "Benchmark table row: time to explain a word"
+  },
+  "popup_bench_speed": {
+    "message": "Transkriptionsgeschwindigkeit",
+    "description": "Benchmark table row"
+  },
+  "popup_bench_speed_value": {
+    "message": "$1× → $2× mit KI (−$3 %)",
+    "description": "Benchmark: transcription speed without → with AI running. $1, $2 = speeds, $3 = slowdown percent"
+  },
+  "popup_bench_not_measured": {
+    "message": "nicht gemessen",
+    "description": "Benchmark table value"
+  },
+  "popup_bench_error": {
+    "message": "Fehler: $1",
+    "description": "Benchmark error. $1 = detail"
+  },
+  "popup_bench_hint_start_video": {
+    "message": "Starte Untertitel in einem Video, um auch die Auswirkung auf die Transkription zu messen.",
+    "description": "Hint after the AI benchmark"
+  },
+  "popup_model_heading": {
+    "message": "Modell & Timing",
+    "description": "Settings card heading: speech-recognition model"
+  },
+  "popup_engine": {
+    "message": "Engine",
+    "description": "Label: which speech-recognition engine runs"
+  },
+  "popup_engine_auto": {
+    "message": "Auto — nativ, wenn aktiv, sonst Browser",
+    "description": "Engine option"
+  },
+  "popup_engine_native": {
+    "message": "Nur nativ (schneller Server)",
+    "description": "Engine option"
+  },
+  "popup_engine_browser": {
+    "message": "Nur Browser (WebGPU)",
+    "description": "Engine option"
+  },
+  "popup_link_setup_engines": {
+    "message": "Einrichtung / Engines",
+    "description": "Link to the setup page"
+  },
+  "popup_quality": {
+    "message": "Modellqualität",
+    "description": "Label"
+  },
+  "popup_quality_hybrid": {
+    "message": "Ausgewogen — 2B gepuffert/final, Nano live",
+    "description": "Quality option. 2B and Nano are model names: keep them"
+  },
+  "popup_quality_nano": {
+    "message": "Schnell — überall Nano",
+    "description": "Quality option. Nano is a model name"
+  },
+  "popup_quality_2b": {
+    "message": "Max. Live — überall 2B",
+    "description": "Quality option. 2B is a model name"
+  },
+  "popup_quality_desc_hybrid": {
+    "message": "Nutzt 2B für gepufferte und finale Untertitel, Nano für die sofortige Live-Vorschau.",
+    "description": "Hint under the quality menu. 2B/Nano are model names"
+  },
+  "popup_quality_desc_nano": {
+    "message": "Nutzt überall Nano — geringste GPU-Last und schnellste Reaktion.",
+    "description": "Hint under the quality menu"
+  },
+  "popup_quality_desc_2b": {
+    "message": "Nutzt 2B auch für Live-Wörter (langsamere Live-Updates; beim Puffern wie Ausgewogen).",
+    "description": "Hint under the quality menu. 'Balanced' is the name of the first quality option"
+  },
+  "popup_quality_browser_nano_only": {
+    "message": "Die Browser-Engine läuft nur mit Nano.",
+    "description": "Appended to the quality hint"
+  },
+  "popup_quality_setup_2b": {
+    "message": "Führe ./setup.sh --with-2b aus, um 2B zu aktivieren.",
+    "description": "Appended to the quality hint. Keep the command"
+  },
+  "popup_quality_2b_loaded": {
+    "message": "(2B auf der GPU geladen)",
+    "description": "Appended to the quality hint"
+  },
+  "popup_quality_2b_on_demand": {
+    "message": "(2B wird bei Bedarf geladen)",
+    "description": "Appended to the quality hint"
+  },
+  "popup_step": {
+    "message": "Live-Update-Takt",
+    "description": "Label: how often live subtitles update"
+  },
+  "popup_step_250": {
+    "message": "Schnell (250 ms — GPU)",
+    "description": "Cadence option"
+  },
+  "popup_step_400": {
+    "message": "Ausgewogen (400 ms)",
+    "description": "Cadence option"
+  },
+  "popup_step_750": {
+    "message": "Schonend (750 ms — CPU)",
+    "description": "Cadence option"
+  },
+  "popup_step_hint": {
+    "message": "Gilt nur im Live-Modus (beim Puffern ignoriert).",
+    "description": "Hint under the cadence menu"
+  },
+  "popup_server_heading": {
+    "message": "Lokaler ASR-Server",
+    "description": "Settings card heading. ASR = automatic speech recognition"
+  },
+  "popup_btn_check": {
+    "message": "Prüfen",
+    "description": "Button: check the server"
+  },
+  "popup_backend_meta_default": {
+    "message": "Mac: cohere-metal · Andere: cohere-asr.c",
+    "description": "Which server runs on which system. Keep program names"
+  },
+  "popup_link_setup_transcription": {
+    "message": "Transkription einrichten",
+    "description": "Link to the setup page"
+  },
+  "popup_meta_connected": {
+    "message": "Verbunden: $1",
+    "description": "Server info. $1 = server name"
+  },
+  "popup_meta_diarization": {
+    "message": "Diarisierung: $1",
+    "description": "Server info: speaker-separation model. $1 = its name"
+  },
+  "popup_meta_2b_loaded": {
+    "message": "2B: geladen",
+    "description": "Server info: the 2B model is loaded"
+  },
+  "popup_meta_2b_available": {
+    "message": "2B: verfügbar",
+    "description": "Server info: the 2B model is installed"
+  },
+  "popup_meta_2b_off": {
+    "message": "2B: aus",
+    "description": "Server info: the 2B model is not installed"
+  },
+  "popup_pill_browser_engine": {
+    "message": "Browser-Engine (WebGPU)",
+    "description": "Header pill: transcription runs in the browser"
+  },
+  "popup_pill_server_offline": {
+    "message": "Server offline",
+    "description": "Header pill"
+  },
+  "popup_pill_starting_server": {
+    "message": "Server startet...",
+    "description": "Header pill"
+  },
+  "popup_meta_native_not_running": {
+    "message": "Nativer Server läuft nicht; das Modell im Browser wird genutzt (langsamer).",
+    "description": "Server info"
+  },
+  "popup_meta_offline_hint": {
+    "message": "Führe ./start-server.sh aus, oder einmalig scripts/install-native-host.sh für den automatischen Start",
+    "description": "Server info. Keep the commands"
+  },
+  "popup_meta_autostart_unavailable": {
+    "message": "Autostart nicht verfügbar ($1). Führe einmalig scripts/install-native-host.sh aus, oder ./start-server.sh",
+    "description": "Server info. $1 = error detail. Keep the commands"
+  },
+  "popup_meta_loading_model": {
+    "message": "Lade Modell (Log: $$TMPDIR/subdat-server.log)",
+    "description": "Server info while the model loads. Keep the log path; $$ is a literal $"
+  },
+  "popup_chip_browser_engine": {
+    "message": "Browser-Engine",
+    "description": "Header chip while transcribing"
+  },
+  "popup_chip_native_engine": {
+    "message": "Native Engine",
+    "description": "Header chip while transcribing"
+  },
+  "popup_extra_heading": {
+    "message": "Zusätzliche Schaltflächen im Tab Transkribieren",
+    "description": "Settings card heading"
+  },
+  "popup_extra_lookahead": {
+    "message": "Lookahead / Lead-Tab neu synchronisieren (DRM-Seiten)",
+    "description": "Checkbox: show these buttons"
+  },
+  "popup_extra_cache_play": {
+    "message": "Gecachte Untertitel abspielen",
+    "description": "Checkbox: show this button"
+  },
+  "popup_stats_current_heading": {
+    "message": "Aktuelle Sitzung",
+    "description": "Stats tab heading"
+  },
+  "popup_stats_history_heading": {
+    "message": "Letzte Sitzungen",
+    "description": "Stats tab heading"
+  },
+  "popup_stats_none_running": {
+    "message": "Keine Transkription aktiv.",
+    "description": "Stats tab"
+  },
+  "popup_stats_no_history": {
+    "message": "Noch keine beendeten Sitzungen.",
+    "description": "Stats tab"
+  },
+  "popup_stats_speed_note": {
+    "message": "Geschwindigkeit = Audiolänge ÷ Transkriptionszeit (z. B. 100× = 10 s Audio in 0,1 s). Rot: unter 1,25× (kommt kaum hinterher, Untertitel können hinterherhinken). Gelb: unter 2× oder unter 30 % der üblichen Geschwindigkeit dieses Rechners für dieses Modell (aus den Sitzungen unten gelernt, nach 1 Minute Audio).",
+    "description": "Stats tab explanation"
+  },
+  "popup_mode_live": {
+    "message": "Live",
+    "description": "Capture mode name (stats)"
+  },
+  "popup_mode_buffer": {
+    "message": "Puffer",
+    "description": "Capture mode name (stats)"
+  },
+  "popup_mode_lookahead": {
+    "message": "Lookahead",
+    "description": "Capture mode name (stats)"
+  },
+  "popup_mode_cached": {
+    "message": "Cache",
+    "description": "Capture mode name (stats)"
+  },
+  "popup_stats_engine_browser": {
+    "message": "Browser",
+    "description": "Stats: engine that ran (lowercase)"
+  },
+  "popup_stats_engine_native": {
+    "message": "nativ",
+    "description": "Stats: engine that ran (lowercase)"
+  },
+  "popup_link_setup_native": {
+    "message": "Native Engine einrichten",
+    "description": "Link to the setup page"
+  },
+  "popup_stats_alert_browser": {
+    "message": "Die Transkription im Browser ist langsam ($1 Echtzeit). Die native Engine ist meist viel schneller.",
+    "description": "Stats warning. $1 = speed like 1.2×"
+  },
+  "popup_stats_alert_browser_usual": {
+    "message": "Die Transkription im Browser ist langsam ($1 Echtzeit). Die native Engine ist meist viel schneller; auf diesem Rechner lief sie mit $2.",
+    "description": "Stats warning. $1, $2 = speeds like 1.2×"
+  },
+  "popup_stats_alert_bad": {
+    "message": "Die Transkription ist langsam ($1 Echtzeit): Sie kommt kaum hinter dem Audio her, Untertitel können verspätet kommen oder fehlen. Probiere ein kleineres Modell oder schließe andere GPU-intensive Apps.",
+    "description": "Stats warning. $1 = speed"
+  },
+  "popup_stats_alert_slow": {
+    "message": "Die Transkription ist langsam ($1 Echtzeit): Untertitel können verspätet ankommen. Probiere ein kleineres Modell oder schließe andere GPU-intensive Apps.",
+    "description": "Stats warning. $1 = speed"
+  },
+  "popup_stats_alert_much_slower": {
+    "message": "Die Transkription ist auf diesem Rechner viel langsamer als sonst ($1, üblich $2). Vielleicht belegt etwas anderes die GPU.",
+    "description": "Stats warning. $1 = current speed, $2 = usual speed"
+  },
+  "popup_stats_browser_note": {
+    "message": "Läuft in der Browser-Engine — installiere die native Engine für schnellere Untertitel.",
+    "description": "Stats note, followed by a setup link"
+  },
+  "popup_stats_mode_model": {
+    "message": "Modus · Modell",
+    "description": "Stats table row"
+  },
+  "popup_stats_chunks_audio": {
+    "message": "Chunks · Audio",
+    "description": "Stats table row: audio pieces processed · total audio length"
+  },
+  "popup_stats_speed_recent_session": {
+    "message": "Geschwindigkeit: zuletzt · Sitzung",
+    "description": "Stats table row"
+  },
+  "popup_stats_usual": {
+    "message": "Üblich auf diesem Rechner",
+    "description": "Stats table row: typical speed"
+  },
+  "popup_stats_not_enough_history": {
+    "message": "noch zu wenig Verlauf",
+    "description": "Stats table value"
+  },
+  "popup_stats_avg_max": {
+    "message": "Ø / max. pro Chunk",
+    "description": "Stats table row: average / maximum processing time per audio piece"
+  },
+  "popup_stats_chunks_under": {
+    "message": "Chunks unter 2× · 1,25×",
+    "description": "Stats table row: number of slow audio pieces"
+  },
+  "popup_stats_last_chunks": {
+    "message": "Letzte Chunks",
+    "description": "Stats table column"
+  },
+  "popup_stats_time": {
+    "message": "Zeit",
+    "description": "Stats table column: processing time"
+  },
+  "popup_stats_speed": {
+    "message": "Tempo",
+    "description": "Stats table column"
+  },
+  "popup_stats_when": {
+    "message": "Wann",
+    "description": "Stats table column: date"
+  },
+  "popup_stats_mode": {
+    "message": "Modus",
+    "description": "Stats table column"
+  },
+  "popup_stats_audio": {
+    "message": "Audio",
+    "description": "Stats table column: audio length"
+  },
+  "popup_stats_max": {
+    "message": "Max.",
+    "description": "Stats table column: slowest piece"
+  },
+  "popup_stats_slow": {
+    "message": "Langsam",
+    "description": "Stats table column: number of slow pieces"
+  },
+  "overlay_drag_move": {
+    "message": "Ziehen, um die Untertitel zu verschieben",
+    "description": "Tooltip of the small toolbar above the subtitles shown over the video"
+  },
+  "overlay_font_smaller": {
+    "message": "Untertitelschrift verkleinern",
+    "description": "Screen-reader label of the 'A-' button on the subtitle toolbar"
+  },
+  "overlay_font_larger": {
+    "message": "Untertitelschrift vergrößern",
+    "description": "Screen-reader label of the 'A+' button on the subtitle toolbar"
+  },
+  "overlay_stop": {
+    "message": "Live-Untertitel stoppen",
+    "description": "Screen-reader label of the '×' button on the subtitle toolbar"
+  },
+  "overlay_drag_resize": {
+    "message": "Ziehen, um die Untertitelgröße zu ändern (Doppelklick zum Zurücksetzen)",
+    "description": "Tooltip of the side and corner handles of the subtitle box"
+  },
+  "overlay_drag_lines": {
+    "message": "Ziehen, um mehr oder weniger Zeilen zu zeigen (Doppelklick zum Zurücksetzen)",
+    "description": "Tooltip of the top and bottom handles of the subtitle box"
+  },
+  "overlay_badge_preloaded": {
+    "message": "Vorgeladen",
+    "description": "Badge on the subtitle toolbar after 'SubDat ·': subtitles come from audio loaded ahead"
+  },
+  "overlay_badge_lookahead": {
+    "message": "Studio-Lookahead",
+    "description": "Badge on the subtitle toolbar: a muted second tab transcribes ahead of playback (feature name)"
+  },
+  "overlay_badge_cached": {
+    "message": "Cache",
+    "description": "Badge on the subtitle toolbar: subtitles are replayed from the saved cache"
+  },
+  "overlay_connecting": {
+    "message": "Verbinde mit lokalem Cohere-ASR-Server...",
+    "description": "Shown in the subtitle box while connecting to the local speech-recognition server. Keep 'Cohere ASR'."
+  },
+  "overlay_preloading": {
+    "message": "Lade Audiosegmente vor...",
+    "description": "Shown in the subtitle box while audio ahead of playback is being loaded"
+  },
+  "overlay_listening": {
+    "message": "Höre auf das Tab-Audio...",
+    "description": "Shown in the subtitle box before the first subtitle arrives"
+  },
+  "overlay_lookahead_buffering": {
+    "message": "Studio-Lookahead puffert ($1 / $2 s)...",
+    "description": "Shown in the subtitle box while the lookahead tab gets ahead. $1 = seconds buffered so far, $2 = seconds needed"
+  },
+  "overlay_lead_title": {
+    "message": "Dies ist ein Service-Tab für SubDat",
+    "description": "Big title covering the muted helper tab that transcribes ahead of the user's main tab"
+  },
+  "overlay_lead_subtitle": {
+    "message": "Transkribiert das Audio mit $1× Tempo voraus für deinen Haupt-Tab. Lass diesen Tab offen — hier ist der Ton stumm.",
+    "description": "Text under the helper-tab title. $1 = playback speed, e.g. 3 (followed by ×)"
+  },
+  "overlay_lead_waiting": {
+    "message": "Warte auf Video...",
+    "description": "Helper-tab status before a video is found"
+  },
+  "overlay_lead_paused_full": {
+    "message": "Pausiert (Puffer voll) · $1",
+    "description": "Helper-tab status: paused because enough is transcribed ahead. $1 = playback position, e.g. 12:34"
+  },
+  "overlay_lead_paused": {
+    "message": "Pausiert · $1",
+    "description": "Helper-tab status: video paused. $1 = position and progress, e.g. '12:34 / 1:30:00 (14%)'"
+  },
+  "overlay_lead_active": {
+    "message": "Aktiv · $1× · $2",
+    "description": "Helper-tab status while transcribing. $1 = playback speed (e.g. 3.0), $2 = position and progress, e.g. '12:34 / 1:30:00 (14%)'"
+  },
+  "overlay_lead_fallback": {
+    "message": "Ausweichtempo · $1× · $2",
+    "description": "Helper-tab status while transcribing at a reduced fallback speed. $1 = playback speed, $2 = position and progress"
+  },
+  "card_aria": {
+    "message": "Wortsuche: $1",
+    "description": "Screen-reader label of the word card (dictionary popup over the video). $1 = the clicked word"
+  },
+  "card_close": {
+    "message": "Schließen",
+    "description": "Screen-reader label of the word card's close (✕) button"
+  },
+  "card_looking_up": {
+    "message": "Schlage nach…",
+    "description": "Word card: dictionary lookup in progress"
+  },
+  "card_lookup_failed": {
+    "message": "Nachschlagen fehlgeschlagen",
+    "description": "Word card: dictionary lookup failed"
+  },
+  "card_no_entry": {
+    "message": "Kein Eintrag gefunden",
+    "description": "Word card: the dictionary has no entry for the word"
+  },
+  "card_saved_before": {
+    "message": "Schon gespeichert",
+    "description": "Word card: this word is already in the user's saved words. Followed by ' · <film title> · <N times>'"
+  },
+  "card_saved_times_one": {
+    "message": "$1 Mal",
+    "description": "Word card: how many times the word was saved. $1 = the count (1)"
+  },
+  "card_saved_times_other": {
+    "message": "$1 Mal",
+    "description": "Word card: how many times the word was saved. $1 = the count"
+  },
+  "card_part_of": {
+    "message": "Teil von: $1 ($2)",
+    "description": "Word card: the clicked word belongs to a multi-word unit. $1 = that unit's headword (e.g. 'anrufen'), $2 = its kind (e.g. 'separable verb')"
+  },
+  "card_unit_separable": {
+    "message": "trennbares Verb",
+    "description": "Kind of multi-word unit, lowercase, shown in brackets after 'Part of: anrufen' (German separable verb)"
+  },
+  "card_unit_phrasal": {
+    "message": "Phrasal Verb",
+    "description": "Kind of multi-word unit, lowercase (English phrasal verb like 'give up')"
+  },
+  "card_unit_pronominal": {
+    "message": "Pronominalverb",
+    "description": "Kind of multi-word unit, lowercase (reflexive/pronominal verb like Italian 'farcela')"
+  },
+  "card_also": {
+    "message": "Auch:",
+    "description": "Word card: followed by buttons with other headwords the word could belong to"
+  },
+  "card_fits_line": {
+    "message": "✓ passt zu dieser Zeile",
+    "description": "Word card: marks the dictionary entry that matches the word in this subtitle line. Keep the ✓"
+  },
+  "card_definition": {
+    "message": "Definition ($1)",
+    "description": "Word card: heading over the dictionary definitions. $1 = language code of the definitions, e.g. 'de'"
+  },
+  "card_fallback_english": {
+    "message": "Übersetzungen auf Englisch (keine Daten für $1)",
+    "description": "Word card note: the dictionary has no translations into the user's language, so English ones are shown. $1 = that language's name, e.g. 'Italian'"
+  },
+  "card_explain_ai": {
+    "message": "Mit KI erklären",
+    "description": "Word card button: ask the AI to explain the word in this context"
+  },
+  "card_save": {
+    "message": "Speichern",
+    "description": "Word card button: save the word to the user's word list"
+  },
+  "card_add_example": {
+    "message": "Dieses Beispiel hinzufügen",
+    "description": "Word card button when the word is already saved: add this subtitle line as another example"
+  },
+  "card_saving": {
+    "message": "Speichere…",
+    "description": "Word card save button while saving"
+  },
+  "card_saved": {
+    "message": "Gespeichert ✓",
+    "description": "Word card save button after saving. Keep the ✓"
+  },
+  "card_save_failed": {
+    "message": "Speichern fehlgeschlagen, erneut versuchen",
+    "description": "Word card save button after a failed save (clicking retries)"
+  },
+  "card_choosing_meaning": {
+    "message": "Wähle Bedeutung…",
+    "description": "Word card: the AI is picking which dictionary meaning fits the line"
+  },
+  "card_choosing_meaning_note": {
+    "message": "Wähle Bedeutung… ($1)",
+    "description": "Same as 'Choosing meaning…' with a progress note. $1 = note, e.g. model download progress"
+  },
+  "card_choosing_word": {
+    "message": "Wähle Wort…",
+    "description": "Word card: the AI is picking which headword (e.g. 'rufen' or 'anrufen') the clicked word belongs to"
+  },
+  "card_choosing_word_note": {
+    "message": "Wähle Wort… ($1)",
+    "description": "Same as 'Choosing word…' with a progress note. $1 = note, e.g. model download progress"
+  },
+  "card_ai": {
+    "message": "KI",
+    "description": "Word card: label of the AI section, joined with ' · ' to the other labels (e.g. 'AI · may be wrong')"
+  },
+  "card_ai_saved_notes": {
+    "message": "gespeicherte Notizen",
+    "description": "Word card AI label part, lowercase: these AI notes were saved earlier for another line"
+  },
+  "card_ai_may_be_wrong": {
+    "message": "kann falsch sein",
+    "description": "Word card AI label part, lowercase: warning that AI output can be wrong"
+  },
+  "card_ai_experimental": {
+    "message": "experimentell",
+    "description": "Word card AI label part, lowercase: the on-device model doesn't officially support this language"
+  },
+  "card_ai_thinking": {
+    "message": "Denke nach…",
+    "description": "Word card: the AI is generating its explanation"
+  },
+  "card_ai_unavailable": {
+    "message": "KI nicht verfügbar",
+    "description": "Word card: the AI model could not answer"
+  },
+  "card_ai_better_wording": {
+    "message": "Bessere Formulierung",
+    "description": "Word card AI heading: corrected version of a garbled subtitle line"
+  },
+  "card_ai_meaning_common": {
+    "message": "$1 (gebräuchlich)",
+    "description": "Word card AI: the meaning of the word here, with how usual it is. $1 = the meaning (a translation)"
+  },
+  "card_ai_meaning_less_common": {
+    "message": "$1 (weniger gebräuchlich)",
+    "description": "Word card AI: the meaning of the word here, with how usual it is. $1 = the meaning (a translation)"
+  },
+  "card_ai_meaning_rare": {
+    "message": "$1 (selten)",
+    "description": "Word card AI: the meaning of the word here, with how usual it is. $1 = the meaning (a translation)"
+  },
+  "card_ai_meaning_usage": {
+    "message": "$1 (Gebrauch: $2)",
+    "description": "Word card AI fallback for an unexpected frequency value. $1 = the meaning, $2 = the frequency word as the AI gave it"
+  },
+  "card_ai_other_meanings": {
+    "message": "Weitere Bedeutungen",
+    "description": "Word card AI heading: other meanings of the word"
+  },
+  "card_ai_examples": {
+    "message": "Beispiele",
+    "description": "Word card AI heading: example sentences"
+  },
+  "card_ai_common_meaning": {
+    "message": "Übliche Bedeutung",
+    "description": "Word card AI heading: examples of the word's common meaning (when the meaning here is unusual)"
+  },
+  "card_ai_related": {
+    "message": "Verwandtes",
+    "description": "Word card AI heading: related expressions"
+  },
+  "card_ai_pitfalls": {
+    "message": "Stolperfallen",
+    "description": "Word card AI heading: common mistakes, false friends"
+  },
+  "words_title": {
+    "message": "Wörter",
+    "description": "Words page (saved words, opened from the popup's Words bar): page title, brand line ('SubDat · Words') and the sidebar group of word lists"
+  },
+  "words_filters_label": {
+    "message": "Filter",
+    "description": "Words page (saved words, opened from the popup's Words bar): accessible name of the sidebar"
+  },
+  "words_search_placeholder": {
+    "message": "Wörter, Übersetzungen, Titel suchen…",
+    "description": "Words page (saved words, opened from the popup's Words bar): search box placeholder"
+  },
+  "words_search_label": {
+    "message": "Suchen",
+    "description": "Words page (saved words, opened from the popup's Words bar): accessible name of the search box"
+  },
+  "words_empty": {
+    "message": "Noch keine Wörter gespeichert. Doppelklicke beim Schauen auf ein Untertitelwort und drücke Speichern.",
+    "description": "Words page (saved words, opened from the popup's Words bar): shown when nothing is saved"
+  },
+  "words_ai_btn": {
+    "message": "KI-Notizen hinzufügen ($1)",
+    "description": "Words page (saved words, opened from the popup's Words bar): button; $1 = number of words still missing AI notes"
+  },
+  "words_stop": {
+    "message": "Stopp",
+    "description": "Words page (saved words, opened from the popup's Words bar): button that stops adding AI notes"
+  },
+  "words_only_new": {
+    "message": "Nur nicht exportierte",
+    "description": "Words page (saved words, opened from the popup's Words bar): export bar checkbox: export only words not exported before"
+  },
+  "words_export_ai": {
+    "message": "Fehlende KI-Notizen zuerst hinzufügen",
+    "description": "Words page (saved words, opened from the popup's Words bar): export bar checkbox"
+  },
+  "words_export_md": {
+    "message": "Markdown",
+    "description": "Words page (saved words, opened from the popup's Words bar): export button (file format)"
+  },
+  "words_export_anki": {
+    "message": "Anki (TSV)",
+    "description": "Words page (saved words, opened from the popup's Words bar): export button (Anki flashcard file, tab-separated)"
+  },
+  "words_export_scope": {
+    "message": "$1 exportieren",
+    "description": "Words page (saved words, opened from the popup's Words bar): export bar; $1 = what is exported, e.g. '12 words in 3 titles' (shown bold)"
+  },
+  "words_unknown_title": {
+    "message": "Unbekannter Titel",
+    "description": "Words page (saved words, opened from the popup's Words bar): name of a video whose title is unknown"
+  },
+  "words_n_videos_one": {
+    "message": "$1 Video",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of videos in a collection; $1 = number (singular)"
+  },
+  "words_n_videos_other": {
+    "message": "$1 Videos",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of videos in a collection; $1 = number (plural)"
+  },
+  "words_n_words_one": {
+    "message": "$1 Wort",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of saved words; $1 = number (singular)"
+  },
+  "words_n_words_other": {
+    "message": "$1 Wörter",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of saved words; $1 = number (plural)"
+  },
+  "words_n_titles_one": {
+    "message": "$1 Titel",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of titles (videos); $1 = number (singular)"
+  },
+  "words_n_titles_other": {
+    "message": "$1 Titel",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of titles (videos); $1 = number (plural)"
+  },
+  "words_n_not_exported_one": {
+    "message": "$1 nicht exportiert",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of saved words not exported yet; $1 = number (singular)"
+  },
+  "words_n_not_exported_other": {
+    "message": "$1 nicht exportiert",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of saved words not exported yet; $1 = number (plural)"
+  },
+  "words_n_frames_picked_one": {
+    "message": "$1 Bild beim Schauen zufällig gewählt",
+    "description": "Words page (saved words, opened from the popup's Words bar): under the image choices of a new title; $1 = number of video frames (singular)"
+  },
+  "words_n_frames_picked_other": {
+    "message": "$1 Bilder beim Schauen zufällig gewählt",
+    "description": "Words page (saved words, opened from the popup's Words bar): under the image choices of a new title; $1 = number of video frames (plural)"
+  },
+  "words_exported_n_one": {
+    "message": "$1 Wort exportiert.",
+    "description": "Words page (saved words, opened from the popup's Words bar): after an export; $1 = number (singular)"
+  },
+  "words_exported_n_other": {
+    "message": "$1 Wörter exportiert.",
+    "description": "Words page (saved words, opened from the popup's Words bar): after an export; $1 = number (plural)"
+  },
+  "words_new": {
+    "message": "neu",
+    "description": "Words page (saved words, opened from the popup's Words bar): tag on a title or word that is new / not exported (lowercase)"
+  },
+  "words_exported": {
+    "message": "exportiert",
+    "description": "Words page (saved words, opened from the popup's Words bar): status of a word already exported (lowercase)"
+  },
+  "words_no_match": {
+    "message": "Kein Wort passt zur Suche.",
+    "description": "Words page (saved words, opened from the popup's Words bar): empty word table while searching"
+  },
+  "words_none_here": {
+    "message": "Hier sind keine Wörter.",
+    "description": "Words page (saved words, opened from the popup's Words bar): empty word table"
+  },
+  "words_seen_times": {
+    "message": "$1× gesehen",
+    "description": "Words page (saved words, opened from the popup's Words bar): how many times a word was met; $1 = number"
+  },
+  "words_delete": {
+    "message": "Löschen",
+    "description": "Words page (saved words, opened from the popup's Words bar): tooltip of the delete button of a word"
+  },
+  "words_delete_word": {
+    "message": "$1 löschen",
+    "description": "Words page (saved words, opened from the popup's Words bar): accessible name of the delete button; $1 = the word"
+  },
+  "words_col_word": {
+    "message": "Wort",
+    "description": "Words page (saved words, opened from the popup's Words bar): table column header"
+  },
+  "words_col_meaning": {
+    "message": "Bedeutung",
+    "description": "Words page (saved words, opened from the popup's Words bar): table column header"
+  },
+  "words_col_context": {
+    "message": "Kontext",
+    "description": "Words page (saved words, opened from the popup's Words bar): table column header (the subtitle line)"
+  },
+  "words_col_time": {
+    "message": "Zeit",
+    "description": "Words page (saved words, opened from the popup's Words bar): table column header (time in the video)"
+  },
+  "words_choice_frame": {
+    "message": "Bild",
+    "description": "Words page (saved words, opened from the popup's Words bar): label under an image choice: a video frame (lowercase)"
+  },
+  "words_choice_page_image": {
+    "message": "Seitenbild",
+    "description": "Words page (saved words, opened from the popup's Words bar): label under an image choice: the web page's image (lowercase)"
+  },
+  "words_choice_generated": {
+    "message": "generiert",
+    "description": "Words page (saved words, opened from the popup's Words bar): label under an image choice: a generated poster (lowercase)"
+  },
+  "words_use_choice": {
+    "message": "$1 $2 verwenden",
+    "description": "Words page (saved words, opened from the popup's Words bar): accessible name of an image choice; $1 = its label (frame, page image, generated), $2 = its number"
+  },
+  "words_field_title": {
+    "message": "Titel",
+    "description": "Words page (saved words, opened from the popup's Words bar): label of the title field of a video"
+  },
+  "words_field_collection": {
+    "message": "Sammlung",
+    "description": "Words page (saved words, opened from the popup's Words bar): label of the collection field (a series or playlist a video belongs to)"
+  },
+  "words_field_collection_name": {
+    "message": "Name der Sammlung",
+    "description": "Words page (saved words, opened from the popup's Words bar): label of the collection name field"
+  },
+  "words_single_video_placeholder": {
+    "message": "— einzelnes Video —",
+    "description": "Words page (saved words, opened from the popup's Words bar): placeholder of an empty collection field"
+  },
+  "words_split_placeholder": {
+    "message": "leer: in einzelne Videos aufteilen",
+    "description": "Words page (saved words, opened from the popup's Words bar): placeholder of the collection name field"
+  },
+  "words_no_frame": {
+    "message": "Kein brauchbares Videobild (geschützter oder eingebetteter Player): das Seitenbild oder ein generiertes.",
+    "description": "Words page (saved words, opened from the popup's Words bar): under the image choices when no video frame could be captured"
+  },
+  "words_coll_guessed": {
+    "message": "Sammlung aus dem Titel erraten",
+    "description": "Words page (saved words, opened from the popup's Words bar): note under a new title"
+  },
+  "words_no_marker": {
+    "message": "keine Folgenangabe: ein einzelnes Video",
+    "description": "Words page (saved words, opened from the popup's Words bar): note under a new title"
+  },
+  "words_looks_good": {
+    "message": "Passt so",
+    "description": "Words page (saved words, opened from the popup's Words bar): button accepting a new title's image and collection"
+  },
+  "words_new_additions": {
+    "message": "Neu hinzugekommen ($1)",
+    "description": "Words page (saved words, opened from the popup's Words bar): heading of the strip of newly saved titles; $1 = number"
+  },
+  "words_review_hint": {
+    "message": "Beim Schauen automatisch sortiert: korrigiere, was nicht stimmt, oder ignoriere es einfach.",
+    "description": "Words page (saved words, opened from the popup's Words bar): hint next to 'New additions'"
+  },
+  "words_accept_all": {
+    "message": "Alle übernehmen",
+    "description": "Words page (saved words, opened from the popup's Words bar): button accepting all new titles"
+  },
+  "words_all_titles": {
+    "message": "Alle Titel",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry and heading: every title"
+  },
+  "words_collections": {
+    "message": "Sammlungen",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry and heading: series and playlists"
+  },
+  "words_videos": {
+    "message": "Videos",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry and heading: single videos"
+  },
+  "words_all_words": {
+    "message": "Alle Wörter",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry: every saved word"
+  },
+  "words_not_exported": {
+    "message": "Nicht exportiert",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry: words not exported yet"
+  },
+  "words_no_ai_notes": {
+    "message": "Ohne KI-Notizen",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry: words without AI notes"
+  },
+  "words_nothing_matches": {
+    "message": "Nichts passt zur Suche.",
+    "description": "Words page (saved words, opened from the popup's Words bar): empty library while searching"
+  },
+  "words_nothing_yet": {
+    "message": "Noch nichts hier.",
+    "description": "Words page (saved words, opened from the popup's Words bar): empty library"
+  },
+  "words_scope_library": {
+    "message": "$1 in $2",
+    "description": "Words page (saved words, opened from the popup's Words bar): what the export covers; $1 = 'N words', $2 = 'N titles'"
+  },
+  "words_scope_item": {
+    "message": "$1 aus $2",
+    "description": "Words page (saved words, opened from the popup's Words bar): what the export covers; $1 = 'N words', $2 = a video or collection name"
+  },
+  "words_collection": {
+    "message": "Sammlung",
+    "description": "Words page (saved words, opened from the popup's Words bar): heading of a collection's page"
+  },
+  "words_video": {
+    "message": "Video",
+    "description": "Words page (saved words, opened from the popup's Words bar): heading of a single video's page"
+  },
+  "words_library": {
+    "message": "Bibliothek",
+    "description": "Words page (saved words, opened from the popup's Words bar): breadcrumb link back to the library, and sidebar group"
+  },
+  "words_eprail_label": {
+    "message": "Videos in dieser Sammlung",
+    "description": "Words page (saved words, opened from the popup's Words bar): accessible name of the row of episodes"
+  },
+  "words_all": {
+    "message": "Alle",
+    "description": "Words page (saved words, opened from the popup's Words bar): first button of the episode row: all episodes"
+  },
+  "words_languages": {
+    "message": "Sprachen",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar group heading"
+  },
+  "words_all_languages": {
+    "message": "Alle Sprachen",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry and subtitle: words of every language"
+  },
+  "words_ai_unavailable": {
+    "message": "Die KI-Engine ist hier nicht verfügbar (Popup → Einstellungen → Wortsuche).",
+    "description": "Words page (saved words, opened from the popup's Words bar): AI notes cannot run"
+  },
+  "words_ai_word_failed": {
+    "message": "$1 fehlgeschlagen: $2",
+    "description": "Words page (saved words, opened from the popup's Words bar): AI notes for one word failed; $1 = the word, $2 = the reason"
+  },
+  "words_ai_no_answer": {
+    "message": "keine brauchbare Antwort",
+    "description": "Words page (saved words, opened from the popup's Words bar): reason an AI note failed (lowercase)"
+  },
+  "words_ai_failed_row": {
+    "message": "KI ist $1 Mal hintereinander fehlgeschlagen, gestoppt bei $2/$3. $4",
+    "description": "Words page (saved words, opened from the popup's Words bar): $1 = failures, $2 = words done, $3 = words in total, $4 = the last failure"
+  },
+  "words_stopped_at": {
+    "message": "Gestoppt bei $1/$2.",
+    "description": "Words page (saved words, opened from the popup's Words bar): AI notes stopped by the user; $1 = done, $2 = total"
+  },
+  "words_nothing_to_export": {
+    "message": "Nichts zu exportieren.",
+    "description": "Words page (saved words, opened from the popup's Words bar): export bar hint"
+  },
+  "export_saved_words": {
+    "message": "Gespeicherte Wörter",
+    "description": "Markdown export of saved words (a study card per word): file heading when the words come from several videos"
+  },
+  "export_saved_on": {
+    "message": "gespeichert am $1",
+    "description": "Markdown export of saved words (a study card per word): when the word was saved; $1 = date (YYYY-MM-DD)"
+  },
+  "export_from": {
+    "message": "von",
+    "description": "Markdown export of saved words (a study card per word): before the inflected forms the word was met in, e.g. 'from parlavo, parlo' (lowercase)"
+  },
+  "export_more_natural": {
+    "message": "Natürlicher",
+    "description": "Markdown export of saved words (a study card per word): label before a corrected subtitle line, used when no label in the film's language exists"
+  },
+  "export_usage": {
+    "message": "Gebrauch: $1",
+    "description": "Markdown export of saved words (a study card per word): after the meaning, in parentheses; $1 = how common the meaning is (common, less common, rare)"
+  },
+  "export_freq_common": {
+    "message": "häufig",
+    "description": "Markdown export of saved words (a study card per word): how usual a meaning is (lowercase)"
+  },
+  "export_freq_less_common": {
+    "message": "weniger häufig",
+    "description": "Markdown export of saved words (a study card per word): how usual a meaning is (lowercase)"
+  },
+  "export_freq_rare": {
+    "message": "selten",
+    "description": "Markdown export of saved words (a study card per word): how usual a meaning is (lowercase)"
+  },
+  "export_meaning_here": {
+    "message": "Bedeutung hier",
+    "description": "Markdown export of saved words (a study card per word): section heading: the meaning in this subtitle line"
+  },
+  "export_other_meanings": {
+    "message": "Weitere Bedeutungen",
+    "description": "Markdown export of saved words (a study card per word): section heading"
+  },
+  "export_examples": {
+    "message": "Beispiele",
+    "description": "Markdown export of saved words (a study card per word): section heading"
+  },
+  "export_watch_out": {
+    "message": "Achtung",
+    "description": "Markdown export of saved words (a study card per word): section heading: common mistakes and false friends"
+  },
+  "export_related": {
+    "message": "Verwandtes",
+    "description": "Markdown export of saved words (a study card per word): section heading: related expressions"
+  },
+  "export_also_seen": {
+    "message": "Auch gesehen",
+    "description": "Markdown export of saved words (a study card per word): section heading: other subtitle lines the word was met in"
+  },
+  "export_pos_noun": {
+    "message": "Substantiv",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_verb": {
+    "message": "Verb",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_adjective": {
+    "message": "Adjektiv",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_adverb": {
+    "message": "Adverb",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_interjection": {
+    "message": "Interjektion",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_preposition": {
+    "message": "Präposition",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_conjunction": {
+    "message": "Konjunktion",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_pronoun": {
+    "message": "Pronomen",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_determiner": {
+    "message": "Determinativ",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_numeral": {
+    "message": "Numerale",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_proper_noun": {
+    "message": "Eigenname",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_abbreviation": {
+    "message": "Abkürzung",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_prepositional_phrase": {
+    "message": "Präpositionalphrase",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_separable_verb": {
+    "message": "trennbares Verb",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_phrasal_verb": {
+    "message": "Phrasal Verb",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "export_pos_pronominal_verb": {
+    "message": "Pronominalverb",
+    "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
+  },
+  "welcome_page_title": {
+    "message": "Willkommen bei SubDat",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): page title and main heading"
+  },
+  "welcome_tagline": {
+    "message": "Live-Untertitel für jedes Video. Wähle, wie die Transkription läuft.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): under the heading"
+  },
+  "welcome_browser_h": {
+    "message": "Im Browser nutzen",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): card heading: the in-browser speech model"
+  },
+  "welcome_browser_text": {
+    "message": "Keine Installation. Läuft auf deiner GPU (WebGPU), einmaliger Download von $1. Langsamer als die native Engine; Sprecherfarben noch nicht verfügbar.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the model's download size, e.g. '1.2 GB'"
+  },
+  "welcome_browser_text_nosize": {
+    "message": "Keine Installation. Läuft auf deiner GPU (WebGPU), einmaliger Download des Modells. Langsamer als die native Engine; Sprecherfarben noch nicht verfügbar.",
+    "description": "Welcome / setup page: the same sentence when the download size is unknown"
+  },
+  "welcome_gpu_warn": {
+    "message": "WebGPU ist in diesem Browser nicht verfügbar: Das Modell läuft auf der CPU und ist deutlich langsamer.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): warning"
+  },
+  "welcome_download": {
+    "message": "Modell herunterladen",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): button"
+  },
+  "welcome_retry": {
+    "message": "Download wiederholen",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): button after a failed download"
+  },
+  "welcome_ready": {
+    "message": "Bereit",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): badge: the model is downloaded"
+  },
+  "welcome_remove": {
+    "message": "Entfernen",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): link button deleting the downloaded model"
+  },
+  "welcome_download_failed": {
+    "message": "Download fehlgeschlagen.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): error"
+  },
+  "welcome_native_h": {
+    "message": "Die schnelle native Engine installieren",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): card heading"
+  },
+  "welcome_step_clone": {
+    "message": "Klone das SubDat-Repository.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 1"
+  },
+  "welcome_step_run": {
+    "message": "Führe $1 aus",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 2; $1 = a shell command, kept as is"
+  },
+  "welcome_step_load": {
+    "message": "Lade den Ordner $1 entpackt (schon erledigt, wenn du das hier siehst).",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 3; $1 = the folder name 'extension/', kept as is"
+  },
+  "welcome_requirements": {
+    "message": "Benötigt macOS 26+ mit Xcode 26+ auf Apple Silicon oder Linux / WSL2 mit C-Toolchain (CUDA oder ROCm optional), git und python3.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): requirements of the native engine"
+  },
+  "welcome_check_again": {
+    "message": "Erneut prüfen",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): button: check whether the native server runs"
+  },
+  "welcome_checking": {
+    "message": "Prüfe...",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): badge while checking the native server"
+  },
+  "welcome_connected": {
+    "message": "Verbunden",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): badge: native server running"
+  },
+  "welcome_not_running": {
+    "message": "Läuft nicht",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): badge: native server not running"
+  },
+  "welcome_engine_h": {
+    "message": "Engine",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): card heading and label of the engine menu"
+  },
+  "welcome_engine_auto": {
+    "message": "Auto",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): engine option"
+  },
+  "welcome_engine_native": {
+    "message": "Nativ",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): engine option: the local server"
+  },
+  "welcome_engine_browser": {
+    "message": "Browser",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): engine option: the in-browser model"
+  },
+  "welcome_engine_auto_desc": {
+    "message": "$1: nativ, wenn aktiv, sonst das Browser-Modell.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the option name 'Auto' (shown bold)"
+  },
+  "welcome_engine_native_desc": {
+    "message": "$1: nur der lokale Server (schnell, braucht die Installation oben).",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the option name 'Native' (shown bold)"
+  },
+  "welcome_engine_browser_desc": {
+    "message": "$1: nur das Modell im Browser (langsamer, keine Installation).",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the option name 'Browser' (shown bold)"
+  },
+  "err_native_host_exited": {
+    "message": "Native Host beendet",
+    "description": "Error: the native transcription server helper stopped right after launch"
+  },
+  "err_capture_busy": {
+    "message": "Aufnahmewechsel läuft bereits.",
+    "description": "Error banner: the user pressed start/stop while a previous start or stop was still running"
+  },
+  "err_offscreen_capture_failed": {
+    "message": "Offscreen-Audioaufnahme konnte nicht gestartet werden.",
+    "description": "Error banner: the hidden audio-capture page could not start recording the tab"
+  },
+  "err_offscreen_mse_failed": {
+    "message": "Offscreen-MSE-Vorladen konnte nicht gestartet werden.",
+    "description": "Error banner: the hidden page that transcribes the video's buffered audio ahead of time could not start"
+  },
+  "err_lookahead_no_url": {
+    "message": "Die Tab-URL für den Lookahead-Viewer-Tab konnte nicht ermittelt werden.",
+    "description": "Error banner. 'Lookahead' is the mode that opens a muted second tab ahead of playback"
+  },
+  "err_lookahead_viewer_closed": {
+    "message": "Der Lookahead-Viewer-Tab wurde geschlossen, bevor er fertig geladen war.",
+    "description": "Error banner (Lookahead mode: a muted second tab ahead of playback)"
+  },
+  "err_lookahead_cancelled": {
+    "message": "Der Lookahead-Start wurde abgebrochen.",
+    "description": "Error banner (Lookahead mode: a muted second tab ahead of playback)"
+  },
+  "err_lookahead_inactive": {
+    "message": "Der Lookahead-Modus ist derzeit nicht aktiv.",
+    "description": "Error banner when re-syncing without a running Lookahead session"
+  },
+  "err_resync_lead_closed": {
+    "message": "Der Lead-Tab wurde während der Neusynchronisierung geschlossen.",
+    "description": "Error banner. The 'lead tab' is the muted second tab that plays ahead"
+  },
+  "err_resync_session_ended": {
+    "message": "Die Lookahead-Sitzung endete während der Neusynchronisierung.",
+    "description": "Error banner (Lookahead mode)"
+  },
+  "err_cache_no_video": {
+    "message": "Kein Video für die Wiedergabe gecachter Untertitel erkannt.",
+    "description": "Error banner: 'Play cached subtitles' found no video on the page"
+  },
+  "err_cache_none": {
+    "message": "Keine gecachten Untertitel für dieses Video und diese Sprache gefunden.",
+    "description": "Error banner: nothing saved yet for this video"
+  },
+  "err_live_edge_no_buffer": {
+    "message": "Livestream: Am Live-Rand ist nichts vorgepuffert. Spul im Player 5–10 Min. zurück für die Puffer-Transkription oder nutze die Live-Transkription.",
+    "description": "Error banner. 'Buffer Transcribe' and 'Live Transcribe' are the names of the popup's buttons: use the same translation as those buttons"
+  },
+  "err_model_download_interrupted": {
+    "message": "Download unterbrochen; starte ihn erneut.",
+    "description": "Shown in the popup when the in-browser speech model download was cut off (browser restart, extension reload)"
+  },
+  "err_no_video_key": {
+    "message": "Für diesen Tab konnte kein Video-Schlüssel ermittelt werden.",
+    "description": "Error when importing an .srt subtitle file: the page's video could not be identified"
+  },
+  "err_srt_no_cues": {
+    "message": "Keine gültigen Untertitel in der .srt-Datei gefunden.",
+    "description": "Error when importing an .srt subtitle file that has no usable subtitles"
+  },
+  "err_native_not_used": {
+    "message": "Nativer Server nicht genutzt (Engine: Browser)",
+    "description": "Status: the native server is skipped because the engine setting is 'Browser only'"
+  },
+  "err_asr_backend": {
+    "message": "ASR-Backend-Fehler",
+    "description": "Generic error from the speech-recognition engine (ASR = automatic speech recognition)"
+  },
+  "err_no_engine": {
+    "message": "Keine Transkriptions-Engine: Installiere den nativen Server oder lade das Browser-Modell herunter.",
+    "description": "Error banner: neither the native server nor the in-browser model is available"
+  },
+  "err_invalid_server_url": {
+    "message": "Ungültige Server-URL: $1",
+    "description": "Error banner. $1 = the technical reason"
+  },
+  "err_server_unreachable": {
+    "message": "Der lokale ASR-Server unter $1 ist nicht erreichbar. Stelle sicher, dass start-server.sh läuft.",
+    "description": "Error banner. $1 = server address; keep 'start-server.sh' (a file name)"
+  },
+  "err_browser_model_load": {
+    "message": "Browser-Modell konnte nicht geladen werden: $1",
+    "description": "Error banner. $1 = the technical reason (English)"
+  },
+  "err_browser_asr_failed": {
+    "message": "Browser-ASR fehlgeschlagen: $1",
+    "description": "Error banner: the in-browser speech recognition failed. $1 = the technical reason (English)"
+  },
+  "err_ai_url_not_http": {
+    "message": "Keine http(s)-URL: $1",
+    "description": "AI settings error: the local AI server address must start with http:// or https://. $1 = what the user typed"
+  },
+  "err_ai_gemini_quota": {
+    "message": "Kontingent des kostenlosen Gemini-Tarifs erreicht (wird täglich zurückgesetzt).",
+    "description": "AI error from Google Gemini (product name)"
+  },
+  "err_ai_gemini_key": {
+    "message": "Gemini hat den API-Schlüssel abgelehnt ($1). Prüfe ihn in den Einstellungen.",
+    "description": "AI error. $1 = HTTP status code. 'Settings' is the popup's Settings tab"
+  },
+  "err_ai_ollama_origin": {
+    "message": "Ollama hat die Anfrage abgelehnt (403): Der Ursprung der Erweiterung wurde nicht entfernt. Lade die Erweiterung neu oder starte Ollama mit OLLAMA_ORIGINS=chrome-extension://*",
+    "description": "AI error for Ollama (product name). Keep OLLAMA_ORIGINS=chrome-extension://* unchanged"
+  },
+  "err_ai_local_http": {
+    "message": "Lokaler Server $1",
+    "description": "AI error prefix: the local AI server answered with HTTP status $1; the server's own message may follow after a colon"
+  },
+  "err_ai_gemini_timeout": {
+    "message": "Gemini hat nicht innerhalb von $1 s geantwortet.",
+    "description": "AI error. $1 = seconds"
+  },
+  "err_ai_local_timeout": {
+    "message": "Der lokale Server unter $1 hat nicht innerhalb von $2 s geantwortet.",
+    "description": "AI error. $1 = server address (host:port), $2 = seconds"
+  },
+  "err_ai_gemini_offline": {
+    "message": "Gemini nicht erreichbar (offline?).",
+    "description": "AI error: no network connection to Google Gemini"
+  },
+  "err_ai_local_unreachable": {
+    "message": "Der lokale Server unter $1 hat nicht geantwortet. Läuft er, stimmt die Adresse und ist der Zugriff erlaubt?",
+    "description": "AI error. $1 = server address (host:port)"
+  },
+  "err_ai_gemini_not_json": {
+    "message": "Gemini hat nicht mit JSON geantwortet.",
+    "description": "AI error: the reply was not in the expected format"
+  },
+  "err_ai_local_not_json": {
+    "message": "Das lokale Modell hat nicht mit JSON geantwortet.",
+    "description": "AI error: the local AI model's reply was not in the expected format"
+  },
+  "bg_ai_engine_builtin": {
+    "message": "Chrome integriert",
+    "description": "Name of the AI engine: Chrome's on-device model"
+  },
+  "bg_ai_engine_local": {
+    "message": "Lokal · $1",
+    "description": "Name of the AI engine: a local AI server. $1 = model name"
+  },
+  "bg_ai_engine_gemini": {
+    "message": "Gemini · $1",
+    "description": "Name of the AI engine: Google Gemini. $1 = model name"
+  },
+  "bg_ai_model_downloading": {
+    "message": "KI-Modell wird heruntergeladen…",
+    "description": "Word card status while Chrome downloads its AI model"
+  },
+  "bg_ai_model_loading": {
+    "message": "KI-Modell wird geladen…",
+    "description": "Word card status while the AI model loads"
+  },
+  "bg_bench_ok": {
+    "message": "OK",
+    "description": "AI speed test verdict: fast enough"
+  },
+  "bg_bench_slow": {
+    "message": "langsam",
+    "description": "AI speed test verdict (lowercase, after a colon)"
+  },
+  "bg_bench_unavailable": {
+    "message": "nicht verfügbar",
+    "description": "AI speed test verdict (lowercase, after a colon)"
+  },
+  "bg_bench_pick": {
+    "message": "Bedeutungswahl beim Schauen: $1",
+    "description": "AI speed test result line. $1 = OK / slow / unavailable"
+  },
+  "bg_bench_bg_notes": {
+    "message": "Hintergrundnotizen beim Schauen: $1",
+    "description": "AI speed test result line. $1 = OK / not measured… / not recommended…"
+  },
+  "bg_bench_not_measured": {
+    "message": "nicht gemessen (starte Untertitel in einem Video, um auch die Auswirkung auf die Transkription zu messen)",
+    "description": "AI speed test verdict (lowercase, after a colon)"
+  },
+  "bg_bench_not_recommended": {
+    "message": "nicht empfohlen (verlangsamt die Transkription um $1 %)",
+    "description": "AI speed test verdict (lowercase, after a colon). $1 = percentage"
+  },
+  "bg_bench_explain": {
+    "message": "Erklären auf Abruf: $1",
+    "description": "AI speed test result line. $1 = unavailable or a time like ~3 s"
+  },
+  "bg_bench_seconds": {
+    "message": "~$1 s",
+    "description": "Approximate time in seconds. $1 = number"
+  },
+  "bg_bench_loading": {
+    "message": "Lade das KI-Modell…",
+    "description": "AI speed test progress"
+  },
+  "bg_bench_progress_pick": {
+    "message": "Bedeutungswahl $1/$2…",
+    "description": "AI speed test progress. $1 = current step, $2 = total"
+  },
+  "bg_bench_progress_explain": {
+    "message": "Erklären $1/$2…",
+    "description": "AI speed test progress. $1 = current step, $2 = total"
+  },
+  "bg_bench_without_ai": {
+    "message": "Transkription ohne KI (20 s)…",
+    "description": "AI speed test progress: measuring transcription speed alone for 20 seconds"
+  },
+  "bg_bench_with_ai": {
+    "message": "Transkription mit laufender KI (20 s)…",
+    "description": "AI speed test progress: measuring transcription speed while the AI runs, for 20 seconds"
+  }
+}

@@ -1,7 +1,8 @@
 /**
  * SubDat subtitle overlay renderer (content script, isolated world).
  * Display only: draws whatever render model the engine (overlay.js) hands it,
- * and reports user actions back through onAction. Never calls chrome.* APIs.
+ * and reports user actions back through onAction. Never calls chrome.* APIs (its own text
+ * comes from i18n.js, injected before this file).
  *
  *   const renderer = globalThis.__subdatCreateRenderer({ onAction, mode: 'windowed' });
  *   renderer.render(model); renderer.destroy();
@@ -614,6 +615,7 @@
   // mode: 'windowed' (the engine's instance in the top frame) or 'fullscreen' (the
   // instance overlay-frame-host.js creates inside a fullscreen player frame). Informational.
   globalThis.__subdatCreateRenderer = function ({ onAction, mode }) {
+    const i18n = globalThis.__subdatI18n;
     let hostEl = null;
     let shadowRoot = null;
     let containerEl = null;
@@ -622,7 +624,8 @@
     let statusBadgeEl = null;
     let latencyEl = null;
     let cardEl = null;
-    let cardKey = ''; // JSON of the word card last drawn ('' = closed)
+    let cardKey = ''; // JSON of the word card last drawn, with the interface language ('' = closed)
+    let labelsLang = ''; // interface language of the toolbar and handle labels (data-i18n-*)
     let flashedFor = ''; // the card (word|time) whose AI-picked entry already had its move-to-top flash
     let model = { visible: false }; // last model rendered (a hidden one keeps the last settings)
     let position = null; // { x, y } once user drags; renderer-local, not persisted
@@ -1056,24 +1059,24 @@
           }
         </style>
         <div class="overlay is-hidden show-toolbar" part="overlay">
-          <div class="toolbar" part="toolbar" title="Drag to reposition subtitles">
+          <div class="toolbar" part="toolbar" data-i18n-title="overlay_drag_move">
             <span class="dot" aria-hidden="true"></span>
             <span class="status-text">SubDat</span>
             <span class="latency"></span>
-            <button type="button" class="tool-btn" data-action="smaller" aria-label="Decrease subtitle font size">A-</button>
-            <button type="button" class="tool-btn" data-action="larger" aria-label="Increase subtitle font size">A+</button>
-            <button type="button" class="tool-btn" data-action="stop" aria-label="Stop live subtitles">&times;</button>
+            <button type="button" class="tool-btn" data-action="smaller" data-i18n-aria-label="overlay_font_smaller">A-</button>
+            <button type="button" class="tool-btn" data-action="larger" data-i18n-aria-label="overlay_font_larger">A+</button>
+            <button type="button" class="tool-btn" data-action="stop" data-i18n-aria-label="overlay_stop">&times;</button>
           </div>
           <div class="caption-wrap">
             <div class="caption-box" part="captions"></div>
-            <div class="resize-handle" data-edge="left" title="Drag to resize subtitles (double-click to reset)"></div>
-            <div class="resize-handle" data-edge="right" title="Drag to resize subtitles (double-click to reset)"></div>
-            <div class="resize-handle" data-edge="top" title="Drag to show more or fewer lines (double-click to reset)"></div>
-            <div class="resize-handle" data-edge="bottom" title="Drag to show more or fewer lines (double-click to reset)"></div>
-            <div class="resize-handle corner" data-edge="top-left" title="Drag to resize subtitles (double-click to reset)"></div>
-            <div class="resize-handle corner" data-edge="top-right" title="Drag to resize subtitles (double-click to reset)"></div>
-            <div class="resize-handle corner" data-edge="bottom-left" title="Drag to resize subtitles (double-click to reset)"></div>
-            <div class="resize-handle corner" data-edge="bottom-right" title="Drag to resize subtitles (double-click to reset)"></div>
+            <div class="resize-handle" data-edge="left" data-i18n-title="overlay_drag_resize"></div>
+            <div class="resize-handle" data-edge="right" data-i18n-title="overlay_drag_resize"></div>
+            <div class="resize-handle" data-edge="top" data-i18n-title="overlay_drag_lines"></div>
+            <div class="resize-handle" data-edge="bottom" data-i18n-title="overlay_drag_lines"></div>
+            <div class="resize-handle corner" data-edge="top-left" data-i18n-title="overlay_drag_resize"></div>
+            <div class="resize-handle corner" data-edge="top-right" data-i18n-title="overlay_drag_resize"></div>
+            <div class="resize-handle corner" data-edge="bottom-left" data-i18n-title="overlay_drag_resize"></div>
+            <div class="resize-handle corner" data-edge="bottom-right" data-i18n-title="overlay_drag_resize"></div>
             <div class="word-card" role="dialog" tabindex="-1" hidden></div>
           </div>
           <div class="sr-only" aria-live="polite" aria-atomic="false"></div>
@@ -1090,6 +1093,7 @@
       latencyEl = shadowRoot.querySelector('.latency');
       cardEl = shadowRoot.querySelector('.word-card');
       cardKey = '';
+      labelsLang = '';
 
       wireToolbarEvents();
       wireWordLookup();
@@ -1327,7 +1331,7 @@
 
     // Draws model.wordCard; redrawn only when it changed. Data goes in via textContent only.
     function renderWordCard(card) {
-      const key = card ? JSON.stringify(card) : '';
+      const key = card ? JSON.stringify(card) + i18n.lang() : '';
       if (key === cardKey) return;
       const takeFocus = !cardKey || cardEl.contains(shadowRoot.activeElement);
       cardKey = key;
@@ -1335,32 +1339,32 @@
       cardEl.hidden = !card;
       if (!card) return;
 
-      cardEl.setAttribute('aria-label', `Word lookup: ${card.word}`);
+      cardEl.setAttribute('aria-label', i18n.t('card_aria', card.word));
       const head = addEl(cardEl, 'div', 'wc-head');
       addEl(head, 'span', 'wc-word', card.word);
       const closeBtn = addEl(head, 'button', 'tool-btn', '✕');
       closeBtn.type = 'button';
       closeBtn.dataset.action = 'close';
-      closeBtn.setAttribute('aria-label', 'Close');
+      closeBtn.setAttribute('aria-label', i18n.t('card_close'));
 
       const result = card.result;
       const entries = result?.entries || [];
       if (card.status === 'loading') {
-        addEl(cardEl, 'p', 'wc-muted', 'Looking up…');
+        addEl(cardEl, 'p', 'wc-muted', i18n.t('card_looking_up'));
       } else if (card.status === 'error') {
-        addEl(cardEl, 'p', 'wc-error', card.error || 'Lookup failed');
+        addEl(cardEl, 'p', 'wc-error', card.error || i18n.t('card_lookup_failed'));
       } else if (entries.length === 0) {
-        addEl(cardEl, 'p', 'wc-muted', 'No entry found');
+        addEl(cardEl, 'p', 'wc-muted', i18n.t('card_no_entry'));
       }
       if (card.saved) {
         const n = card.saved.times;
-        addEl(cardEl, 'p', 'wc-muted wc-small', ['Saved before', card.saved.film, `${n} time${n === 1 ? '' : 's'}`].filter(Boolean).join(' · '));
+        addEl(cardEl, 'p', 'wc-muted wc-small', [i18n.t('card_saved_before'), card.saved.film, i18n.tn('card_saved_times', n)].filter(Boolean).join(' · '));
       }
       if (card.picking) addEl(cardEl, 'p', 'wc-muted wc-small', card.picking);
       const unit = result?.unit;
-      if (unit?.kind && entries.length) addEl(cardEl, 'p', 'wc-muted wc-small', `Part of: ${unit.headword} (${UNIT_KINDS[unit.kind] || unit.kind})`);
+      if (unit?.kind && entries.length) addEl(cardEl, 'p', 'wc-muted wc-small', i18n.t('card_part_of', unit.headword, UNIT_KINDS[unit.kind] ? i18n.t(UNIT_KINDS[unit.kind]) : unit.kind));
       if (result?.alternatives?.length && entries.length) {
-        const also = addEl(cardEl, 'p', 'wc-muted wc-small', 'Also: ');
+        const also = addEl(cardEl, 'p', 'wc-muted wc-small', `${i18n.t('card_also')} `);
         for (const alt of result.alternatives) {
           const btn = addEl(also, 'button', 'tool-btn wc-alt', alt.headword);
           btn.type = 'button';
@@ -1377,7 +1381,7 @@
         const lemma = addEl(box, 'div');
         addEl(lemma, 'b', '', entry.lemma || card.word);
         if (entry.pos) addEl(lemma, 'span', 'wc-muted', ` ${entry.pos}`);
-        if (entry.fits) addEl(lemma, 'span', 'wc-fits', '✓ fits this line');
+        if (entry.fits) addEl(lemma, 'span', 'wc-fits', i18n.t('card_fits_line'));
         if (entry.formNote) addEl(box, 'div', 'wc-muted', entry.formNote);
         if (entry.translations?.length) {
           const list = addEl(box, 'ul', 'wc-tr');
@@ -1387,12 +1391,13 @@
           }
         }
         if (entry.definitions?.length) {
-          addEl(box, 'div', 'wc-label', `Definition (${result.lang || '?'})`);
+          addEl(box, 'div', 'wc-label', i18n.t('card_definition', result.lang || '?'));
           const list = addEl(box, 'ol', 'wc-defs');
           for (const d of entry.definitions) addEl(list, 'li', d.picked ? 'wc-picked' : '', d.text);
         }
       }
-      if (result?.fallbackNote) addEl(cardEl, 'p', 'wc-muted', result.fallbackNote);
+      // fallbackNote (dictionary.js) only flags it: the text is the interface language's.
+      if (result?.fallbackNote) addEl(cardEl, 'p', 'wc-muted', i18n.t('card_fallback_english', i18n.langName(result.target)));
 
       const aiEl = addEl(cardEl, 'section', 'word-ai');
       aiEl.hidden = !card.ai;
@@ -1400,14 +1405,13 @@
 
       const ready = card.status === 'ready';
       if (ready && card.canExplain && !card.ai) {
-        const explainBtn = addEl(cardEl, 'button', 'tool-btn wc-explain', 'Explain with AI');
+        const explainBtn = addEl(cardEl, 'button', 'tool-btn wc-explain', i18n.t('card_explain_ai'));
         explainBtn.type = 'button';
         explainBtn.dataset.action = 'explain';
       }
       if (ready) {
-        const saveBtn = addEl(cardEl, 'button', 'tool-btn wc-save', {
-          saving: 'Saving…', saved: 'Saved ✓', error: 'Save failed, retry'
-        }[card.saveState] || (card.saved ? 'Add this example' : 'Save'));
+        const saveKey = { saving: 'card_saving', saved: 'card_saved', error: 'card_save_failed' }[card.saveState];
+        const saveBtn = addEl(cardEl, 'button', 'tool-btn wc-save', i18n.t(saveKey || (card.saved ? 'card_add_example' : 'card_save')));
         saveBtn.type = 'button';
         saveBtn.dataset.action = 'save';
         saveBtn.disabled = card.saveState === 'saving' || card.saveState === 'saved';
@@ -1419,17 +1423,18 @@
       if (takeFocus) cardEl.focus({ preventScroll: true });
     }
 
-    const UNIT_KINDS = { separable: 'separable verb', phrasal: 'phrasal verb', pronominal: 'pronominal verb' };
+    const UNIT_KINDS = { separable: 'card_unit_separable', phrasal: 'card_unit_phrasal', pronominal: 'card_unit_pronominal' }; // message keys
 
     // "AI in context" section of the word card (on-device model, word-ai.js).
     function renderWordAi(section, ai) {
-      addEl(section, 'div', 'wc-label', `AI${ai.fromSaved ? ' · saved notes' : ''} · may be wrong${ai.experimental ? ' · experimental' : ''}`);
+      const label = [i18n.t('card_ai'), ai.fromSaved && i18n.t('card_ai_saved_notes'), i18n.t('card_ai_may_be_wrong'), ai.experimental && i18n.t('card_ai_experimental')];
+      addEl(section, 'div', 'wc-label', label.filter(Boolean).join(' · '));
       if (ai.status === 'loading') {
-        addEl(section, 'p', 'wc-muted', ai.note || 'Thinking…');
+        addEl(section, 'p', 'wc-muted', ai.note || i18n.t('card_ai_thinking'));
         return;
       }
       if (ai.status !== 'ready') {
-        addEl(section, 'p', 'wc-muted', 'AI unavailable');
+        addEl(section, 'p', 'wc-muted', i18n.t('card_ai_unavailable'));
         return;
       }
       const pair = (x, b) => (typeof x === 'string' ? x : [x?.text, x?.[b]].filter(Boolean).join(' — ')).replace(/\*\*/g, ''); // examples mark the word **bold**
@@ -1441,17 +1446,19 @@
       };
       if (!ai.fromSaved) { // saved notes were written for another line
         if (ai.lineTranslation) addEl(section, 'p', '', ai.lineTranslation);
-        list('Better wording', ai.lineVariations);
+        list(i18n.t('card_ai_better_wording'), ai.lineVariations);
       }
-      if (ai.meaning) addEl(section, 'p', '', `${ai.meaning}${ai.frequency ? ` (${ai.frequency} usage)` : ''}`);
+      if (ai.meaning) addEl(section, 'p', '', ai.frequency ? i18n.t(FREQUENCIES[ai.frequency] || 'card_ai_meaning_usage', ai.meaning, ai.frequency) : ai.meaning);
       if (ai.explanation) addEl(section, 'p', '', ai.explanation);
       if (ai.usageNote) addEl(section, 'p', 'wc-muted', ai.usageNote);
-      list('Other meanings', ai.otherMeanings?.map((m) => [m.translation, m.note, m.example].filter(Boolean).join(' — ')));
-      list('Examples', ai.examples, 'translation');
-      list('Common meaning', ai.commonExamples, 'translation');
-      list('Related', ai.related, 'gloss');
-      list('Pitfalls', ai.pitfalls);
+      list(i18n.t('card_ai_other_meanings'), ai.otherMeanings?.map((m) => [m.translation, m.note, m.example].filter(Boolean).join(' — ')));
+      list(i18n.t('card_ai_examples'), ai.examples, 'translation');
+      list(i18n.t('card_ai_common_meaning'), ai.commonExamples, 'translation');
+      list(i18n.t('card_ai_related'), ai.related, 'gloss');
+      list(i18n.t('card_ai_pitfalls'), ai.pitfalls);
     }
+    // ai.frequency (word-ai.js schema values) -> message key; another value shows as itself.
+    const FREQUENCIES = { common: 'card_ai_meaning_common', 'less common': 'card_ai_meaning_less_common', rare: 'card_ai_meaning_rare' };
 
     // A click outside the overlay closes the card, and is swallowed so it doesn't also
     // play/pause the player. (Inside a closed shadow root, window sees the host as target.)
@@ -1513,6 +1520,10 @@
         dot.classList.add('is-warn');
       }
 
+      if (labelsLang !== i18n.lang()) {
+        labelsLang = i18n.lang();
+        i18n.apply(shadowRoot); // toolbar and handle labels
+      }
       statusBadgeEl.textContent = model.statusLabel;
       latencyEl.textContent = model.latencyText;
       renderWordCard(model.wordCard || null);

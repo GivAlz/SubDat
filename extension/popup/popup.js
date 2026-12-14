@@ -72,6 +72,7 @@ const els = {
   wordAiGeminiModel: document.getElementById('word-ai-gemini-model'),
   wordAiTestStatus: document.getElementById('word-ai-test-status'),
   wordTargetSelect: document.getElementById('word-target-select'),
+  uiLangSelect: document.getElementById('ui-lang-select'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
   drmExportNote: document.getElementById('drm-export-note'),
@@ -205,6 +206,9 @@ function initTabs() {
 
 // Words page (words/words.html, a tab of its own): the popup shows a bar that opens it.
 const wordsEl = (id) => document.getElementById(id);
+// Injected into the watched tab, in this order (the service worker's lookahead injection has the same list).
+const OVERLAY_SCRIPTS = ['i18n.js', 'content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js'];
+const i18n = globalThis.__subdatI18n; // ../i18n.js: every visible string, from _locales/<lang>/messages.json
 const wordAi = globalThis.__subdatWordAi;
 
 async function renderWordsBar() {
@@ -218,11 +222,12 @@ async function renderWordsBar() {
   const toReview = ids.filter((id) => films[id] && !films[id].reviewed).length;
   const generic = genericPageImages(films);
   const isNew = words.filter((w) => !w.exported?.anki && !w.exported?.md).length;
-  wordsEl('words-bar-text').textContent = words.length
-    ? ` · ${words.length} saved${isNew ? ` · ${isNew} not exported` : ''}`
-    : ' · double-click a subtitle word to save it';
-  wordsEl('words-bar-review').textContent = toReview ? `${toReview} to review` : '';
-  wordsEl('words-bar-review').title = toReview ? 'New titles: check their image and collection' : '';
+  const counts = words.length
+    ? [i18n.tn('popup_words_saved', words.length), isNew ? i18n.tn('popup_words_not_exported', isNew) : '']
+    : [i18n.t('popup_words_hint')];
+  wordsEl('words-bar-text').textContent = counts.filter(Boolean).map((c) => ` · ${c}`).join('');
+  wordsEl('words-bar-review').textContent = toReview ? i18n.tn('popup_words_to_review', toReview) : '';
+  wordsEl('words-bar-review').title = toReview ? i18n.t('popup_words_review_title') : '';
   const stack = wordsEl('words-bar-stack');
   stack.textContent = '';
   for (const id of ids.slice(0, 3)) {
@@ -269,14 +274,14 @@ async function renderBenchmark() {
   if (!r) return;
   const sec = (ms) => (ms == null ? '—' : `${(ms / 1000).toFixed(1)} s`);
   const rows = [
-    ['Tested', `${new Date(r.at).toLocaleString()} (${r.lang} → ${r.target})`],
-    ['Engine', `${r.engine || 'Chrome built-in'} (${r.availability})`],
-    ['Model load', sec(r.loadMs)],
-    ['Meaning pick (median of 3)', sec(r.pickMs)],
-    ['Explain (median of 2)', sec(r.explainMs)],
-    ['Transcription speed', r.impact
-      ? `${r.impact.baseline.toFixed(1)}× → ${r.impact.during.toFixed(1)}× with AI (−${Math.round(r.impact.slowdownPct)}%)`
-      : 'not measured']
+    [i18n.t('popup_bench_tested'), `${new Date(r.at).toLocaleString(i18n.lang())} (${r.lang} → ${r.target})`],
+    [i18n.t('popup_bench_engine'), `${r.engine || i18n.t('popup_bench_engine_builtin')} (${r.availability})`],
+    [i18n.t('popup_bench_model_load'), sec(r.loadMs)],
+    [i18n.t('popup_bench_pick'), sec(r.pickMs)],
+    [i18n.t('popup_bench_explain'), sec(r.explainMs)],
+    [i18n.t('popup_bench_speed'), r.impact
+      ? i18n.t('popup_bench_speed_value', r.impact.baseline.toFixed(1), r.impact.during.toFixed(1), Math.round(r.impact.slowdownPct))
+      : i18n.t('popup_bench_not_measured')]
   ];
   const table = document.createElement('table');
   table.className = 'ai-bench-table';
@@ -286,7 +291,7 @@ async function renderBenchmark() {
     tr.insertCell().textContent = v;
   }
   out.append(table);
-  for (const line of [...(r.verdicts || []), r.error ? `Error: ${r.error}` : '']) {
+  for (const line of [...(r.verdicts || []), r.error ? i18n.t('popup_bench_error', r.error) : '']) {
     if (!line) continue;
     const p = document.createElement('p');
     p.className = 'field-hint';
@@ -311,7 +316,7 @@ async function runBenchmark() {
     },
     speedSamples: transcribing ? async () => (await chrome.storage.session.get('speedStats')).speedStats?.recent || [] : null
   });
-  progress.textContent = transcribing ? '' : 'Start subtitles on a video to also measure the effect on transcription.';
+  progress.textContent = transcribing ? '' : i18n.t('popup_bench_hint_start_video');
   await chrome.storage.local.set({ [BENCH_KEY]: r });
   btn.disabled = false;
   renderBenchmark();
@@ -347,7 +352,7 @@ async function ensureLocalAiAccess() {
 
 async function testAiEngine() {
   const status = els.wordAiTestStatus;
-  status.textContent = 'Testing…';
+  status.textContent = i18n.t('popup_ai_testing');
   if (currentState.settings?.wordAiEngine === 'local') await ensureLocalAiAccess();
   await wordAi.reload();
   const t0 = performance.now();
@@ -355,7 +360,7 @@ async function testAiEngine() {
     await wordAi.ping();
     status.textContent = `OK · ${wordAi.engine().label} · ${Math.round(performance.now() - t0)} ms`;
   } catch (err) {
-    status.textContent = err.message === 'unconfigured' ? 'Fill in the fields above first.' : `Failed: ${err.message}`;
+    status.textContent = err.message === 'unconfigured' ? i18n.t('popup_ai_fill_fields') : i18n.t('popup_ai_failed', err.message);
   }
 }
 
@@ -364,12 +369,12 @@ async function loadLocalModels() {
   await ensureLocalAiAccess();
   const res = await chrome.runtime.sendMessage({ type: 'LLM_MODELS' }).catch((e) => ({ error: e.message }));
   if (!res?.ok) {
-    status.textContent = `Failed: ${res?.error || 'no answer'}`;
+    status.textContent = i18n.t('popup_ai_failed', res?.error || i18n.t('popup_ai_no_answer'));
     return;
   }
   const list = wordsEl('word-ai-local-models');
   list.replaceChildren(...res.models.map((m) => Object.assign(document.createElement('option'), { value: m })));
-  status.textContent = res.models.length ? `${res.models.length} models: ${res.models.join(', ')}` : 'The server has no models.';
+  status.textContent = res.models.length ? i18n.tn('popup_ai_models', res.models.length, res.models.join(', ')) : i18n.t('popup_ai_no_models');
 }
 
 function wireAiEngine() {
@@ -471,11 +476,11 @@ function sessionLiveBehindSec(session) {
 function transcribedProgress(session) {
   const done = Number(session.transcribedSec) || 0;
   const behind = sessionLiveBehindSec(session);
-  if (behind !== null) return { pct: 0, label: `${formatBehind(behind)} behind live` };
+  if (behind !== null) return { pct: 0, label: i18n.t('popup_behind_live', formatBehind(behind)) };
   const total = Number(session.activeMediaDuration);
   if (session.liveDelayed) return { pct: 0, label: done > 0 ? formatClock(done) : '' };
   if (!(Number.isFinite(total) && total > 0)) return { pct: 0, label: done > 0 ? formatClock(done) : '' };
-  if (done >= total - 3) return { pct: 100, label: 'Done' };
+  if (done >= total - 3) return { pct: 100, label: i18n.t('popup_progress_done') };
   const pct = Math.min(99, Math.floor((done / total) * 100));
   return { pct, label: `${pct}%` };
 }
@@ -725,7 +730,7 @@ async function probeActiveTabCache() {
         await injectAudioLangProbe(tab.id);
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
+          files: OVERLAY_SCRIPTS
         });
         mediaInfo = await probeTabMediaInfo(tab.id);
       } catch {
@@ -868,27 +873,24 @@ function renderBackendMeta() {
 
   const backendName = data.backend || 'cohere';
   const models = getActiveModels();
-  const metaParts = [`Connected: ${backendName}`];
+  const metaParts = [i18n.t('popup_meta_connected', backendName)];
   if (data.diarization) {
-    metaParts.push(`diarization: ${data.diarization}`);
+    metaParts.push(i18n.t('popup_meta_diarization', data.diarization));
   } else {
     metaParts.push(data.model || 'Cohere Transcribe 2.0');
   }
   if (models) {
-    const twoBState = models['2bLoaded']
-      ? 'loaded'
-      : models['2bAvailable']
-        ? 'available'
-        : 'off';
-    metaParts.push(`2B: ${twoBState}`);
+    const twoBState = models['2bLoaded'] ? 'loaded' : models['2bAvailable'] ? 'available' : 'off';
+    metaParts.push(i18n.t(`popup_meta_2b_${twoBState}`));
   }
   els.backendMeta.textContent = metaParts.join(' · ');
 }
 
+// Message keys (_locales) of each quality mode's description.
 const QUALITY_MODE_DESCRIPTIONS = {
-  hybrid: 'Uses 2B for buffered & final subs; Nano for instant live preview.',
-  nano: 'Uses Nano everywhere — lowest GPU load and fastest response.',
-  '2b': 'Uses 2B for live words too (slower live updates; same as Balanced when buffering).'
+  hybrid: 'popup_quality_desc_hybrid',
+  nano: 'popup_quality_desc_nano',
+  '2b': 'popup_quality_desc_2b'
 };
 
 function syncQualityAvailability() {
@@ -913,15 +915,15 @@ function syncQualityAvailability() {
     if (!has2b) {
       effectiveMode = savedMode === 'hybrid' || savedMode === '2b' ? 'nano' : savedMode;
       const onBrowserEngine = currentState.serverStatus === 'browser' || currentState.session?.activeEngine === 'browser';
-      suffix = onBrowserEngine ? ' The browser engine runs Nano only.' : ' Run ./setup.sh --with-2b to enable 2B.';
+      suffix = i18n.t(onBrowserEngine ? 'popup_quality_browser_nano_only' : 'popup_quality_setup_2b');
     } else {
-      suffix = loaded2b ? ' (2B loaded on GPU)' : ' (2B loads on demand)';
+      suffix = i18n.t(loaded2b ? 'popup_quality_2b_loaded' : 'popup_quality_2b_on_demand');
     }
   }
 
   els.qualitySelect.value = effectiveMode;
-  const baseDesc = QUALITY_MODE_DESCRIPTIONS[effectiveMode] || QUALITY_MODE_DESCRIPTIONS.nano;
-  els.qualityHint.textContent = `${baseDesc}${suffix}`;
+  const baseDesc = i18n.t(QUALITY_MODE_DESCRIPTIONS[effectiveMode] || QUALITY_MODE_DESCRIPTIONS.nano);
+  els.qualityHint.textContent = suffix ? `${baseDesc} ${suffix}` : baseDesc;
 }
 
 // Browser engine (WebGPU) can take over when the native server is down.
@@ -933,7 +935,7 @@ async function browserEngineUsable() {
 async function checkServerHealth(serverUrl) {
   currentState.serverStatus = 'checking';
   els.offlineSetupLink.hidden = true;
-  els.serverPill.textContent = 'Checking...';
+  els.serverPill.textContent = i18n.t('popup_server_checking');
   els.serverPill.className = 'pill pill-checking';
 
   const controller = new AbortController();
@@ -957,9 +959,9 @@ async function checkServerHealth(serverUrl) {
     currentState.serverHealth = null;
     if (await browserEngineUsable()) {
       currentState.serverStatus = 'browser'; // not 'offline': Start stays allowed
-      els.serverPill.textContent = 'Browser engine (WebGPU)';
+      els.serverPill.textContent = i18n.t('popup_pill_browser_engine');
       els.serverPill.className = 'pill pill-warn';
-      els.backendMeta.textContent = 'Native server not running; using the in-browser model (slower).';
+      els.backendMeta.textContent = i18n.t('popup_meta_native_not_running');
       els.offlineSetupLink.hidden = false;
       syncQualityAvailability();
       renderSession();
@@ -967,9 +969,9 @@ async function checkServerHealth(serverUrl) {
     }
     currentState.serverStatus = 'offline';
     els.offlineSetupLink.hidden = false;
-    els.serverPill.textContent = 'Server offline';
+    els.serverPill.textContent = i18n.t('popup_pill_server_offline');
     els.serverPill.className = 'pill pill-error';
-    els.backendMeta.textContent = 'Run ./start-server.sh, or scripts/install-native-host.sh once to auto-start it';
+    els.backendMeta.textContent = i18n.t('popup_meta_offline_hint');
     syncQualityAvailability();
     renderSession();
     return false;
@@ -987,12 +989,12 @@ async function ensureServer(serverUrl) {
   const res = await chrome.runtime.sendMessage({ type: 'ENSURE_SERVER' }).catch((err) => ({ ok: false, error: err.message }));
   if (!res?.ok) {
     if (browserOk) return true; // silent: the browser engine can be used
-    els.backendMeta.textContent = `Auto-start unavailable (${res?.error || 'unknown error'}). Run scripts/install-native-host.sh once, or ./start-server.sh`;
+    els.backendMeta.textContent = i18n.t('popup_meta_autostart_unavailable', res?.error || i18n.t('popup_unknown_error'));
     return false;
   }
-  els.serverPill.textContent = 'Starting server...';
+  els.serverPill.textContent = i18n.t('popup_pill_starting_server');
   els.serverPill.className = 'pill pill-checking';
-  els.backendMeta.textContent = 'Loading model (log: $TMPDIR/subdat-server.log)';
+  els.backendMeta.textContent = i18n.t('popup_meta_loading_model');
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1000));
@@ -1057,36 +1059,37 @@ function renderSession() {
   els.toggleBtn.classList.toggle('is-stop', isCapturing);
   els.toggleBtn.classList.toggle('is-offline', showServerOff);
   if (session.captureState === 'starting') {
-    els.toggleBtn.textContent =
+    els.toggleBtn.textContent = i18n.t(
       session.captureMode === 'mse-preload'
-        ? 'Starting Buffer...'
+        ? 'popup_btn_starting_buffer'
         : session.captureMode === 'lookahead'
-          ? 'Starting Lookahead...'
-            : 'Starting...';
+          ? 'popup_btn_starting_lookahead'
+          : 'popup_btn_starting'
+    );
     els.toggleBtn.title = '';
   } else if (session.captureState === 'stopping') {
-    els.toggleBtn.textContent = 'Stopping...';
+    els.toggleBtn.textContent = i18n.t('popup_btn_stopping');
     els.toggleBtn.title = '';
   } else if (isCacheOnly) {
-    els.toggleBtn.textContent = 'Stop Cached Subtitles';
+    els.toggleBtn.textContent = i18n.t('popup_btn_stop_cached');
     els.toggleBtn.title = '';
   } else if (isMsePreload) {
-    els.toggleBtn.textContent = 'Stop Buffer Transcribe';
+    els.toggleBtn.textContent = i18n.t('popup_btn_stop_buffer');
     els.toggleBtn.title = '';
   } else if (isLookahead) {
-    els.toggleBtn.textContent = 'Stop Lookahead';
+    els.toggleBtn.textContent = i18n.t('popup_btn_stop_lookahead');
     els.toggleBtn.title = '';
   } else if (isCapturing) {
-    els.toggleBtn.textContent = 'Stop Live Transcribe';
+    els.toggleBtn.textContent = i18n.t('popup_btn_stop_live');
     els.toggleBtn.title = '';
   } else if (showServerOff) {
-    els.toggleBtn.textContent = 'Server off';
-    els.toggleBtn.title = 'Start the local ASR server (./start-server.sh) — click to re-check';
+    els.toggleBtn.textContent = i18n.t('popup_btn_server_off');
+    els.toggleBtn.title = i18n.t('popup_btn_server_off_title');
   } else if (showOfflinePlayPrimary) {
-    els.toggleBtn.textContent = 'Play Cached Subtitles';
+    els.toggleBtn.textContent = i18n.t('popup_btn_play_cached');
     els.toggleBtn.title = '';
   } else {
-    els.toggleBtn.textContent = canUseMseBuffer ? 'Buffer Transcribe' : 'Live Transcribe';
+    els.toggleBtn.textContent = i18n.t(canUseMseBuffer ? 'popup_btn_buffer_transcribe' : 'popup_btn_live_transcribe');
     els.toggleBtn.title = '';
   }
 
@@ -1096,11 +1099,11 @@ function renderSession() {
   els.enableBufferBtn.hidden = !(needsSiteBufferGrant || needsSiteBufferReload);
   els.enableBufferBtn.disabled = isBusy;
   if (needsSiteBufferGrant) {
-    els.enableBufferBtn.textContent = 'Enable Buffer for this site';
-    els.enableBufferBtn.title = 'Grant site access so SubDat can pre-load unencrypted audio in 1 tab';
+    els.enableBufferBtn.textContent = i18n.t('popup_btn_enable_buffer');
+    els.enableBufferBtn.title = i18n.t('popup_btn_enable_buffer_title');
   } else if (needsSiteBufferReload) {
-    els.enableBufferBtn.textContent = 'Reload tab for Buffer Transcribe';
-    els.enableBufferBtn.title = 'Reload this tab once so the single-tab audio buffer hook attaches before playback';
+    els.enableBufferBtn.textContent = i18n.t('popup_btn_reload_for_buffer');
+    els.enableBufferBtn.title = i18n.t('popup_btn_reload_for_buffer_title');
   } else {
     els.enableBufferBtn.title = '';
   }
@@ -1113,15 +1116,13 @@ function renderSession() {
   setVisible(els.cachePlayBtn, 'cachePlay', canPlayCachedOffline);
   els.cachePlayBtn.disabled = isBusy;
   if (canPlayCachedOffline) {
-    const cueLabel = probed.cachedCueCount === 1 ? 'cue' : 'cues';
-    const scopeLabel = probed.sessionOnly ? 'session' : 'offline';
-    els.cachePlayBtn.textContent = `Play Cached Subtitles (${probed.cachedCueCount} ${cueLabel} · ${scopeLabel})`;
+    els.cachePlayBtn.textContent = i18n.tn(probed.sessionOnly ? 'popup_btn_play_cached_session' : 'popup_btn_play_cached_offline', probed.cachedCueCount);
   }
 
   // Buffered modes show transcription progress in place of the tab-audio meter.
   const isBuffered = isMsePreload || isLookahead;
   els.liveMeterRow.hidden = !isCapturing || isCacheOnly;
-  els.meterLabel.textContent = isBuffered ? 'Transcribed' : 'Tab audio';
+  els.meterLabel.textContent = i18n.t(isBuffered ? 'popup_meter_transcribed' : 'popup_meter_tab_audio');
   if (isBuffered) {
     const progress = transcribedProgress(session);
     els.meterFill.style.inlineSize = `${progress.pct}%`;
@@ -1154,23 +1155,23 @@ function renderSession() {
       ? (session.detectedAudioLabel || '')
       : (probed.audioLanguageLabel || '');
     const langDisplay = lang === 'auto' && detectedLang
-      ? `auto → ${detectedLang}`
+      ? i18n.t('popup_lang_auto_detected', detectedLang)
       : lang;
-    const storageLabel = drmContext ? 'session only' : 'cached';
-    const label = `${displayMediaKey} · ${langDisplay} · ${displayCueCount} ${storageLabel}`;
+    const countLabel = i18n.tn(drmContext ? 'popup_cache_count_session' : 'popup_cache_count_cached', displayCueCount);
+    const label = `${displayMediaKey} · ${langDisplay} · ${countLabel}`;
     const titleLabel = lang === 'auto' && detectedLang && detectedLabel && detectedLabel.toLowerCase() !== detectedLang
       ? `${label} (${detectedLabel})`
       : label;
     els.mediaCacheInfo.textContent = label;
     els.mediaCacheInfo.title = titleLabel;
     els.cachedReplayPill.hidden = !(isCapturing && session.usingCache);
-    els.cachedReplayPill.textContent = isCacheOnly
-      ? (drmContext ? 'Session replay' : 'Offline SRT')
+    els.cachedReplayPill.textContent = i18n.t(isCacheOnly
+      ? (drmContext ? 'popup_pill_session_replay' : 'popup_pill_offline_srt')
       : isMsePreload
-          ? 'Pre-loaded'
-          : isLookahead
-            ? 'Studio Lookahead'
-            : 'Cached replay';
+        ? 'popup_pill_preloaded'
+        : isLookahead
+          ? 'popup_pill_studio_lookahead'
+          : 'popup_pill_cached_replay');
   } else {
     els.mediaCacheInfo.textContent = '';
     els.mediaCacheInfo.title = '';
@@ -1191,19 +1192,17 @@ function renderSession() {
   els.clearCacheBtn.disabled = !canClearCache;
 
   if (isCapturing) {
-    const tabLabel = session.activeTabTitle ? ` "${session.activeTabTitle}"` : ' active tab';
+    // The page title, else its site: a quoted name reads right in every language's sentence.
+    const tabLabel = `"${session.activeTabTitle || URL.parse(session.activeTabUrl || '')?.hostname || ''}"`;
     if (isCacheOnly) {
-      els.statusBanner.textContent = drmContext
-        ? `Playing buffered subtitles (session only) for${tabLabel}`
-        : `Playing cached subtitles (offline) for${tabLabel}`;
+      els.statusBanner.textContent = i18n.t(drmContext ? 'popup_status_playing_buffered' : 'popup_status_playing_cached', tabLabel);
     } else if (isMsePreload) {
       if (session.wsState === 'reconnecting') {
-        els.statusBanner.textContent = 'Reconnecting to local ASR server...';
+        els.statusBanner.textContent = i18n.t('popup_status_reconnecting');
       } else if (session.wsState === 'connecting') {
-        els.statusBanner.textContent = `Connecting pre-loader for${tabLabel}...`;
+        els.statusBanner.textContent = i18n.t('popup_status_connecting_preloader', tabLabel);
       } else if (sessionLiveBehindSec(session) !== null && sessionLiveBehindSec(session) < 15) {
-        els.statusBanner.textContent =
-          'At the live edge: subtitles may lag. Go back in the player, or stop and use Live Transcribe.';
+        els.statusBanner.textContent = i18n.t('popup_status_live_edge');
       } else {
         els.statusBanner.textContent = shortTitle(session.activeTabTitle);
       }
@@ -1213,24 +1212,23 @@ function renderSession() {
         Number.isFinite(session.leadTime) && Number.isFinite(session.viewerTime)
           ? Math.max(0, Math.floor(session.leadTime - session.viewerTime))
           : 0;
-      const speedLabel =
-        Number.isFinite(session.leadCaptureSpeed) && session.leadCaptureSpeed > 1.05
-          ? ` at ${Number(session.leadCaptureSpeed).toFixed(1)}×`
-          : '';
+      const fast = Number.isFinite(session.leadCaptureSpeed) && session.leadCaptureSpeed > 1.05;
       if (session.wsState === 'reconnecting') {
-        els.statusBanner.textContent = 'Reconnecting to local ASR server...';
+        els.statusBanner.textContent = i18n.t('popup_status_reconnecting');
       } else if (session.lookaheadBuffering) {
-        els.statusBanner.textContent =
-          `Buffering studio lookahead${speedLabel} (${Math.min(delaySec, cushion)} / ${delaySec} s)...`;
+        els.statusBanner.textContent = i18n.t(
+          fast ? 'popup_status_buffering_lookahead_speed' : 'popup_status_buffering_lookahead',
+          Math.min(delaySec, cushion), delaySec, Number(session.leadCaptureSpeed).toFixed(1)
+        );
       } else {
         els.statusBanner.textContent = shortTitle(session.activeTabTitle);
       }
     } else if (session.wsState === 'connected') {
-      els.statusBanner.textContent = `Subtitling${tabLabel}`;
+      els.statusBanner.textContent = i18n.t('popup_status_subtitling', tabLabel);
     } else if (session.wsState === 'reconnecting') {
-      els.statusBanner.textContent = 'Reconnecting to local ASR server...';
+      els.statusBanner.textContent = i18n.t('popup_status_reconnecting');
     } else {
-      els.statusBanner.textContent = `Connecting for${tabLabel}...`;
+      els.statusBanner.textContent = i18n.t('popup_status_connecting', tabLabel);
     }
   } else if (
     !isBusy &&
@@ -1242,13 +1240,11 @@ function renderSession() {
     !probed.videoStarted &&
     !isYoutubeUrl(probed.url)
   ) {
-    els.statusBanner.textContent = 'Start the video to enable Buffer Transcribe';
+    els.statusBanner.textContent = i18n.t('popup_status_start_video');
   } else if (!isBusy && !drmContext && isDelayedLive(probed)) {
-    els.statusBanner.textContent =
-      `Delayed live: ${formatBehind(probed.liveBehindSec)} behind live; transcribes ahead of you and keeps running.`;
+    els.statusBanner.textContent = i18n.t('popup_status_delayed_live', formatBehind(probed.liveBehindSec));
   } else if (!isBusy && !drmContext && probed.isLive) {
-    els.statusBanner.textContent =
-      'Live stream. Tip: go back 5–10 min in the player to use Buffer Transcribe (more accurate subtitles; it keeps up as the stream continues).';
+    els.statusBanner.textContent = i18n.t('popup_status_live_tip');
   } else {
     els.statusBanner.textContent = '';
   }
@@ -1305,8 +1301,8 @@ function renderTranscript() {
     const empty = document.createElement('p');
     empty.className = 'transcript-empty';
     empty.textContent = displayCueCount > 0
-      ? `${displayCueCount} buffered subtitle ${displayCueCount === 1 ? 'cue' : 'cues'} active for playback. Transcript view and export are disabled on DRM-protected sites (encrypted in RAM; cleared 5 min after tab close).`
-      : 'Transcript view and export are disabled on DRM-protected sites. Subtitles are buffered encrypted in RAM and cleared 5 min after closing the tab.';
+      ? i18n.tn('popup_drm_cues_active', displayCueCount)
+      : i18n.t('popup_drm_transcript_disabled');
     els.transcriptBox.appendChild(empty);
     return;
   }
@@ -1319,7 +1315,7 @@ function renderTranscript() {
   if (items.length === 0 && !livePartial) {
     const empty = document.createElement('p');
     empty.className = 'transcript-empty';
-    empty.textContent = 'Subtitles from the current session will appear here.';
+    empty.textContent = i18n.t('popup_transcript_empty');
     els.transcriptBox.appendChild(empty);
     return;
   }
@@ -1443,6 +1439,7 @@ function applySettingsToForm(settings) {
   els.wordAiBackgroundToggle.checked = settings.wordAiBackgroundNotes === true;
   els.wordAiBackgroundToggle.disabled = !els.wordAiToggle.checked;
   els.wordTargetSelect.value = settings.wordTargetLang || 'en';
+  els.uiLangSelect.value = settings.uiLang || 'auto';
   els.wordAiEngineSelect.value = settings.wordAiEngine || 'builtin';
   els.wordAiLocalApi.value = settings.wordAiLocalApi || 'ollama';
   els.wordAiLocalUrl.value = settings.wordAiLocalUrl || LOCAL_AI_URLS.ollama;
@@ -1467,7 +1464,7 @@ async function renderEngineChip() {
   const { activeEngine } = await chrome.storage.session.get('activeEngine');
   const capturing = currentState.session?.captureState === 'capturing';
   els.engineChip.hidden = !(capturing && activeEngine);
-  els.engineChip.textContent = activeEngine === 'browser' ? 'Browser engine' : 'Native engine';
+  els.engineChip.textContent = i18n.t(activeEngine === 'browser' ? 'popup_chip_browser_engine' : 'popup_chip_native_engine');
 }
 
 async function saveSetting(patch) {
@@ -1505,7 +1502,7 @@ async function handleToggleCapture() {
     const ok = await ensureServer(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
     if (!ok) {
       els.errorBanner.hidden = false;
-      els.errorBanner.textContent = 'Server is off — see the server status below';
+      els.errorBanner.textContent = i18n.t('popup_err_server_off');
       els.toggleBtn.disabled = false;
       return;
     }
@@ -1517,15 +1514,15 @@ async function handleToggleCapture() {
 
   els.errorBanner.hidden = true;
   els.toggleBtn.disabled = true;
-  els.toggleBtn.textContent = useMseBuffer ? 'Starting Buffer...' : 'Starting...';
+  els.toggleBtn.textContent = i18n.t(useMseBuffer ? 'popup_btn_starting_buffer' : 'popup_btn_starting');
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) {
-      throw new Error('No active browser tab found.');
+      throw new Error(i18n.t('popup_err_no_tab'));
     }
     if (isInternalPageUrl(tab.url)) {
-      throw new Error('Cannot capture browser internal pages. Open a normal web page with audio.');
+      throw new Error(i18n.t('popup_err_internal_page'));
     }
 
     if (useMseBuffer) {
@@ -1535,7 +1532,7 @@ async function handleToggleCapture() {
           await injectAudioLangProbe(tab.id);
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
-            files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
+            files: OVERLAY_SCRIPTS
           });
           mediaInfo = await probeTabMediaInfo(tab.id);
         } catch {
@@ -1565,7 +1562,7 @@ async function handleToggleCapture() {
         ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {})
       });
       if (!resp?.ok) {
-        throw new Error(resp?.error || 'Failed to start buffer transcribe.');
+        throw new Error(resp?.error || i18n.t('popup_err_start_buffer'));
       }
       return;
     }
@@ -1577,7 +1574,7 @@ async function handleToggleCapture() {
     await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
+      files: OVERLAY_SCRIPTS
     });
 
     const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
@@ -1602,7 +1599,7 @@ async function handleToggleCapture() {
     });
 
     if (!resp?.ok) {
-      throw new Error(resp?.error || 'Failed to start subtitle capture.');
+      throw new Error(resp?.error || i18n.t('popup_err_start_capture'));
     }
   } catch (err) {
     els.errorBanner.hidden = false;
@@ -1620,8 +1617,7 @@ async function handleStartLookahead() {
       const granted = await chrome.permissions.request({ origins: [probedOrigin] });
       if (!granted) {
         els.errorBanner.hidden = false;
-        els.errorBanner.textContent =
-          `Site permission for ${probedOrigin} is required to run Lookahead mode on this website.`;
+        els.errorBanner.textContent = i18n.t('popup_err_lookahead_permission', probedOrigin);
         return;
       }
       currentState.probedTab.hasHostPermission = true;
@@ -1635,26 +1631,26 @@ async function handleStartLookahead() {
   els.errorBanner.hidden = true;
   els.lookaheadBtn.disabled = true;
   els.toggleBtn.disabled = true;
-  els.toggleBtn.textContent = 'Starting Lookahead...';
+  els.toggleBtn.textContent = i18n.t('popup_btn_starting_lookahead');
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) {
-      throw new Error('No active browser tab found.');
+      throw new Error(i18n.t('popup_err_no_tab'));
     }
     if (isInternalPageUrl(tab.url)) {
-      throw new Error('Cannot capture browser internal pages. Open a normal web page with audio.');
+      throw new Error(i18n.t('popup_err_internal_page'));
     }
 
     const originPattern = getOriginPattern(tab.url);
     if (!originPattern) {
-      throw new Error('Lookahead mode requires a standard http(s) web page.');
+      throw new Error(i18n.t('popup_err_lookahead_http'));
     }
     const hasPerm = await chrome.permissions.contains({ origins: [originPattern] });
     if (!hasPerm) {
       currentState.probedTab.originPattern = originPattern;
       currentState.probedTab.hasHostPermission = false;
-      throw new Error(`Click Lookahead again to grant site access for ${originPattern}.`);
+      throw new Error(i18n.t('popup_err_lookahead_grant', originPattern));
     }
 
     let mediaInfo = await probeTabMediaInfo(tab.id);
@@ -1663,7 +1659,7 @@ async function handleStartLookahead() {
         await injectAudioLangProbe(tab.id);
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
+          files: OVERLAY_SCRIPTS
         });
         mediaInfo = await probeTabMediaInfo(tab.id);
       } catch {
@@ -1717,7 +1713,7 @@ async function handleStartLookahead() {
     });
 
     if (!resp?.ok) {
-      throw new Error(resp?.error || 'Failed to start Lookahead mode.');
+      throw new Error(resp?.error || i18n.t('popup_err_start_lookahead'));
     }
   } catch (err) {
     els.errorBanner.hidden = false;
@@ -1739,8 +1735,7 @@ async function handleEnableSiteBuffer() {
       const granted = await chrome.permissions.request({ origins });
       if (!granted) {
         els.errorBanner.hidden = false;
-        els.errorBanner.textContent =
-          `Site permission for ${origins.join(', ')} is required to enable Buffer Transcribe on this website.`;
+        els.errorBanner.textContent = i18n.t('popup_err_buffer_permission', origins.join(', '));
         return;
       }
       currentState.probedTab.hasHostPermission = true;
@@ -1756,7 +1751,7 @@ async function handleEnableSiteBuffer() {
   if (probed?.tabId != null && (justGranted || !probed?.mseHookInstalled)) {
     els.errorBanner.hidden = true;
     els.enableBufferBtn.disabled = true;
-    els.statusBanner.textContent = 'Reloading tab to enable Buffer Transcribe...';
+    els.statusBanner.textContent = i18n.t('popup_status_reloading_for_buffer');
     try {
       await chrome.tabs.reload(probed.tabId);
       setTimeout(async () => {
@@ -1775,12 +1770,12 @@ async function handleResyncLeadTab() {
   els.errorBanner.hidden = true;
   els.resyncLeadBtn.disabled = true;
   const prevLabel = els.resyncLeadBtn.textContent;
-  els.resyncLeadBtn.textContent = 'Re-syncing lead tab...';
+  els.resyncLeadBtn.textContent = i18n.t('popup_btn_resyncing');
 
   try {
     const resp = await chrome.runtime.sendMessage({ type: 'RESYNC_LEAD_TAB' });
     if (!resp?.ok) {
-      throw new Error(resp?.error || 'Failed to re-sync lead tab.');
+      throw new Error(resp?.error || i18n.t('popup_err_resync'));
     }
   } catch (err) {
     els.errorBanner.hidden = false;
@@ -1795,21 +1790,21 @@ async function handleStartCacheOnly() {
   els.errorBanner.hidden = true;
   els.cachePlayBtn.disabled = true;
   els.toggleBtn.disabled = true;
-  els.cachePlayBtn.textContent = 'Starting offline playback...';
+  els.cachePlayBtn.textContent = i18n.t('popup_btn_starting_offline');
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) {
-      throw new Error('No active browser tab found.');
+      throw new Error(i18n.t('popup_err_no_tab'));
     }
     if (isInternalPageUrl(tab.url)) {
-      throw new Error('Cannot play subtitles on browser internal pages. Open a web page with video.');
+      throw new Error(i18n.t('popup_err_internal_page_play'));
     }
 
     await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
+      files: OVERLAY_SCRIPTS
     });
 
     const language = currentState.settings?.language || 'auto';
@@ -1840,7 +1835,7 @@ async function handleStartCacheOnly() {
     }
 
     if (!mediaKey) {
-      throw new Error('Could not identify a video on the active tab.');
+      throw new Error(i18n.t('popup_err_no_video'));
     }
 
     const resp = await chrome.runtime.sendMessage({
@@ -1854,7 +1849,7 @@ async function handleStartCacheOnly() {
     });
 
     if (!resp?.ok) {
-      throw new Error(resp?.error || 'Failed to start cached subtitle playback.');
+      throw new Error(resp?.error || i18n.t('popup_err_start_cached'));
     }
   } catch (err) {
     els.errorBanner.hidden = false;
@@ -1874,7 +1869,7 @@ async function handleImportSrt(file) {
     const srtText = await file.text();
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || isInternalPageUrl(tab.url)) {
-      throw new Error('Open a web page with a video before importing an .srt file.');
+      throw new Error(i18n.t('popup_err_import_no_page'));
     }
 
     const mediaInfo = await probeTabMediaInfo(tab.id);
@@ -1885,7 +1880,7 @@ async function handleImportSrt(file) {
       deriveMediaKeyFromUrl(tab.url);
 
     if (!mediaKey) {
-      throw new Error('Could not determine a video key for the active tab.');
+      throw new Error(i18n.t('popup_err_no_video_key'));
     }
 
     const language = currentState.settings?.language || 'auto';
@@ -1912,14 +1907,14 @@ async function handleImportSrt(file) {
     });
 
     if (!resp?.ok) {
-      throw new Error(resp?.error || 'Failed to import .srt file.');
+      throw new Error(resp?.error || i18n.t('popup_err_import'));
     }
 
     await refreshState();
     await probeActiveTabCache();
 
     const prevLabel = els.importSrtBtn.textContent;
-    els.importSrtBtn.textContent = `Imported (${resp.cueCount})`;
+    els.importSrtBtn.textContent = i18n.t('popup_btn_imported', resp.cueCount);
     setTimeout(() => {
       els.importSrtBtn.textContent = prevLabel;
     }, 1600);
@@ -2376,6 +2371,9 @@ function wireEvents() {
   els.wordTargetSelect.addEventListener('change', () => {
     saveSetting({ wordTargetLang: els.wordTargetSelect.value });
   });
+  els.uiLangSelect.addEventListener('change', () => {
+    saveSetting({ uiLang: els.uiLangSelect.value });
+  });
 
   els.serverUrl.addEventListener('change', async () => {
     const url = els.serverUrl.value.trim() || 'http://127.0.0.1:8765';
@@ -2395,7 +2393,7 @@ function wireEvents() {
     try {
       await navigator.clipboard.writeText(text);
       const prev = els.copyBtn.textContent;
-      els.copyBtn.textContent = 'Copied!';
+      els.copyBtn.textContent = i18n.t('popup_btn_copied');
       setTimeout(() => {
         els.copyBtn.textContent = prev;
       }, 1200);
@@ -2469,10 +2467,10 @@ function wireEvents() {
   let clearAllArmed = null;
   els.clearAllCacheBtn.addEventListener('click', async () => {
     if (!clearAllArmed) {
-      els.clearAllCacheBtn.textContent = 'Click again to delete every film\'s subtitles';
+      els.clearAllCacheBtn.textContent = i18n.t('popup_btn_clear_all_confirm');
       clearAllArmed = setTimeout(() => {
         clearAllArmed = null;
-        els.clearAllCacheBtn.textContent = 'Clear all cached subtitles';
+        els.clearAllCacheBtn.textContent = i18n.t('popup_btn_clear_all_cache');
       }, 4000);
       return;
     }
@@ -2480,9 +2478,9 @@ function wireEvents() {
     clearAllArmed = null;
     els.clearAllCacheBtn.disabled = true;
     await clearCache(true);
-    els.clearAllCacheBtn.textContent = 'All cached subtitles cleared';
+    els.clearAllCacheBtn.textContent = i18n.t('popup_btn_clear_all_done');
     setTimeout(() => {
-      els.clearAllCacheBtn.textContent = 'Clear all cached subtitles';
+      els.clearAllCacheBtn.textContent = i18n.t('popup_btn_clear_all_cache');
       els.clearAllCacheBtn.disabled = false;
     }, 2000);
   });
@@ -2521,7 +2519,8 @@ function wireEvents() {
 }
 
 // --- Stats tab: transcription speed (see recordSpeedSample in the service worker) ---
-const MODE_LABELS = { live: 'Live', 'mse-preload': 'Buffer', lookahead: 'Lookahead', 'cache-only': 'Cached' };
+// Message keys (_locales) of each capture mode's name.
+const MODE_LABELS = { live: 'popup_mode_live', 'mse-preload': 'popup_mode_buffer', lookahead: 'popup_mode_lookahead', 'cache-only': 'popup_mode_cached' };
 const VERY_SLOW_SPEED = 1.25; // red: barely keeping up with the audio
 const SLOW_SPEED = 2; // yellow: little headroom
 const MUCH_SLOWER_RATIO = 0.3; // yellow: under 30% of this machine's usual speed
@@ -2533,7 +2532,7 @@ const speedText = (speed) => (speed == null ? '–' : `${speed < 10 ? speed.toFi
 // Usual speeds are keyed by engine + model: browser and native never mix. Old history has no engine (= native).
 const usualKey = (engine, model) => `${engine === 'browser' ? 'browser' : 'native'}|${model}`;
 const engineOf = (s) => (s?.engine === 'browser' ? 'browser' : 'native');
-const modeModelLabel = (s) => `${MODE_LABELS[s.mode] || s.mode} · ${Object.keys(s.models || {}).join(', ')} · ${engineOf(s)}`;
+const modeModelLabel = (s) => `${MODE_LABELS[s.mode] ? i18n.t(MODE_LABELS[s.mode]) : s.mode} · ${Object.keys(s.models || {}).join(', ')} · ${i18n.t(`popup_stats_engine_${engineOf(s)}`)}`;
 
 // Usual speed per engine+model on this machine, from finished sessions.
 function usualSpeeds(history) {
@@ -2590,24 +2589,26 @@ function statsTable(headers, rows) {
 
 const statsNote = (text, className = 'server-meta') => Object.assign(document.createElement('p'), { className, textContent: text });
 
-const welcomeLink = () => Object.assign(document.createElement('a'), { href: '../welcome/welcome.html', target: '_blank', className: 'setup-link', textContent: 'Set up the native engine' });
+const welcomeLink = () => Object.assign(document.createElement('a'), { href: '../welcome/welcome.html', target: '_blank', className: 'setup-link', textContent: i18n.t('popup_link_setup_native') });
 
 function speedAlert(recentSpeed, usual, engine = 'native', nativeUsual = null) {
   const level = speedLevel(recentSpeed, usual);
   if (!level) return null;
   let text;
   if (engine === 'browser' && recentSpeed < SLOW_SPEED) {
-    text = `Transcription in the browser is slow (${speedText(recentSpeed)} real time). The native engine is usually much faster${nativeUsual ? `; on this machine it ran at ${speedText(nativeUsual)}` : ''}.`;
+    text = nativeUsual
+      ? i18n.t('popup_stats_alert_browser_usual', speedText(recentSpeed), speedText(nativeUsual))
+      : i18n.t('popup_stats_alert_browser', speedText(recentSpeed));
     const p = statsNote(`${text} `, `stats-alert stats-alert-${level}`);
     p.append(welcomeLink());
     return p;
   }
   if (level === 'bad') {
-    text = `Transcription is slow (${speedText(recentSpeed)} real time): it is barely keeping up with the audio, so subtitles may lag behind or be skipped. Try a smaller model or close other GPU-heavy apps.`;
+    text = i18n.t('popup_stats_alert_bad', speedText(recentSpeed));
   } else if (recentSpeed < SLOW_SPEED) {
-    text = `Transcription is slow (${speedText(recentSpeed)} real time): subtitles may arrive late. Try a smaller model or close other GPU-heavy apps.`;
+    text = i18n.t('popup_stats_alert_slow', speedText(recentSpeed));
   } else {
-    text = `Transcription is much slower than usual on this machine (${speedText(recentSpeed)}, usually ${speedText(usual)}). Something else may be using the GPU.`;
+    text = i18n.t('popup_stats_alert_much_slower', speedText(recentSpeed), speedText(usual));
   }
   return statsNote(text, `stats-alert stats-alert-${level}`);
 }
@@ -2621,7 +2622,7 @@ async function renderStats() {
 
   const currentEl = document.getElementById('stats-current');
   if (!cur?.chunks) {
-    currentEl.replaceChildren(statsNote('No transcription running.'));
+    currentEl.replaceChildren(statsNote(i18n.t('popup_stats_none_running')));
   } else {
     const model = mainModel(cur.models);
     const engine = engineOf(cur);
@@ -2630,14 +2631,14 @@ async function renderStats() {
     const recentSpeed = speedOf(recent.reduce((t, c) => t + c.audioSec, 0), recent.reduce((t, c) => t + c.ms, 0));
     const sessionSpeed = speedOf(cur.audioSec, cur.wallMs);
     const summary = statsTable(null, [
-      ['Mode · model', modeModelLabel(cur)],
-      ['Chunks · audio', `${cur.chunks} · ${formatClock(cur.audioSec)}`],
-      ['Speed: recent · session', { text: `${speedText(recentSpeed)} · ${speedText(sessionSpeed)}`, level: speedLevel(Math.min(recentSpeed, sessionSpeed), usual[key]) }],
-      ['Usual on this machine', usual[key] ? speedText(usual[key]) : 'not enough history yet'],
-      ['Avg / max per chunk', `${Math.round(cur.wallMs / cur.chunks)} / ${Math.round(cur.maxMs)} ms`],
-      ['Chunks under 2× · 1.25×', { text: `${cur.slowChunks} · ${cur.verySlowChunks}`, level: cur.verySlowChunks ? 'bad' : cur.slowChunks ? 'warn' : null }]
+      [i18n.t('popup_stats_mode_model'), modeModelLabel(cur)],
+      [i18n.t('popup_stats_chunks_audio'), `${cur.chunks} · ${formatClock(cur.audioSec)}`],
+      [i18n.t('popup_stats_speed_recent_session'), { text: `${speedText(recentSpeed)} · ${speedText(sessionSpeed)}`, level: speedLevel(Math.min(recentSpeed, sessionSpeed), usual[key]) }],
+      [i18n.t('popup_stats_usual'), usual[key] ? speedText(usual[key]) : i18n.t('popup_stats_not_enough_history')],
+      [i18n.t('popup_stats_avg_max'), `${Math.round(cur.wallMs / cur.chunks)} / ${Math.round(cur.maxMs)} ms`],
+      [i18n.t('popup_stats_chunks_under'), { text: `${cur.slowChunks} · ${cur.verySlowChunks}`, level: cur.verySlowChunks ? 'bad' : cur.slowChunks ? 'warn' : null }]
     ]);
-    const last = statsTable(['Last chunks', 'Time', 'Speed'], [...recent].reverse().slice(0, 8).map((c) => {
+    const last = statsTable([i18n.t('popup_stats_last_chunks'), i18n.t('popup_stats_time'), i18n.t('popup_stats_speed')], [...recent].reverse().slice(0, 8).map((c) => {
       const speed = speedOf(c.audioSec, c.ms);
       // Per chunk only the absolute limits: short chunks carry a fixed cost, so they always
       // look slower than the usual (whole-session) speed.
@@ -2645,7 +2646,7 @@ async function renderStats() {
     }));
     let browserNote = null;
     if (engine === 'browser') {
-      browserNote = statsNote('Running in the browser engine — install the native engine for faster subtitles. ');
+      browserNote = statsNote(`${i18n.t('popup_stats_browser_note')} `);
       browserNote.append(welcomeLink());
     }
     currentEl.replaceChildren(...[speedAlert(recentSpeed, usual[key], engine, usual[usualKey('native', model)]), browserNote, summary, last].filter(Boolean));
@@ -2653,12 +2654,12 @@ async function renderStats() {
 
   const historyEl = document.getElementById('stats-history');
   if (history.length === 0) {
-    historyEl.replaceChildren(statsNote('No finished sessions yet.'));
+    historyEl.replaceChildren(statsNote(i18n.t('popup_stats_no_history')));
   } else {
-    historyEl.replaceChildren(statsTable(['When', 'Mode', 'Audio', 'Speed', 'Max', 'Slow'], [...history].reverse().map((h) => {
+    historyEl.replaceChildren(statsTable(['popup_stats_when', 'popup_stats_mode', 'popup_stats_audio', 'popup_stats_speed', 'popup_stats_max', 'popup_stats_slow'].map((k) => i18n.t(k)), [...history].reverse().map((h) => {
       const speed = speedOf(h.audioSec, h.wallMs);
       return [
-        new Date(h.startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+        new Date(h.startedAt).toLocaleString(i18n.lang(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
         modeModelLabel(h),
         formatClock(h.audioSec),
         { text: speedText(speed), level: speedLevel(speed, usual[usualKey(h.engine, mainModel(h.models))]) },
@@ -2670,6 +2671,18 @@ async function renderStats() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  await i18n.ready;
+  i18n.apply();
+  document.title = i18n.t('appName');
+  i18n.onChange(() => {
+    i18n.apply();
+    document.title = i18n.t('appName');
+    renderStats();
+    renderWordsBar();
+    renderBenchmark();
+    refreshState();
+    checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+  });
   renderStats();
   chrome.storage.onChanged.addListener((changes) => {
     if (changes.speedStats || changes.speedHistory) renderStats();

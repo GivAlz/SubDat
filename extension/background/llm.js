@@ -14,12 +14,14 @@ const LOCAL_TIMEOUT_MS = 120000; // a cold model load on a slow machine, then a 
 const GEMINI_TIMEOUT_MS = 30000;
 const ORIGIN_RULE_IDS = [1, 2]; // declarativeNetRequest dynamic rules: chat POST, models GET
 
+const i18n = () => globalThis.__subdatI18n; // ../i18n.js, loaded by the service worker
+
 const localApi = (s) => (Object.hasOwn(LOCAL_PATHS, s.wordAiLocalApi) ? s.wordAiLocalApi : 'ollama');
 
 // Base URL as typed ("http://192.168.1.20:11434", ".../v1/" for LM Studio) -> the two URLs SubDat calls.
 export function localUrls(s) {
   const u = new URL(s.wordAiLocalUrl);
-  if (!/^https?:$/.test(u.protocol)) throw new Error(`Not an http(s) URL: ${s.wordAiLocalUrl}`);
+  if (!/^https?:$/.test(u.protocol)) throw new Error(i18n().t('err_ai_url_not_http', s.wordAiLocalUrl));
   const root = u.origin + u.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
   const paths = LOCAL_PATHS[localApi(s)];
   return { chat: root + paths.chat, models: root + paths.models };
@@ -90,17 +92,16 @@ export function replyText(s, data) {
 export function httpError(s, status, data) {
   const msg = String(data?.error?.message || data?.error || '').slice(0, 300);
   if (s.wordAiEngine === 'gemini') {
-    if (status === 429) return 'Gemini free-tier quota reached (resets daily).';
-    if (status === 401 || status === 403 || /api.key/i.test(msg)) return `Gemini rejected the API key (${status}). Check it in Settings.`;
+    if (status === 429) return i18n().t('err_ai_gemini_quota');
+    if (status === 401 || status === 403 || /api.key/i.test(msg)) return i18n().t('err_ai_gemini_key', status);
     return `Gemini ${status}${msg ? `: ${msg}` : ''}`;
   }
   if (status === 403 && localApi(s) === 'ollama') {
-    return 'Ollama refused the request (403): the extension origin was not removed. Reload the extension, or start Ollama with OLLAMA_ORIGINS=chrome-extension://*';
+    return i18n().t('err_ai_ollama_origin');
   }
-  return `Local server ${status}${msg ? `: ${msg}` : ''}`;
+  return `${i18n().t('err_ai_local_http', status)}${msg ? `: ${msg}` : ''}`;
 }
 
-const who = (s) => (s.wordAiEngine === 'gemini' ? 'Gemini' : `The local server at ${new URL(s.wordAiLocalUrl).host}`);
 
 // POST/GET with the timeout and the caller's signal. Network failures and timeouts -> clear messages.
 async function send(s, url, init, signal, timeoutMs) {
@@ -109,10 +110,11 @@ async function send(s, url, init, signal, timeoutMs) {
     return await fetch(url, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   } catch (err) {
     if (signal?.aborted) throw err;
-    if (timeout.aborted) throw new Error(`${who(s)} did not answer within ${Math.round(timeoutMs / 1000)} s.`);
-    throw new Error(s.wordAiEngine === 'gemini'
-      ? 'Could not reach Gemini (offline?).'
-      : `${who(s)} did not answer. Is it running, the address right, and access to it allowed?`);
+    const gemini = s.wordAiEngine === 'gemini';
+    const host = gemini ? '' : new URL(s.wordAiLocalUrl).host;
+    const secs = Math.round(timeoutMs / 1000);
+    if (timeout.aborted) throw new Error(gemini ? i18n().t('err_ai_gemini_timeout', secs) : i18n().t('err_ai_local_timeout', host, secs));
+    throw new Error(gemini ? i18n().t('err_ai_gemini_offline') : i18n().t('err_ai_local_unreachable', host));
   }
 }
 
@@ -138,7 +140,7 @@ export async function askLLM({ system, prompt, schema, signal, timeoutMs }, s) {
   try {
     return JSON.parse(String(text).trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
   } catch {
-    throw new Error(`${gemini ? 'Gemini' : 'The local model'} did not answer with JSON.`);
+    throw new Error(gemini ? i18n().t('err_ai_gemini_not_json') : i18n().t('err_ai_local_not_json'));
   }
 }
 

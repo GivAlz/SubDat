@@ -2,6 +2,10 @@
 // Run: node scripts/test_llm.mjs
 import assert from 'node:assert/strict';
 import { askLLM, buildRequest, localUrls, originRules, syncOriginRules, listModels, httpError } from '../extension/background/llm.js';
+import { readFileSync } from 'node:fs';
+import '../extension/i18n.js'; // llm.js words its errors through it, as in the service worker
+
+globalThis.__subdatI18n.useMessages(JSON.parse(readFileSync(new URL('../extension/_locales/en/messages.json', import.meta.url), 'utf8')));
 
 const schema = { type: 'object', properties: { choice: { type: 'integer' } }, required: ['choice'] };
 const q = { system: 'SYS', prompt: 'PROMPT', schema };
