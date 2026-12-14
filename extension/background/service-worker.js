@@ -12,6 +12,7 @@ import {
 import { mediaPageChanged } from './media-nav.js';
 import { saveWord, applyAiNotes, cleanFilmTitle, WORDS_UPDATE_OPS } from './word-store.js';
 import { lookupInContext } from './dictionary.js';
+import { askLLM, listModels, GEMINI_MODEL } from './llm.js';
 
 import {
   getTitleCache,
@@ -68,7 +69,12 @@ const DEFAULT_SETTINGS = {
   fullscreenFontSize: null,
   fullscreenCaptionWidth: null,
   wordLookupEnabled: true,
-  wordAiEnabled: true, // Chrome's built-in model: meaning pick, "Explain with AI", popup "Add AI notes"
+  wordAiEnabled: true, // meaning pick, "Explain with AI", popup "Add AI notes"
+  wordAiEngine: 'builtin', // 'builtin' (Chrome's Prompt API) | 'local' | 'gemini' (llm.js; the Gemini key is storage geminiKey)
+  wordAiLocalApi: 'ollama', // 'ollama' | 'openai' (OpenAI-compatible: llama.cpp, LM Studio...)
+  wordAiLocalUrl: 'http://127.0.0.1:11434', // may be another machine on the LAN
+  wordAiLocalModel: 'ministral-3:8b',
+  wordAiGeminiModel: GEMINI_MODEL,
   wordAiWarmUp: false, // pre-load it when subtitles start (extra RAM); ignored when wordAiEnabled is off
   wordAiBackgroundNotes: false, // experimental: notes for saved words while watching, only while transcription keeps up
   wordTargetLang: 'en'
@@ -126,6 +132,13 @@ async function getSettings() {
   const stored = await chrome.storage.local.get('settings');
   return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
 }
+
+// Settings for llm.js: the key lives apart so it never travels with the settings (GET_STATE, OVERLAY_CONFIG).
+async function llmSettings() {
+  const [settings, { geminiKey = '' }] = await Promise.all([getSettings(), chrome.storage.local.get('geminiKey')]);
+  return { ...settings, geminiKey };
+}
+const llmRequests = new Map(); // LLM_ASK id -> AbortController
 
 async function getSession() {
   const stored = await chrome.storage.session.get(Object.keys(DEFAULT_SESSION));
@@ -2219,6 +2232,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'WORD_AI_NOTES': {
           // Background notes while watching (overlay.js backgroundNotesTick).
           sendResponse({ ok: true, id: await applyAiNotes(message.id, message.ai, message.sentence || '') });
+          break;
+        }
+
+        case 'LLM_ASK': {
+          // word-ai.js on a local or Gemini engine. id: LLM_ABORT cancels it (card closed, background note paused).
+          const ctrl = new AbortController();
+          if (message.id) llmRequests.set(message.id, ctrl);
+          // A model may load for longer than the 30 s Chrome lets an idle worker live: an API call keeps it up.
+          const awake = setInterval(chrome.runtime.getPlatformInfo, 20000);
+          try {
+            const { system, prompt, schema } = message;
+            sendResponse({ ok: true, json: await askLLM({ system, prompt, schema, signal: ctrl.signal }, await llmSettings()) });
+          } finally {
+            clearInterval(awake);
+            llmRequests.delete(message.id);
+          }
+          break;
+        }
+
+        case 'LLM_ABORT': {
+          llmRequests.get(message.id)?.abort();
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'LLM_MODELS': {
+          sendResponse({ ok: true, models: await listModels(await llmSettings()) });
           break;
         }
 

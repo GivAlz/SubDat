@@ -64,6 +64,13 @@ const els = {
   wordAiToggle: document.getElementById('word-ai-toggle'),
   wordAiWarmUpToggle: document.getElementById('word-ai-warmup-toggle'),
   wordAiBackgroundToggle: document.getElementById('word-ai-background-toggle'),
+  wordAiEngineSelect: document.getElementById('word-ai-engine-select'),
+  wordAiLocalApi: document.getElementById('word-ai-local-api'),
+  wordAiLocalUrl: document.getElementById('word-ai-local-url'),
+  wordAiLocalModel: document.getElementById('word-ai-local-model'),
+  wordAiGeminiKey: document.getElementById('word-ai-gemini-key'),
+  wordAiGeminiModel: document.getElementById('word-ai-gemini-model'),
+  wordAiTestStatus: document.getElementById('word-ai-test-status'),
   wordTargetSelect: document.getElementById('word-target-select'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
@@ -324,7 +331,7 @@ async function addAiNotes(ids) {
       wordAi.log('note', w.lemma, Math.round(performance.now() - t0), 'ms', ai?.status ?? 'model unavailable');
       if (signal.aborted) break;
       if (!ai) {
-        progress.textContent = 'The on-device AI model is not available here.';
+        progress.textContent = 'The AI engine is not available here (Settings → Word lookup).';
         break;
       }
       failedInRow = ai.status === 'ready' ? 0 : failedInRow + 1;
@@ -401,7 +408,7 @@ async function renderBenchmark() {
   const sec = (ms) => (ms == null ? '—' : `${(ms / 1000).toFixed(1)} s`);
   const rows = [
     ['Tested', `${new Date(r.at).toLocaleString()} (${r.lang} → ${r.target})`],
-    ['Model', r.availability],
+    ['Engine', `${r.engine || 'Chrome built-in'} (${r.availability})`],
     ['Model load', sec(r.loadMs)],
     ['Meaning pick (median of 3)', sec(r.pickMs)],
     ['Explain (median of 2)', sec(r.explainMs)],
@@ -446,6 +453,103 @@ async function runBenchmark() {
   await chrome.storage.local.set({ [BENCH_KEY]: r });
   btn.disabled = false;
   renderBenchmark();
+}
+
+// AI engine (Settings → Word lookup): Chrome built-in, a local server or Gemini (background/llm.js).
+const LOCAL_AI_URLS = { ollama: 'http://127.0.0.1:11434', openai: 'http://127.0.0.1:8080' };
+
+function showAiEngineFields(engine) {
+  wordsEl('word-ai-local-fields').hidden = engine !== 'local';
+  wordsEl('word-ai-gemini-fields').hidden = engine !== 'gemini';
+  wordsEl('word-ai-test-row').hidden = engine === 'builtin';
+}
+
+async function aiEngineChanged() {
+  await wordAi?.reload();
+  aiUsableHere = null;
+  showAiEngineFields(currentState.settings?.wordAiEngine || 'builtin');
+  els.wordAiTestStatus.textContent = '';
+  renderWords();
+  renderBenchmark();
+}
+
+// A server on another machine needs host access (the manifest grants 127.0.0.1 and localhost); asked from a user action.
+async function ensureLocalAiAccess() {
+  let origins;
+  try {
+    const u = new URL(els.wordAiLocalUrl.value.trim());
+    origins = [`${u.protocol}//${u.hostname}/*`];
+  } catch {
+    return;
+  }
+  if (!(await chrome.permissions.contains({ origins }))) await chrome.permissions.request({ origins }).catch(() => false);
+}
+
+async function testAiEngine() {
+  const status = els.wordAiTestStatus;
+  status.textContent = 'Testing…';
+  if (currentState.settings?.wordAiEngine === 'local') await ensureLocalAiAccess();
+  await wordAi.reload();
+  const t0 = performance.now();
+  try {
+    await wordAi.ping();
+    status.textContent = `OK · ${wordAi.engine().label} · ${Math.round(performance.now() - t0)} ms`;
+  } catch (err) {
+    status.textContent = err.message === 'unconfigured' ? 'Fill in the fields above first.' : `Failed: ${err.message}`;
+  }
+}
+
+async function loadLocalModels() {
+  const status = els.wordAiTestStatus;
+  await ensureLocalAiAccess();
+  const res = await chrome.runtime.sendMessage({ type: 'LLM_MODELS' }).catch((e) => ({ error: e.message }));
+  if (!res?.ok) {
+    status.textContent = `Failed: ${res?.error || 'no answer'}`;
+    return;
+  }
+  const list = wordsEl('word-ai-local-models');
+  list.replaceChildren(...res.models.map((m) => Object.assign(document.createElement('option'), { value: m })));
+  status.textContent = res.models.length ? `${res.models.length} models: ${res.models.join(', ')}` : 'The server has no models.';
+}
+
+function wireAiEngine() {
+  els.wordAiEngineSelect.addEventListener('change', async () => {
+    await saveSetting({ wordAiEngine: els.wordAiEngineSelect.value });
+    aiEngineChanged();
+  });
+  els.wordAiLocalApi.addEventListener('change', async () => {
+    const api = els.wordAiLocalApi.value;
+    const url = els.wordAiLocalUrl.value.trim();
+    // Still on the other style's default address: take this one's.
+    if (!url || Object.values(LOCAL_AI_URLS).includes(url)) els.wordAiLocalUrl.value = LOCAL_AI_URLS[api];
+    await saveSetting({ wordAiLocalApi: api, wordAiLocalUrl: els.wordAiLocalUrl.value });
+    aiEngineChanged();
+  });
+  els.wordAiLocalUrl.addEventListener('change', async () => {
+    els.wordAiLocalUrl.value = els.wordAiLocalUrl.value.trim() || LOCAL_AI_URLS[els.wordAiLocalApi.value];
+    await saveSetting({ wordAiLocalUrl: els.wordAiLocalUrl.value });
+    aiEngineChanged();
+    ensureLocalAiAccess(); // last: the popup may close while Chrome asks
+  });
+  els.wordAiLocalModel.addEventListener('change', async () => {
+    await saveSetting({ wordAiLocalModel: els.wordAiLocalModel.value.trim() });
+    aiEngineChanged();
+  });
+  els.wordAiGeminiModel.addEventListener('change', async () => {
+    await saveSetting({ wordAiGeminiModel: els.wordAiGeminiModel.value.trim() || 'gemini-3.5-flash-lite' });
+    aiEngineChanged();
+  });
+  // The key stays in chrome.storage.local, apart from the settings; only the service worker sends it (to Google).
+  chrome.storage.local.get('geminiKey').then(({ geminiKey = '' }) => {
+    els.wordAiGeminiKey.value = geminiKey;
+  });
+  els.wordAiGeminiKey.addEventListener('change', async () => {
+    const key = els.wordAiGeminiKey.value.trim();
+    await (key ? chrome.storage.local.set({ geminiKey: key }) : chrome.storage.local.remove('geminiKey'));
+    aiEngineChanged();
+  });
+  wordsEl('word-ai-test-btn').addEventListener('click', testAiEngine);
+  wordsEl('word-ai-load-models').addEventListener('click', loadLocalModels);
 }
 
 // In the tab opened by moveToTab: restore the filters and run the job once (the hash is dropped).
@@ -1492,6 +1596,12 @@ function applySettingsToForm(settings) {
   els.wordAiBackgroundToggle.disabled = !els.wordAiToggle.checked;
   if (wordsEl('words-ai-tools').hidden === aiOn()) renderWords(); // AI tools follow wordAiEnabled
   els.wordTargetSelect.value = settings.wordTargetLang || 'en';
+  els.wordAiEngineSelect.value = settings.wordAiEngine || 'builtin';
+  els.wordAiLocalApi.value = settings.wordAiLocalApi || 'ollama';
+  els.wordAiLocalUrl.value = settings.wordAiLocalUrl || LOCAL_AI_URLS.ollama;
+  els.wordAiLocalModel.value = settings.wordAiLocalModel || '';
+  els.wordAiGeminiModel.value = settings.wordAiGeminiModel || '';
+  showAiEngineFields(settings.wordAiEngine || 'builtin');
   els.engineSelect.value = settings.engine || 'auto';
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
 }
@@ -2330,6 +2440,7 @@ function buildSrtFilename(mediaKey, language) {
 function wireEvents() {
   initTabs();
   initWords();
+  wireAiEngine();
 
   els.toggleBtn.addEventListener('click', () => {
     handleToggleCapture();
@@ -2724,6 +2835,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('stats-clear-btn').addEventListener('click', async () => {
     await chrome.storage.local.remove('speedHistory');
   });
+  await wordAi?.ready(); // engine settings, before the first AI-dependent render
   wireEvents();
   await refreshState();
   resumeJob(); // "Add AI notes" / "Test AI" moved here from the action popup

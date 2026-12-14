@@ -214,6 +214,71 @@ const none = await A.benchmark({ lang: 'en', target: 'en' });
 assert.deepEqual([none.loadMs, none.pickMs, none.verdicts[0]], [null, null, 'Meaning pick while watching: unavailable']);
 avail = 'available';
 
+// Engine routing (setting wordAiEngine): local/Gemini go to the service worker as LLM_ASK, builtin stays here.
+{
+  let stored = { settings: { wordAiEngine: 'local', wordAiLocalUrl: 'http://192.168.1.20:11434', wordAiLocalModel: 'ministral-3:8b' } };
+  const sent = [];
+  let swReply = (m) => (m.prompt.includes('Dictionary candidates') ? { ok: true, json: { entry: 2, senses: [2] } }
+    : m.system.startsWith('A learner clicked') ? { ok: true, json: { choice: 2 } }
+      : m.system.startsWith('You extract') ? { ok: true, json: { title: 'Dark S2E1' } }
+        : { ok: true, json: { lineTranslation: 'I was talking.', explanation: 'Imperfect.' } });
+  globalThis.chrome = {
+    storage: { local: { get: async (keys) => Object.fromEntries(keys.filter((k) => k in stored).map((k) => [k, stored[k]])) } },
+    runtime: { sendMessage: async (m) => (sent.push(m), m.type === 'LLM_ASK' ? swReply(m) : { ok: true }) }
+  };
+  await A.reload();
+  creates = [];
+  prompts = [];
+  assert.equal(A.engine().label, 'Local · ministral-3:8b');
+  assert.equal(A.isExperimental('it', 'de'), false, 'local/Gemini handle every language');
+  assert.equal(await A.usable('it', 'ko'), true);
+  const live = await A.pick(args, (n) => notes.push(n));
+  assert.equal(live.entries[0].pos, 'verb');
+  assert.equal(sent[0].type, 'LLM_ASK');
+  assert.equal(sent[0].system, A.SYSTEM_PROMPT);
+  assert.match(sent[0].prompt, /^SOURCE language: Italian\..*\nDictionary candidates:\nE1\./s);
+  assert.deepEqual(sent[0].schema.required, ['entry', 'senses']);
+  assert.equal(await A.chooseUnit({ word: 'kommt', sentence: 'Er kommt mit.', result: { lang: 'de', target: 'en', ambiguous: true,
+    unit: { headword: 'kommen', kind: '' }, alternatives: [{ headword: 'mitkommen', kind: 'separable' }] } }), 'mitkommen');
+  assert.ok(sent.at(-1).system.startsWith('A learner clicked'));
+  const notesAi = await A.explain({ word: 'parlavo', sentence: 'Ti parlavo.', lang: 'it', target: 'en' });
+  assert.deepEqual([notesAi.status, notesAi.experimental, notesAi.lineTranslation], ['ready', false, 'I was talking.']);
+  assert.equal(await A.filmTitle('Dark S2:E1 - Netflix'), 'Dark S2E1');
+  assert.deepEqual([creates.length, prompts.length], [0, 0], 'the Prompt API was not used');
+  // Engine error -> unavailable; abort -> null at once and the service worker is told to cancel.
+  swReply = () => ({ ok: false, error: 'Local server 404: model not found' });
+  assert.equal((await A.explain({ word: 'x', sentence: 's', lang: 'it', target: 'en' })).status, 'unavailable');
+  swReply = () => new Promise(() => {});
+  const stop = new AbortController();
+  const late = A.pick({ ...args, signal: stop.signal });
+  await new Promise((r) => setTimeout(r, 5));
+  stop.abort();
+  assert.equal(await late, null);
+  assert.deepEqual(sent.at(-1), { type: 'LLM_ABORT', id: sent.at(-2).id });
+  // Benchmark: same steps, labelled with engine + model, the first tiny request as the load.
+  swReply = (m) => ({ ok: true, json: m.schema.required[0] === 'ok' ? { ok: true } : m.schema.required[0] === 'entry' ? { entry: 1, senses: [1] } : { lineTranslation: 'a', explanation: 'b' } });
+  const rb = await A.benchmark({ lang: 'de', target: 'it' });
+  assert.deepEqual([rb.engine, rb.lang, rb.target, rb.availability, rb.error], ['Local · ministral-3:8b', 'de', 'it', 'available', '']);
+  assert.ok(rb.loadMs >= 0 && rb.pickMs >= 0 && rb.explainMs >= 0);
+  // Gemini without a key: not usable, nothing sent.
+  stored = { settings: { wordAiEngine: 'gemini', wordAiGeminiModel: 'gemini-3.5-flash-lite' } };
+  await A.reload();
+  sent.length = 0;
+  assert.equal(await A.usable('en', 'en'), false);
+  assert.equal(await A.explain({ word: 'x', sentence: 's', lang: 'it', target: 'en' }), null);
+  assert.equal(sent.length, 0);
+  stored.geminiKey = 'k';
+  await A.reload();
+  assert.deepEqual([A.engine().label, await A.usable('en', 'en')], ['Gemini · gemini-3.5-flash-lite', true]);
+  // Back to Chrome built-in: the Prompt API again.
+  stored = { settings: { wordAiEngine: 'builtin' } };
+  await A.reload();
+  swReply = () => assert.fail('builtin must not message the service worker');
+  assert.equal(A.isExperimental('it', 'de'), true);
+  assert.equal(await A.translateLine({ sentence: 'Ne parlavamo.', lang: 'it', target: 'en' }), 'We talked.');
+  delete globalThis.chrome;
+}
+
 delete globalThis.LanguageModel;
 assert.equal(A.hasApi(), false);
 assert.equal(await A.filmTitle(' Raw '), 'Raw');
