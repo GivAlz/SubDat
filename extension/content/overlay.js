@@ -1864,7 +1864,7 @@
     if (seq !== wordCardSeq || !card || (!lang && card.result)) return; // the lookup's precise match wins
     const contexts = e ? e.contexts || [e] : [];
     const ai = card.ai && !card.ai.fromSaved ? card.ai : e?.ai?.status === 'ready' ? { ...e.ai, fromSaved: true } : null;
-    patchWordCard(seq, { saved: e ? { film: contexts.at(-1)?.filmTitle || '', times: contexts.length } : null, ai });
+    patchWordCard(seq, { saved: e ? { id: e.id, film: contexts.at(-1)?.filmTitle || '', times: contexts.length } : null, ai });
   }
 
   // Automatic prompt: which meaning fits the line (it may take ~25 s while the model loads).
@@ -1935,6 +1935,9 @@
     if (done.status === 'ready' && w?.seq === seq && !w.entry.ai) {
       w.entry = { ...w.entry, ai: done };
       w.sent.then((res) => res?.ok && sendRuntimeMessage({ type: 'WORD_SAVE', entry: w.entry }));
+    } else if (done.status === 'ready' && w?.seq !== seq && card.saved?.id) {
+      // Saved on an earlier card, without notes: attach these to that entry.
+      sendRuntimeMessage({ type: 'WORD_AI_NOTES', id: card.saved.id, ai: done, sentence: card.sentence });
     }
     patchWordCard(seq, { ai: done });
   }

@@ -661,7 +661,9 @@
 }
 
 .words-list { list-style: none; margin: 0; padding: 0; }
-.words-list li { display: flex; gap: 6px; align-items: baseline; padding: 4px 0; }
+.words-filters { margin-bottom: 8px; }
+.words-list li { display: flex; flex-wrap: wrap; gap: 0 6px; align-items: baseline; padding: 4px 0; }
+.words-list .word-ai-note { flex-basis: 100%; margin: 0; }
 .words-list .word-del { margin-left: auto; padding: 0 6px; }
 .words-list .word-ai-mark { font-size: 0.75em; padding: 0 4px; border-radius: 4px; background: rgba(125, 125, 125, 0.25); }
 .ai-bench-table { border-collapse: collapse; margin-top: 6px; font-size: 0.9em; }

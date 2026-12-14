@@ -43,6 +43,13 @@ await S.saveWord({ ...base, word: 'ciao', lemma: 'ciao', filmTitle: 'Other', fil
 all = await S.listWords();
 assert.equal(S.filterWords(all, { film: 'Other film' }).length, 1);
 assert.equal(S.filterWords(all, { film: 'Other' }).length, 1);
+await S.saveWord({ ...base, word: 'Haus', lemma: 'Haus', lang: 'de', filmTitle: 'Other', filmKey: 'nf:3', sentence: 'Das Haus.' });
+all = await S.listWords();
+assert.deepEqual(S.filterWords(all, { lang: 'de' }).map((e) => e.lemma), ['Haus']);
+assert.deepEqual(S.filterWords(all, { film: 'Other', lang: 'it' }).map((e) => e.lemma), ['ciao']);
+assert.equal(S.filterWords(all, { lang: 'fr' }).length, 0);
+await S.deleteWord(all.at(-1).id);
+all = await S.listWords();
 
 // AI notes: fill ai (lemma/pos stripped) + the explained context's line translation; ready notes stay.
 const ai = { status: 'ready', lineTranslation: 'I was talking about this.', lineVariations: ['Ti stavo parlando di questo.'],

@@ -209,16 +209,16 @@ const wordAi = globalThis.__subdatWordAi;
 // Writes go through the service worker, the only writer of savedWords (word-store.js WORDS_UPDATE_OPS).
 const wordsUpdate = async (op, ...args) => (await chrome.runtime.sendMessage({ type: 'WORDS_UPDATE', op, args }))?.result;
 // AI on, and the model can run on this device: checked once, and only when on (AI off = no LanguageModel call).
-let aiUsableHere = null;
+// False until the check answers; aiCheck resolves with its answer (resumeJob waits for it).
+let aiUsableHere = false;
+let aiCheck = null;
 function aiOn() {
   if (!currentState.settings || currentState.settings.wordAiEnabled === false || !wordAi?.hasApi()) return false;
-  if (aiUsableHere === null) {
-    aiUsableHere = false;
-    wordAi.usable('en', 'en').then((ok) => {
-      aiUsableHere = ok;
-      renderWords();
-    });
-  }
+  aiCheck ??= wordAi.usable('en', 'en').then((ok) => {
+    aiUsableHere = ok;
+    renderWords();
+    return ok;
+  });
   return aiUsableHere;
 }
 // Missing AI notes: no ready notes, or a context still without its line translation.
@@ -226,13 +226,28 @@ const needsNotes = (w) => w.ai?.status !== 'ready' || w.contexts.some((c) => c.s
 let aiRun = null; // AbortController while "Add AI notes" runs
 const renamedFilms = new Map(); // old -> AI-cleaned film title, keeps the Film filter on the same film
 
+// Film and language filters: they scope the list, "Add AI notes" and the export.
+const wordsFilter = () => ({ film: wordsEl('words-film').value, lang: wordsEl('words-lang').value });
+
 async function renderWords() {
   const all = await listWords();
-  wordsEl('words-count').textContent = String(all.length);
+  const sel = wordsEl('words-film');
+  const keep = renamedFilms.get(sel.value) ?? sel.value;
+  sel.length = 1;
+  for (const f of new Set(all.flatMap(filmsOf))) sel.add(new Option(f, f));
+  sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
+  const langSel = wordsEl('words-lang');
+  const keepLang = langSel.value;
+  langSel.length = 1;
+  for (const l of [...new Set(all.map((w) => w.lang).filter(Boolean))].sort()) langSel.add(new Option(wordAi?.langName(l) || l, l));
+  langSel.value = [...langSel.options].some((o) => o.value === keepLang) ? keepLang : '';
+
+  const shown = filterWords(all, wordsFilter());
+  wordsEl('words-count').textContent = String(shown.length);
   wordsEl('words-empty').hidden = all.length > 0;
   const ul = wordsEl('words-list');
   ul.textContent = '';
-  for (const w of all.slice().reverse()) {
+  for (const w of shown.slice().reverse()) {
     const li = document.createElement('li');
     const b = document.createElement('strong');
     b.textContent = w.lemma;
@@ -260,18 +275,19 @@ async function renderWords() {
       li.append(mark);
     }
     li.append(del);
+    if (w.ai?.explanation) {
+      const note = document.createElement('p');
+      note.className = 'server-meta word-ai-note';
+      note.textContent = w.ai.explanation;
+      li.append(note);
+    }
     ul.append(li);
   }
-  const sel = wordsEl('words-film');
-  const keep = renamedFilms.get(sel.value) ?? sel.value;
-  sel.length = 1;
-  for (const f of new Set(all.flatMap(filmsOf))) sel.add(new Option(f, f));
-  sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
 
   const on = aiOn();
   wordsEl('words-ai-tools').hidden = !on;
   wordsEl('words-export-ai-field').hidden = !on;
-  const missing = filterWords(all, { film: sel.value }).filter(needsNotes).length;
+  const missing = shown.filter(needsNotes).length;
   const btn = wordsEl('words-ai-btn');
   btn.textContent = `Add AI notes (${missing})`;
   btn.disabled = !missing || Boolean(aiRun);
@@ -286,7 +302,7 @@ async function moveToTab(job) {
   return true;
 }
 const wordsJob = (exportAfter) => ({
-  words: true, film: wordsEl('words-film').value, which: wordsEl('words-which').value, format: wordsEl('words-format').value, exportAfter
+  words: true, ...wordsFilter(), which: wordsEl('words-which').value, format: wordsEl('words-format').value, exportAfter
 });
 
 // Notes for the given words, one at a time, each written as soon as it is ready (Stop or closing keeps
@@ -304,8 +320,9 @@ async function addAiNotes(ids) {
   const titled = new Set();
   let done = 0;
   let failedInRow = 0;
+  let failure = ''; // the last note that failed, and why (e.g. the engine's HTTP error)
   const show = (note = '') => {
-    progress.textContent = `${done}/${todo.length}${note ? ` · ${note}` : ''}`;
+    progress.textContent = `${done}/${todo.length}${note || failure ? ` · ${note || failure}` : ''}`;
   };
   for (const w of todo) {
     if (signal.aborted) break;
@@ -335,6 +352,7 @@ async function addAiNotes(ids) {
         break;
       }
       failedInRow = ai.status === 'ready' ? 0 : failedInRow + 1;
+      if (ai.status !== 'ready') failure = `${w.lemma} failed: ${ai.error || 'no usable answer'}`;
       if (ai.status === 'ready') {
         id = (await wordsUpdate('applyAiNotes', w.id, ai, recent.sentence)) || w.id;
         explained = recent.sentence;
@@ -349,7 +367,7 @@ async function addAiNotes(ids) {
     done += 1;
     show();
     if (failedInRow >= 3) {
-      progress.textContent = `AI failed ${failedInRow} times in a row, stopped at ${done}/${todo.length}.`;
+      progress.textContent = `AI failed ${failedInRow} times in a row, stopped at ${done}/${todo.length}. ${failure}`;
       break;
     }
   }
@@ -361,14 +379,14 @@ async function addAiNotes(ids) {
 
 async function addAiNotesForFilter() {
   if (await moveToTab(wordsJob(false))) return;
-  const ids = filterWords(await listWords(), { film: wordsEl('words-film').value }).filter(needsNotes).map((w) => w.id);
+  const ids = filterWords(await listWords(), wordsFilter()).filter(needsNotes).map((w) => w.id);
   await addAiNotes(new Set(ids));
 }
 
 async function exportWords() {
   const format = wordsEl('words-format').value;
-  const film = wordsEl('words-film').value;
-  let rows = filterWords(await listWords(), { film, onlyNew: wordsEl('words-which').value === 'new', format });
+  const { film } = wordsFilter();
+  let rows = filterWords(await listWords(), { ...wordsFilter(), onlyNew: wordsEl('words-which').value === 'new', format });
   const hint = wordsEl('words-export-hint');
   if (!rows.length) {
     hint.textContent = 'Nothing to export.';
@@ -466,7 +484,8 @@ function showAiEngineFields(engine) {
 
 async function aiEngineChanged() {
   await wordAi?.reload();
-  aiUsableHere = null;
+  aiUsableHere = false;
+  aiCheck = null; // re-checked for the new engine
   showAiEngineFields(currentState.settings?.wordAiEngine || 'builtin');
   els.wordAiTestStatus.textContent = '';
   renderWords();
@@ -571,10 +590,11 @@ async function resumeJob() {
   setActiveTab('tab-words');
   await renderWords();
   wordsEl('words-film').value = job.film || '';
+  wordsEl('words-lang').value = job.lang || '';
   wordsEl('words-which').value = job.which === 'new' ? 'new' : 'all';
   wordsEl('words-format').value = job.format === 'md' ? 'md' : 'anki';
   wordsEl('words-export-ai').checked = Boolean(job.exportAfter);
-  if (!aiOn()) return;
+  if (!aiOn() && !(await aiCheck)) return; // the usable check may still be running in this fresh tab
   await (job.exportAfter ? exportWords() : addAiNotesForFilter());
 }
 
@@ -585,6 +605,7 @@ function initWords() {
     if (area === 'local' && changes.savedWords) renderWords();
   });
   wordsEl('words-film').addEventListener('change', renderWords);
+  wordsEl('words-lang').addEventListener('change', renderWords);
   wordsEl('words-ai-btn').addEventListener('click', addAiNotesForFilter);
   wordsEl('words-ai-stop').addEventListener('click', () => aiRun?.abort());
   wordsEl('words-export-btn').addEventListener('click', exportWords);
