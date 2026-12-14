@@ -404,7 +404,9 @@
   }
 
   .field select,
-  .field input[type="url"] {
+  .field input[type="url"],
+  .field input[type="text"],
+  .field input[type="password"] {
     min-block-size: 32px;
     padding-block: 5px;
     padding-inline: 8px;

@@ -12,7 +12,8 @@
     "storage",
     "alarms",
     "activeTab",
-    "tabs"
+    "tabs",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
@@ -30,7 +31,8 @@
     "https://huggingface.co/*",
     "https://*.huggingface.co/*",
     "https://*.hf.co/*",
-    "https://kaikki.org/*"
+    "https://kaikki.org/*",
+    "https://generativelanguage.googleapis.com/*"
   ],
   "optional_host_permissions": [
     "https://*/*",

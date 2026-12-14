@@ -1,7 +1,8 @@
 /**
- * SubDat "AI in context": Chrome's built-in model (Prompt API, `LanguageModel`), exposed as
- * globalThis.__subdatWordAi. Runs in the content script (the API is on Window in the isolated world
- * too, so no messaging; injected after overlay-renderer.js, before overlay.js) for the live card's
+ * SubDat "AI in context", exposed as globalThis.__subdatWordAi. Engine (setting wordAiEngine): Chrome's
+ * built-in model (Prompt API, `LanguageModel`, on Window in the isolated world too, so no messaging), or
+ * a local server / Gemini that the service worker calls (LLM_ASK, background/llm.js). Runs in the
+ * content script (injected after overlay-renderer.js, before overlay.js) for the live card's
  * headword choice and meaning pick and "Explain with AI", and in the popup page for the deferred "Add AI notes".
  * Nothing here runs unless a caller asks (setting wordAiEnabled). The prompts are the plain
  * templates at the top: tweak freely.
@@ -63,10 +64,18 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
 
   // ---------------------------------------------------------------- schemas
 
-  const PICK_SCHEMA = {
-    type: 'object',
-    properties: { entry: { type: 'integer' }, senses: { type: 'array', items: { type: 'integer' }, maxItems: 2 } },
-    required: ['entry', 'senses']
+  // Bounded by the candidates actually offered, so a model can't answer "entry 3" of 1.
+  const pickSchema = (result) => {
+    const entries = (result?.entries || []).slice(0, MAX_ENTRIES);
+    const senses = Math.max(1, ...entries.map((e) => Math.min(sensesOf(e).length, MAX_SENSES)));
+    return {
+      type: 'object',
+      properties: {
+        entry: { type: 'integer', minimum: 1, maximum: Math.max(1, entries.length) },
+        senses: { type: 'array', items: { type: 'integer', minimum: 1, maximum: senses }, maxItems: 2 }
+      },
+      required: ['entry', 'senses']
+    };
   };
   const pairs = (a, b, max) => ({
     type: 'array', maxItems: max,
@@ -89,7 +98,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     },
     required: ['lineTranslation', 'explanation']
   };
-  const CHOOSE_SCHEMA = { type: 'object', properties: { choice: { type: 'integer', minimum: 1 } }, required: ['choice'] };
+  const chooseSchema = (n) => ({ type: 'object', properties: { choice: { type: 'integer', minimum: 1, maximum: n } }, required: ['choice'] });
   const TRANSLATE_SCHEMA = { type: 'object', properties: { translation: { type: 'string' } }, required: ['translation'] };
   const TITLE_SCHEMA = { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] };
 
@@ -99,7 +108,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   // text in it declared as 'en' works. Those languages run anyway, labelled experimental.
   const SUPPORTED = new Set(['en', 'es', 'ja', 'de', 'fr']);
   const declared = (l) => (SUPPORTED.has(l) ? l : 'en');
-  const isExperimental = (lang, target) => !SUPPORTED.has(lang) || !SUPPORTED.has(target);
+  const isExperimental = (lang, target) => !remote() && (!SUPPORTED.has(lang) || !SUPPORTED.has(target));
   const uniq = (a) => [...new Set(a)];
   function sessionOptions(lang, target) {
     return {
@@ -197,10 +206,60 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     return name && String(rawTitle).toLowerCase().includes(name) ? t : rawTitle;
   }
 
+  // ---------------------------------------------------------------- engine
+
+  // From storage (this file runs in pages and the popup), refreshed when the settings or the key change.
+  let cfg = { engine: 'builtin', configured: false, label: 'Chrome built-in' };
+  async function loadConfig() {
+    try {
+      const { settings: st = {}, geminiKey } = await chrome.storage.local.get(['settings', 'geminiKey']);
+      const engine = st.wordAiEngine === 'local' || st.wordAiEngine === 'gemini' ? st.wordAiEngine : 'builtin';
+      cfg = engine === 'local'
+        ? { engine, configured: Boolean(st.wordAiLocalUrl && st.wordAiLocalModel), label: `Local · ${st.wordAiLocalModel}` }
+        : engine === 'gemini'
+          ? { engine, configured: Boolean(geminiKey), label: `Gemini · ${st.wordAiGeminiModel}` }
+          : { engine, configured: false, label: 'Chrome built-in' };
+    } catch {
+      // No extension context (scripts/test_word_ai.mjs) or extension reloaded
+    }
+  }
+  let ready = loadConfig();
+  globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && (changes.settings || changes.geminiKey)) ready = loadConfig();
+  });
+  const remote = () => cfg.engine !== 'builtin';
+
+  // One request through the service worker -> the parsed JSON reply; throws on failure or abort.
+  // An abort tells the service worker to cancel the request (a local model then stops working).
+  async function remoteAsk(system, prompt, schema, signal) {
+    const id = `${Date.now()}-${Math.random()}`;
+    const reply = chrome.runtime.sendMessage({ type: 'LLM_ASK', id, system, prompt, schema });
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => {
+        chrome.runtime.sendMessage({ type: 'LLM_ABORT', id }).catch(() => {});
+        reject(new Error('aborted'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const res = await Promise.race([reply, aborted]);
+      if (!res?.ok) throw new Error(res?.error || 'AI engine unavailable');
+      return res.json;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+  const PING_SCHEMA = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+  // Smallest request: loads a local model (warm-up, benchmark), Settings "Test connection".
+  const ping = () => remoteAsk('Answer in JSON.', 'Reply with {"ok": true}.', PING_SCHEMA);
+
   // ---------------------------------------------------------------- model
 
-  const hasApi = () => typeof globalThis.LanguageModel !== 'undefined';
+  const hasApi = () => remote() || typeof globalThis.LanguageModel !== 'undefined';
   const availability = async (opts) => {
+    await ready;
+    if (remote()) return cfg.configured ? 'available' : 'unavailable';
     try {
       return hasApi() ? await globalThis.LanguageModel.availability(opts) : 'unavailable';
     } catch {
@@ -227,20 +286,27 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   }
 
   // Opt-in (setting wordAiWarmUp), once per page when captions show: loads the model so the first
-  // lookup is fast. Never downloads (that needs a user gesture: the double-click does it).
+  // lookup is fast. Never downloads (that needs a user gesture: the double-click does it). Gemini: nothing to load.
   let warmed = false;
   async function warmUp() {
     if (warmed || !hasApi()) return;
     warmed = true;
-    if ((await availability(sessionOptions('en', 'en'))) === 'available') baseSession('en', 'en').catch(() => {});
+    if ((await availability(sessionOptions('en', 'en'))) !== 'available') return;
+    if (cfg.engine === 'local') ping().catch(() => {});
+    else if (!remote()) baseSession('en', 'en').catch(() => {});
   }
 
   // One prompt on a clone of the language pair's base session. onLoading(note) is called once the model
   // is known to be usable here, before the possibly slow load ('' when already loaded). Returns the
   // reply, or null when the model can't run on this device; throws on prompt failure or abort.
-  async function ask(lang, target, text, schema, { signal, onLoading, system } = {}) {
+  // Local/Gemini: the parsed JSON reply instead, no load note.
+  async function ask(lang, target, text, schema, { signal, onLoading, system = SYSTEM_PROMPT } = {}) {
     const avail = await availability(sessionOptions(lang, target));
     if (avail === 'unavailable' || signal?.aborted) return null;
+    if (remote()) {
+      onLoading?.('');
+      return remoteAsk(system, text, schema, signal);
+    }
     const key = baseKey(lang, target, system);
     onLoading?.(avail !== 'available' ? 'AI model downloading…' : loaded.has(key) ? '' : 'Loading AI model…');
     try {
@@ -268,7 +334,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     if (!needsPick(result)) return null;
     try {
       const v = vars({ word, sentence, lemma: result.entries[0].lemma, lang: result.lang, target: result.target });
-      const reply = await ask(result.lang, result.target, pickPrompt({ ...v, candidates: candidatesText(result) }), PICK_SCHEMA, { signal, onLoading });
+      const reply = await ask(result.lang, result.target, pickPrompt({ ...v, candidates: candidatesText(result) }), pickSchema(result), { signal, onLoading });
       const next = reply == null || signal?.aborted ? result : applyPick(result, parse(reply));
       return next === result ? null : next;
     } catch {
@@ -284,7 +350,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     const options = unitOptions(result);
     try {
       const text = choosePrompt({ src: langName(result.lang), sentence, word, options });
-      const n = parse(await ask(result.lang, result.target, text, CHOOSE_SCHEMA, { signal, onLoading, system: CHOOSE_SYSTEM_PROMPT }))?.choice;
+      const n = parse(await ask(result.lang, result.target, text, chooseSchema(options.length), { signal, onLoading, system: CHOOSE_SYSTEM_PROMPT }))?.choice;
       return Number.isInteger(n) && options[n - 1] && !signal?.aborted ? options[n - 1].headword : null;
     } catch {
       return null;
@@ -325,6 +391,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       titles.set(raw, (async () => {
         const opts = sessionOptions('en', 'en');
         if ((await availability(opts)) !== 'available') throw new Error('unavailable');
+        if (remote()) return normalizeTitle(await remoteAsk(TITLE_SYSTEM_PROMPT, titlePrompt(raw), TITLE_SCHEMA), raw);
         const s = await globalThis.LanguageModel.create({ ...opts, initialPrompts: [{ role: 'system', content: TITLE_SYSTEM_PROMPT }] });
         try {
           return normalizeTitle(await s.prompt(titlePrompt(raw), { responseConstraint: TITLE_SCHEMA }), raw);
@@ -414,14 +481,15 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const log = (...a) => console.info('[SubDat AI]', ...a);
 
-  // Model load, meaning pick (median of 3), explain (median of 2) in the user's languages (en when
-  // unsupported) and, when speedSamples is given (subtitles running somewhere), the transcription
+  // Model load (local/Gemini: the first, tiny request), meaning pick (median of 3), explain (median of 2)
+  // in the user's languages (en when unsupported) and, when speedSamples is given (subtitles running somewhere), the transcription
   // slowdown while explain prompts run back to back. progress(text) reports each step.
   async function benchmark({ lang, target, progress = () => {}, speedSamples = null } = {}) {
     const src = BENCH_SAMPLES[lang] ? lang : 'en';
-    const tgt = SUPPORTED.has(target) ? target : 'en';
+    await ready;
+    const tgt = remote() || SUPPORTED.has(target) ? target : 'en';
     const samples = BENCH_SAMPLES[src].map((x) => benchSample(x, src, tgt));
-    const r = { at: new Date().toISOString(), lang: src, target: tgt, availability: await availability(sessionOptions(src, tgt)), loadMs: null, pickMs: null, explainMs: null, impact: null, error: '' };
+    const r = { at: new Date().toISOString(), engine: cfg.label, lang: src, target: tgt, availability: await availability(sessionOptions(src, tgt)), loadMs: null, pickMs: null, explainMs: null, impact: null, error: '' };
     const time = async (label, fn) => {
       const t0 = performance.now();
       await fn();
@@ -429,12 +497,12 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       log(label, ms, 'ms');
       return ms;
     };
-    const pickOf = (x) => ask(src, tgt, pickPrompt({ ...vars({ ...x, lang: src, target: tgt }), candidates: candidatesText(x.result) }), PICK_SCHEMA);
+    const pickOf = (x) => ask(src, tgt, pickPrompt({ ...vars({ ...x, lang: src, target: tgt }), candidates: candidatesText(x.result) }), pickSchema(x.result));
     const explainOf = (x) => ask(src, tgt, explainPrompt(vars({ ...x, lang: src, target: tgt })), EXPLAIN_SCHEMA);
     if (r.availability === 'unavailable') return { ...r, verdicts: benchVerdicts(r) };
     try {
       progress('Loading the AI model…');
-      r.loadMs = await time('model load', () => baseSession(src, tgt));
+      r.loadMs = await time('model load', () => (remote() ? ping() : baseSession(src, tgt)));
       const picks = [];
       for (const [i, x] of samples.entries()) {
         progress(`Meaning pick ${i + 1}/${samples.length}…`);
@@ -467,7 +535,8 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   }
 
   globalThis.__subdatWordAi = {
-    hasApi, usable, warmUp, chooseUnit, pick, explain, translateLine, filmTitle, benchmark, log,
+    hasApi, usable, warmUp, chooseUnit, pick, explain, translateLine, filmTitle, benchmark, log, ping,
+    engine: () => cfg, reload: () => (ready = loadConfig()), ready: () => ready,
     // pure, for scripts/test_word_ai.mjs
     sessionOptions, isExperimental, needsPick, candidatesText, applyPick, unitOptions, choosePrompt, normalizeExplain, normalizeTitle,
     median, speedBetween, benchVerdicts, BENCH_SAMPLES,

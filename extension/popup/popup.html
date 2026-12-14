@@ -199,8 +199,48 @@
         </div>
         <div class="field field-full">
           <label class="checkbox-field" for="word-ai-toggle">
-            <input id="word-ai-toggle" type="checkbox" checked> Use Chrome's built-in AI (on-device; can be slow on older machines)
+            <input id="word-ai-toggle" type="checkbox" checked> Use AI to pick the meaning and explain words
           </label>
+        </div>
+        <div class="field field-full">
+          <label for="word-ai-engine-select">AI engine</label>
+          <select id="word-ai-engine-select">
+            <option value="builtin">Chrome built-in (on-device, no setup)</option>
+            <option value="local">Local server (Ollama or OpenAI-compatible)</option>
+            <option value="gemini">Google Gemini (cloud, free API key)</option>
+          </select>
+        </div>
+        <div id="word-ai-local-fields" class="field field-full" hidden>
+          <label for="word-ai-local-api">API style</label>
+          <select id="word-ai-local-api">
+            <option value="ollama">Ollama</option>
+            <option value="openai">OpenAI-compatible: llama.cpp, LM Studio…</option>
+          </select>
+          <label for="word-ai-local-url">Server URL</label>
+          <input id="word-ai-local-url" type="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:11434">
+          <span class="field-hint">Another computer on your network works too, e.g. http://192.168.1.20:11434 (start Ollama there with OLLAMA_HOST=0.0.0.0).</span>
+          <label for="word-ai-local-model">Model</label>
+          <div class="url-row">
+            <input id="word-ai-local-model" type="text" list="word-ai-local-models" spellcheck="false" autocomplete="off" placeholder="ministral-3:8b">
+            <button id="word-ai-load-models" type="button" class="secondary-btn">Load models</button>
+          </div>
+          <datalist id="word-ai-local-models"></datalist>
+        </div>
+        <div id="word-ai-gemini-fields" class="field field-full" hidden>
+          <label for="word-ai-gemini-key">Gemini API key</label>
+          <input id="word-ai-gemini-key" type="password" spellcheck="false" autocomplete="off" placeholder="from aistudio.google.com">
+          <span class="field-hint">Subtitle lines and words you look up are sent to Google. On the free tier Google may use them to improve its products.</span>
+          <label for="word-ai-gemini-model">Model</label>
+          <input id="word-ai-gemini-model" type="text" list="word-ai-gemini-models" spellcheck="false" autocomplete="off" placeholder="gemini-3.5-flash-lite">
+          <datalist id="word-ai-gemini-models">
+            <option value="gemini-3.5-flash-lite"></option>
+            <option value="gemini-3.6-flash"></option>
+            <option value="gemini-3.8-flash"></option>
+          </datalist>
+        </div>
+        <div id="word-ai-test-row" class="field field-full" hidden>
+          <button id="word-ai-test-btn" type="button" class="secondary-btn">Test connection</button>
+          <span id="word-ai-test-status" class="field-hint" role="status"></span>
         </div>
         <div class="field field-full">
           <label class="checkbox-field" for="word-ai-warmup-toggle">
