@@ -58,8 +58,10 @@
       captionWidth: null, // px once the user drags a side edge of the caption box
       // Fullscreen keeps its own sizes (null: auto; font size null: use fontSize).
       fullscreenFontSize: null,
-      fullscreenCaptionWidth: null
+      fullscreenCaptionWidth: null,
+      wordLookupEnabled: true
     },
+    wordCard: null, // the renderer's word card (see overlay-renderer.js), null when closed
     rafPending: false,
     autoClearTimer: null,
     // Video time sync & cached replay state
@@ -1418,6 +1420,9 @@
     if (incoming.fullscreenCaptionWidth !== undefined) {
       state.settings.fullscreenCaptionWidth = normalizeCaptionWidth(incoming.fullscreenCaptionWidth);
     }
+    if (incoming.wordLookupEnabled !== undefined) {
+      state.settings.wordLookupEnabled = incoming.wordLookupEnabled !== false;
+    }
   }
 
   // No viewport clamp here: each renderer clamps the width to its own viewport.
@@ -1728,6 +1733,8 @@
       segments,
       announcements,
       speakerEpoch: state.speakerEpoch,
+      wordLookup: state.settings.wordLookupEnabled,
+      wordCard: state.wordCard,
       settings: {
         maxLines: state.settings.maxLines,
         maxCharsPerLine: state.settings.maxCharsPerLine,
@@ -1773,7 +1780,87 @@
       }
     } else if (action.type === 'stop') {
       chrome.runtime.sendMessage({ type: 'OVERLAY_CLOSE_REQUESTED' });
+    } else if (action.type === 'wordLookup') {
+      openWordCard(action.word, action.sentence);
+    } else if (action.type === 'wordCardClose') {
+      closeWordCard();
+    } else if (action.type === 'wordSave') {
+      saveWordCard();
     }
+  }
+
+  // Word card: a double-clicked caption word, looked up by the service worker (WORD_LOOKUP).
+  // The video pauses while it is open and resumes on close if the card paused it.
+  // state.wordCard.ai is the slot for the on-device "AI in context" result (shape in overlay-renderer.js).
+  let wordCardSeq = 0; // drops lookup replies for a card that was closed or replaced
+  let pausedForWordCard = null;
+
+  async function openWordCard(word, sentence) {
+    if (!state.settings.wordLookupEnabled || typeof word !== 'string' || !word) return;
+    const seq = ++wordCardSeq;
+    const video = boundVideo || findActiveVideo();
+    if (!pausedForWordCard && video && !video.paused) {
+      video.pause();
+      pausedForWordCard = video;
+    }
+    const time = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
+    state.wordCard = { word, sentence: sentence || '', time, status: 'loading', error: null, result: null, saveState: 'idle', ai: null };
+    scheduleRender();
+    let res = null;
+    try {
+      res = await chrome.runtime.sendMessage({ type: 'WORD_LOOKUP', word, sentence: state.wordCard.sentence });
+    } catch {
+      // Service worker unavailable
+    }
+    if (seq !== wordCardSeq || !state.wordCard) return;
+    state.wordCard = res?.ok
+      ? { ...state.wordCard, status: 'ready', result: res.result }
+      : { ...state.wordCard, status: 'error', error: 'Lookup failed' };
+    scheduleRender();
+  }
+
+  function closeWordCard() {
+    wordCardSeq++;
+    state.wordCard = null;
+    scheduleRender();
+    const video = pausedForWordCard;
+    pausedForWordCard = null;
+    if (video?.paused) safePlayVideo(video);
+  }
+
+  // Saves the first (primary) entry of the lookup.
+  async function saveWordCard() {
+    const card = state.wordCard;
+    const entry = card?.result?.entries?.[0];
+    if (!entry || card.saveState === 'saving' || card.saveState === 'saved') return;
+    const seq = wordCardSeq;
+    state.wordCard = { ...card, saveState: 'saving' };
+    scheduleRender();
+    let res = null;
+    try {
+      res = await chrome.runtime.sendMessage({
+        type: 'WORD_SAVE',
+        entry: {
+          word: card.result.word || card.word,
+          lang: card.result.lang,
+          target: card.result.target,
+          lemma: entry.lemma,
+          pos: entry.pos,
+          formNote: entry.formNote,
+          translations: (entry.translations || []).map((t) => t.text),
+          definitions: (entry.definitions || []).map((d) => d.text),
+          sentence: card.sentence,
+          time: card.time,
+          mediaKey: deriveMediaKey(),
+          ai: state.wordCard.ai || null
+        }
+      });
+    } catch {
+      // Service worker unavailable
+    }
+    if (seq !== wordCardSeq || !state.wordCard) return;
+    state.wordCard = { ...state.wordCard, saveState: res?.ok ? 'saved' : 'error' };
+    scheduleRender();
   }
 
 
@@ -2100,6 +2187,7 @@
 
     if (message.type === 'OVERLAY_HIDE') {
       state.visible = false;
+      state.wordCard = null;
       state.cacheOnly = false;
       state.drmMode = false;
       state.lookaheadViewer = false;
