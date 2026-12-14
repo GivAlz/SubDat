@@ -59,7 +59,8 @@
       // Fullscreen keeps its own sizes (null: auto; font size null: use fontSize).
       fullscreenFontSize: null,
       fullscreenCaptionWidth: null,
-      wordLookupEnabled: true
+      wordLookupEnabled: true,
+      wordAiWarmUp: false
     },
     wordCard: null, // the renderer's word card (see overlay-renderer.js), null when closed
     rafPending: false,
@@ -103,6 +104,7 @@
     cuePageAt
   } = globalThis.__subdatOverlayLayout;
   const renderer = globalThis.__subdatCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
+  const wordAi = globalThis.__subdatWordAi; // on-device "AI in context" (word-ai.js, injected before this file)
 
   // True while a renderer inside the fullscreen player frame (overlay-frame-host.js)
   // draws the captions; the engine then relays its render models through the service worker.
@@ -1357,7 +1359,9 @@
 
     if (!watchdogTimer) {
       watchdogTimer = setInterval(() => {
-        if (!teardownIfOrphaned()) checkVideoAttachment();
+        if (teardownIfOrphaned()) return;
+        checkVideoAttachment();
+        readPlayerTitle();
       }, VIDEO_WATCHDOG_MS);
     }
 
@@ -1422,6 +1426,9 @@
     }
     if (incoming.wordLookupEnabled !== undefined) {
       state.settings.wordLookupEnabled = incoming.wordLookupEnabled !== false;
+    }
+    if (incoming.wordAiWarmUp !== undefined) {
+      state.settings.wordAiWarmUp = incoming.wordAiWarmUp === true;
     }
   }
 
@@ -1632,6 +1639,8 @@
   function renderNow() {
     if (teardownIfOrphaned()) return;
     const model = buildRenderModel();
+    // Opt-in: otherwise the model loads on the first double-click.
+    if (model.wordLookup && state.settings.wordAiWarmUp && model.segments?.length) wordAi?.warmUp();
     if (!remoteFullscreen) {
       renderer.render(model);
       return;
@@ -1791,12 +1800,53 @@
 
   // Word card: a double-clicked caption word, looked up by the service worker (WORD_LOOKUP).
   // The video pauses while it is open and resumes on close if the card paused it.
-  // state.wordCard.ai is the slot for the on-device "AI in context" result (shape in overlay-renderer.js).
-  let wordCardSeq = 0; // drops lookup replies for a card that was closed or replaced
+  // state.wordCard.ai is the on-device "AI in context" result (word-ai.js; shape in overlay-renderer.js).
+  let wordCardSeq = 0; // drops lookup and AI replies for a card that was closed or replaced
   let pausedForWordCard = null;
+  let wordAiAbort = null;
+  let savedWord = null; // { seq, entry, sent }: the WORD_SAVE payload, re-sent once the AI result arrives
+
+  // ponytail: Netflix tab titles are just "Netflix", so the name comes from the player DOM, only
+  // present while the controls/pause overlay show: the last one seen is kept. Site-specific selector,
+  // unverified on live Netflix; upgrade path: the Netflix metadata API.
+  let playerTitle = { key: null, text: '' };
+  function readPlayerTitle() {
+    if (!/(^|\.)netflix\.com$/.test(location.hostname)) return;
+    const el = document.querySelector('[data-uia="video-title"]'); // h4 show name + spans "S1:E3", episode title
+    const text = el ? Array.from(el.children, (c) => c.textContent.trim()).filter(Boolean).join(' ') || el.textContent.trim() : '';
+    if (text) playerTitle = { key: state.mediaKey, text };
+  }
+  function rawFilmTitle() {
+    readPlayerTitle();
+    return (playerTitle.key === state.mediaKey && playerTitle.text) || document.title;
+  }
+
+  function stopWordAi() {
+    wordAiAbort?.abort();
+    wordAiAbort = null;
+  }
+
+  function runWordAi(seq) {
+    const card = state.wordCard;
+    if (!wordAi?.hasApi() || !card?.result?.entries?.length) return;
+    wordAi.filmTitle(rawFilmTitle()); // prefetch for Save, ahead of the longer prompts
+    wordAiAbort = new AbortController();
+    wordAi.run({ word: card.word, sentence: card.sentence, result: card.result, signal: wordAiAbort.signal }, (patch) => {
+      // Saved before the AI finished (card maybe closed since): re-save, the store fills an empty ai.
+      const w = savedWord;
+      if (patch.ai?.status === 'ready' && w?.seq === seq && !w.entry.ai) {
+        w.entry = { ...w.entry, ai: patch.ai };
+        w.sent.then((res) => res?.ok && sendRuntimeMessage({ type: 'WORD_SAVE', entry: w.entry }));
+      }
+      if (seq !== wordCardSeq || !state.wordCard) return;
+      state.wordCard = { ...state.wordCard, ...patch };
+      scheduleRender();
+    });
+  }
 
   async function openWordCard(word, sentence) {
     if (!state.settings.wordLookupEnabled || typeof word !== 'string' || !word) return;
+    stopWordAi();
     const seq = ++wordCardSeq;
     const video = boundVideo || findActiveVideo();
     if (!pausedForWordCard && video && !video.paused) {
@@ -1817,9 +1867,11 @@
       ? { ...state.wordCard, status: 'ready', result: res.result }
       : { ...state.wordCard, status: 'error', error: 'Lookup failed' };
     scheduleRender();
+    if (res?.ok) runWordAi(seq);
   }
 
   function closeWordCard() {
+    if (state.wordCard?.saveState !== 'saved') stopWordAi(); // a saved card's AI still lands in the store
     wordCardSeq++;
     state.wordCard = null;
     scheduleRender();
@@ -1828,7 +1880,7 @@
     if (video?.paused) safePlayVideo(video);
   }
 
-  // Saves the first (primary) entry of the lookup.
+  // Saves the first (primary) entry of the lookup, picked by the AI when it answered in time.
   async function saveWordCard() {
     const card = state.wordCard;
     const entry = card?.result?.entries?.[0];
@@ -1836,28 +1888,28 @@
     const seq = wordCardSeq;
     state.wordCard = { ...card, saveState: 'saving' };
     scheduleRender();
-    let res = null;
-    try {
-      res = await chrome.runtime.sendMessage({
-        type: 'WORD_SAVE',
-        entry: {
-          word: card.result.word || card.word,
-          lang: card.result.lang,
-          target: card.result.target,
-          lemma: entry.lemma,
-          pos: entry.pos,
-          formNote: entry.formNote,
-          translations: (entry.translations || []).map((t) => t.text),
-          definitions: (entry.definitions || []).map((d) => d.text),
-          sentence: card.sentence,
-          time: card.time,
-          mediaKey: deriveMediaKey(),
-          ai: state.wordCard.ai || null
-        }
-      });
-    } catch {
-      // Service worker unavailable
-    }
+    const raw = rawFilmTitle();
+    const filmTitle = wordAi ? await Promise.race([wordAi.filmTitle(raw), new Promise((r) => setTimeout(r, 3000, raw))]) : raw;
+    savedWord = {
+      seq,
+      entry: {
+        word: card.result.word || card.word,
+        lang: card.result.lang,
+        target: card.result.target,
+        lemma: entry.lemma,
+        pos: entry.pos,
+        formNote: entry.formNote,
+        translations: (entry.translations || []).map((t) => t.text),
+        definitions: (entry.definitions || []).map((d) => d.text),
+        sentence: card.sentence,
+        time: card.time,
+        mediaKey: deriveMediaKey(),
+        filmTitle,
+        ai: state.wordCard?.ai?.status === 'ready' ? state.wordCard.ai : null
+      }
+    };
+    savedWord.sent = chrome.runtime.sendMessage({ type: 'WORD_SAVE', entry: savedWord.entry }).catch(() => null);
+    const res = await savedWord.sent;
     if (seq !== wordCardSeq || !state.wordCard) return;
     state.wordCard = { ...state.wordCard, saveState: res?.ok ? 'saved' : 'error' };
     scheduleRender();

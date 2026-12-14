@@ -44,6 +44,26 @@ assert.ok(md.startsWith('# La grande bellezza\n\n## parlare\n- clicked: parlavo\
 assert.ok(md.includes('# Other\n\n## ciao\n'));
 assert.ok(!/## ciao\n- clicked/.test(md) && !md.includes('- form:\n'));
 
+// ai: saved first without (AI still running), then re-saved with it -> filled; never overwritten.
+const ai = { status: 'ready', lineTranslation: 'I was talking about this.', lineVariations: ['Ti stavo parlando di questo.'],
+  explanation: 'Imperfect: ongoing action.', usageNote: 'Common meaning.',
+  examples: [{ text: 'Parlavo con lui.', translation: 'I was talking to him.' }, { text: 'Ne parlavo ieri.', translation: '' }],
+  commonExamples: [], related: [{ text: 'chiacchierare', gloss: 'to chat' }, 'dire'], pitfalls: ['not "parlato"'] };
+await S.saveWord({ ...base, ai });
+await S.saveWord({ ...base, ai: { ...ai, lineTranslation: 'other' } });
+all = await S.listWords();
+assert.equal(all[0].ai.lineTranslation, 'I was talking about this.');
+const back = S.toAnkiTsv([all[0]]).split('\n')[3].split('\t')[1];
+assert.equal(back, 'imperfect of parlare<br>reden; sprechen<br><i>pronunciare parole</i><br>I was talking about this.'
+  + '<br>Common meaning.<br>Parlavo con lui. — I was talking to him.<br>Ne parlavo ieri.');
+const md2 = S.toMarkdown([all[0]]);
+assert.ok(md2.includes('- definition: pronunciare parole\n- line translation: I was talking about this.\n'
+  + '- better wording: Ti stavo parlando di questo.\n- explanation: Imperfect: ongoing action.\n- usage: Common meaning.\n'
+  + '- examples: Parlavo con lui. — I was talking to him.; Ne parlavo ieri.\n- related: chiacchierare — to chat; dire\n'
+  + '- pitfalls: not "parlato"\n- context:'), md2);
+assert.ok(!md2.includes('common meaning examples'));
+assert.ok(S.toMarkdown([{ ...all[0], ai: { related: ['old', 'strings'] } }]).includes('- related: old; strings\n'));
+
 await S.markExported([all[0].id], 'anki');
 all = await S.listWords();
 assert.equal(S.filterWords(all, { onlyNew: true, format: 'anki' }).length, 1);

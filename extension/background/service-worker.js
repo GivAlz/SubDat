@@ -68,6 +68,7 @@ const DEFAULT_SETTINGS = {
   fullscreenFontSize: null,
   fullscreenCaptionWidth: null,
   wordLookupEnabled: true,
+  wordAiWarmUp: false, // pre-load the on-device AI model when subtitles start (extra RAM)
   wordTargetLang: 'en'
 };
 
@@ -1038,7 +1039,7 @@ async function startLookahead({
     await ensureAudioLangProbe(createdViewerTabId);
     await chrome.scripting.executeScript({
       target: { tabId: createdViewerTabId },
-      files: ['content/overlay-renderer.js', 'content/overlay.js']
+      files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
     });
 
     const latestAfterInject = await getSession();
@@ -2197,7 +2198,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Saved words keep sentence/film/time even on DRM sites (explicit user choice): no DRM blanking here.
           const e = message.entry || {};
           const session = await getSession();
-          const filmTitle = cleanFilmTitle(sender.tab?.title || session.activeTabTitle, e.mediaKey);
+          // The overlay sends the player/AI-cleaned title when it has one; the tab title otherwise.
+          const filmTitle = cleanFilmTitle(String(e.filmTitle || '').trim() || sender.tab?.title || session.activeTabTitle, e.mediaKey);
           const { mediaKey, ...rest } = e;
           const id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '' });
           sendResponse({ ok: true, id });
