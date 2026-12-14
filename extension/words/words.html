@@ -3,37 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SubDat · Words</title>
+  <title>SubDat</title>
   <link rel="icon" href="../icons/icon-48.png">
   <link rel="stylesheet" href="words.css">
 </head>
 <body>
-  <aside id="side" class="side" aria-label="Filters"></aside>
+  <aside id="side" class="side" data-i18n-aria-label="words_filters_label"></aside>
   <div class="main">
     <header class="bar">
-      <h1 id="view-title">All titles</h1>
+      <h1 id="view-title"></h1>
       <span id="view-sub" class="muted"></span>
       <span class="sp"></span>
-      <input id="search" class="search" type="search" placeholder="Search words, translations, titles…" aria-label="Search">
+      <input id="search" class="search" type="search" data-i18n-placeholder="words_search_placeholder" data-i18n-aria-label="words_search_label">
     </header>
     <main id="content" class="content"></main>
-    <p id="empty" class="empty muted" hidden>No saved words yet. Double-click a subtitle word while watching and press Save.</p>
+    <p id="empty" class="empty muted" data-i18n="words_empty" hidden></p>
     <footer class="exportbar">
       <span id="scope" class="muted"></span>
       <span id="ai-tools" class="row" hidden>
-        <button id="ai-btn" class="btn" type="button">Add AI notes (0)</button>
-        <button id="ai-stop" class="btn ghost" type="button" hidden>Stop</button>
+        <button id="ai-btn" class="btn" type="button"></button>
+        <button id="ai-stop" class="btn ghost" type="button" data-i18n="words_stop" hidden></button>
         <span id="ai-progress" class="muted small" role="status"></span>
       </span>
       <span class="sp"></span>
-      <label class="check"><input id="only-new" type="checkbox" checked> Only not exported</label>
-      <label id="export-ai-field" class="check" hidden><input id="export-ai" type="checkbox"> Add missing AI notes first</label>
-      <button id="export-md" class="btn" type="button">Markdown</button>
-      <button id="export-anki" class="btn primary" type="button">Anki (TSV)</button>
+      <label class="check"><input id="only-new" type="checkbox" checked> <span data-i18n="words_only_new"></span></label>
+      <label id="export-ai-field" class="check" hidden><input id="export-ai" type="checkbox"> <span data-i18n="words_export_ai"></span></label>
+      <button id="export-md" class="btn" type="button" data-i18n="words_export_md"></button>
+      <button id="export-anki" class="btn primary" type="button" data-i18n="words_export_anki"></button>
       <span id="export-hint" class="muted small" role="status"></span>
     </footer>
   </div>
   <datalist id="collections"></datalist>
+  <script src="../i18n.js"></script>
   <script src="../content/word-ai.js"></script>
   <script src="words.js" type="module"></script>
 </body>

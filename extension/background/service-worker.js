@@ -7,8 +7,10 @@
 import {
   normalizeAudioLanguage,
   resolveEffectiveLanguages,
-  detectTextLanguage
+  detectTextLanguage,
+  COHERE_EXPLICIT_LANGUAGES
 } from './lang-detect.js';
+import '../i18n.js'; // globalThis.__subdatI18n
 import { mediaPageChanged } from './media-nav.js';
 import { saveWord, applyAiNotes, cleanFilmTitle, noteFilm, filmIdOf, WORDS_UPDATE_OPS } from './word-store.js';
 import { lookupInContext } from './dictionary.js';
@@ -77,8 +79,14 @@ const DEFAULT_SETTINGS = {
   wordAiGeminiModel: GEMINI_MODEL,
   wordAiWarmUp: false, // pre-load it when subtitles start (extra RAM); ignored when wordAiEnabled is off
   wordAiBackgroundNotes: false, // experimental: notes for saved words while watching, only while transcription keeps up
-  wordTargetLang: 'en'
+  // Translations default to the browser's language when it is one of the transcribed ones.
+  wordTargetLang: COHERE_EXPLICIT_LANGUAGES.has(chrome.i18n.getUILanguage().slice(0, 2)) ? chrome.i18n.getUILanguage().slice(0, 2) : 'en',
+  uiLang: 'auto' // interface language: 'auto' (the browser's) or one of __subdatI18n.UI_LANGS
 };
+
+const i18n = globalThis.__subdatI18n;
+// The offscreen document has no chrome.i18n: its errors arrive as { key, subs } and are worded here.
+const localize = (e) => (e && typeof e === 'object' && e.key ? i18n.t(e.key, e.subs || []) : e);
 
 // A live stream watched at least this far behind its edge gets Buffer Transcribe (popup.js has the same).
 const DELAYED_LIVE_MIN_SEC = 60;
@@ -251,7 +259,7 @@ async function ensureNativeServer() {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve({ ok: true }), 500);
     port.onDisconnect.addListener(() => {
-      const error = chrome.runtime.lastError?.message || 'Native host exited';
+      const error = chrome.runtime.lastError?.message || i18n.t('err_native_host_exited');
       if (nativeServerPort === port) nativeServerPort = null;
       clearTimeout(timer);
       resolve({ ok: false, error });
@@ -592,7 +600,7 @@ async function syncDynamicMseContentScript() {
       {
         // Draws the captions inside a fullscreen player frame (overlay-frame-host.js)
         id: DYNAMIC_FRAME_RENDERER_ID,
-        js: ['content/overlay-renderer.js', 'content/overlay-frame-host.js'],
+        js: ['i18n.js', 'content/overlay-renderer.js', 'content/overlay-frame-host.js'],
         matches,
         runAt: 'document_idle',
         world: 'ISOLATED',
@@ -810,7 +818,7 @@ async function startCapture({
 }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
-    return { ok: false, error: 'Capture transition already in progress.' };
+    return { ok: false, error: i18n.t('err_capture_busy') };
   }
 
   // If already capturing another tab, cleanly stop first
@@ -856,7 +864,7 @@ async function startCapture({
     });
 
     if (!offscreenResp?.ok) {
-      throw new Error(offscreenResp?.error || 'Offscreen audio capture failed to start.');
+      throw new Error(offscreenResp?.error || i18n.t('err_offscreen_capture_failed'));
     }
 
     await chrome.storage.session.set({
@@ -925,7 +933,7 @@ async function startLookahead({
 }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
-    return { ok: false, error: 'Capture transition already in progress.' };
+    return { ok: false, error: i18n.t('err_capture_busy') };
   }
 
   if (session.captureState === 'capturing') {
@@ -990,12 +998,12 @@ async function startLookahead({
     });
 
     if (!offscreenResp?.ok) {
-      throw new Error(offscreenResp?.error || 'Offscreen audio capture failed to start.');
+      throw new Error(offscreenResp?.error || i18n.t('err_offscreen_capture_failed'));
     }
 
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ['content/lookahead-lead.js']
+      files: ['i18n.js', 'content/lookahead-lead.js']
     });
 
     await sendToTab(tabId, {
@@ -1019,7 +1027,7 @@ async function startLookahead({
     const leadTab = await chrome.tabs.get(tabId);
     const targetUrl = tabUrl || leadTab.url;
     if (!targetUrl) {
-      throw new Error('Could not determine the tab URL for the Lookahead viewer tab.');
+      throw new Error(i18n.t('err_lookahead_no_url'));
     }
 
     const viewerTab = await chrome.tabs.create({
@@ -1039,7 +1047,7 @@ async function startLookahead({
 
     const loadResult = await waitForTabComplete(createdViewerTabId, 12000);
     if (loadResult.removed) {
-      throw new Error('Lookahead viewer tab was closed before it finished loading.');
+      throw new Error(i18n.t('err_lookahead_viewer_closed'));
     }
 
     const latestSession = await getSession();
@@ -1048,13 +1056,13 @@ async function startLookahead({
       latestSession.leadTabId !== tabId ||
       latestSession.viewerTabId !== createdViewerTabId
     ) {
-      return { ok: false, error: 'Lookahead startup was cancelled.' };
+      return { ok: false, error: i18n.t('err_lookahead_cancelled') };
     }
 
     await ensureAudioLangProbe(createdViewerTabId);
     await chrome.scripting.executeScript({
       target: { tabId: createdViewerTabId },
-      files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
+      files: ['i18n.js', 'content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
     });
 
     const latestAfterInject = await getSession();
@@ -1305,7 +1313,7 @@ async function resyncLeadTab() {
     session.captureMode !== 'lookahead' ||
     session.leadTabId == null
   ) {
-    return { ok: false, error: 'Lookahead mode is not currently active.' };
+    return { ok: false, error: i18n.t('err_lookahead_inactive') };
   }
 
   const leadTabId = session.leadTabId;
@@ -1344,7 +1352,7 @@ async function resyncLeadTab() {
   await chrome.tabs.reload(leadTabId);
   const loadResult = await waitForTabComplete(leadTabId, 12000);
   if (loadResult.removed) {
-    return { ok: false, error: 'Lead tab was closed during re-sync.' };
+    return { ok: false, error: i18n.t('err_resync_lead_closed') };
   }
 
   const latestSession = await getSession();
@@ -1353,13 +1361,13 @@ async function resyncLeadTab() {
     latestSession.captureMode !== 'lookahead' ||
     latestSession.leadTabId !== leadTabId
   ) {
-    return { ok: false, error: 'Lookahead session ended during re-sync.' };
+    return { ok: false, error: i18n.t('err_resync_session_ended') };
   }
 
   await ensureAudioLangProbe(leadTabId);
   await chrome.scripting.executeScript({
     target: { tabId: leadTabId },
-    files: ['content/lookahead-lead.js']
+    files: ['i18n.js', 'content/lookahead-lead.js']
   });
 
   await sendToTab(leadTabId, {
@@ -1395,12 +1403,12 @@ async function startCacheOnly({
 }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
-    return { ok: false, error: 'Capture transition already in progress.' };
+    return { ok: false, error: i18n.t('err_capture_busy') };
   }
 
   const normalizedMediaKey = typeof mediaKey === 'string' ? mediaKey.trim() : '';
   if (!normalizedMediaKey) {
-    return { ok: false, error: 'No video detected for cached subtitle playback.' };
+    return { ok: false, error: i18n.t('err_cache_no_video') };
   }
 
   const resolvedIsDrm = Boolean(isDrm || isDrmMediaKey(normalizedMediaKey) || isDrmUrl(tabUrl));
@@ -1410,7 +1418,7 @@ async function startCacheOnly({
     ephemeral: resolvedIsDrm
   });
   if (!Array.isArray(cache.cues) || cache.cues.length === 0) {
-    return { ok: false, error: 'No cached subtitles found for this video and language.' };
+    return { ok: false, error: i18n.t('err_cache_none') };
   }
 
   if (session.captureState === 'capturing') {
@@ -1476,7 +1484,7 @@ async function startMseLookahead({
 }) {
   const session = await getSession();
   if (session.captureState === 'starting' || session.captureState === 'stopping') {
-    return { ok: false, error: 'Capture transition already in progress.' };
+    return { ok: false, error: i18n.t('err_capture_busy') };
   }
 
   // The popup offers Live Transcribe at the edge of a live stream; this catches a stream
@@ -1487,7 +1495,7 @@ async function startMseLookahead({
   if (probe?.isLive && !liveDelayed) {
     return {
       ok: false,
-      error: 'Live stream: nothing is buffered ahead at the live edge. Go back 5–10 min in the player for Buffer Transcribe, or use Live Transcribe.'
+      error: i18n.t('err_live_edge_no_buffer')
     };
   }
 
@@ -1549,7 +1557,7 @@ async function startMseLookahead({
     });
 
     if (!offscreenResp?.ok) {
-      throw new Error(offscreenResp?.error || 'Offscreen MSE pre-loading failed to start.');
+      throw new Error(offscreenResp?.error || i18n.t('err_offscreen_mse_failed'));
     }
 
     await chrome.storage.session.set({
@@ -1742,7 +1750,7 @@ async function handleAsrEvent(tabId, payload) {
   }
 
   if (payload.type === 'error') {
-    const errText = payload.message || 'ASR backend error';
+    const errText = localize(payload.message) || i18n.t('err_asr_backend');
     await chrome.storage.session.set({ lastError: errText });
     if (session.captureState === 'capturing' && overlayTabId != null) {
       await sendToTab(overlayTabId, { type: 'OVERLAY_STATUS', status: 'error', message: errText });
@@ -1936,7 +1944,7 @@ async function handleAsrEvent(tabId, payload) {
 chrome.runtime.onStartup.addListener(async () => {
   const { browserModel } = await chrome.storage.local.get('browserModel');
   if (browserModel?.state === 'downloading') {
-    await chrome.storage.local.set({ browserModel: { ...browserModel, state: 'error', error: 'Download interrupted; start it again.' } });
+    await chrome.storage.local.set({ browserModel: { ...browserModel, state: 'error', error: i18n.t('err_model_download_interrupted') } });
   }
 });
 
@@ -1948,7 +1956,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   // An extension reload/update kills the offscreen document mid-download.
   const { browserModel } = await chrome.storage.local.get('browserModel');
   if (browserModel?.state === 'downloading') {
-    await chrome.storage.local.set({ browserModel: { ...browserModel, state: 'error', error: 'Download interrupted, retry.' } });
+    await chrome.storage.local.set({ browserModel: { ...browserModel, state: 'error', error: i18n.t('err_model_download_interrupted') } });
   }
   await chrome.storage.session.set(DEFAULT_SESSION);
   try {
@@ -2034,7 +2042,7 @@ chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
     await ensureAudioLangProbe(updatedTabId);
     await chrome.scripting.executeScript({
       target: { tabId: updatedTabId },
-      files: ['content/lookahead-lead.js']
+      files: ['i18n.js', 'content/lookahead-lead.js']
     });
 
     await sendToTab(updatedTabId, {
@@ -2329,12 +2337,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               ? message.mediaKey.trim()
               : null;
           if (!mediaKey) {
-            sendResponse({ ok: false, error: 'Could not determine a video key for this tab.' });
+            sendResponse({ ok: false, error: i18n.t('err_no_video_key') });
             break;
           }
           const parsedCues = parseSrtToCues(message.srtText || '');
           if (parsedCues.length === 0) {
-            sendResponse({ ok: false, error: 'No valid subtitle cues found in the .srt file.' });
+            sendResponse({ ok: false, error: i18n.t('err_srt_no_cues') });
             break;
           }
 
@@ -2417,7 +2425,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'ENSURE_SERVER': {
           const { engine } = await getSettings();
           sendResponse(engine === 'browser'
-            ? { ok: false, skipped: true, engine, error: 'Native server not used (engine: browser)' }
+            ? { ok: false, skipped: true, engine, error: i18n.t('err_native_not_used') }
             : await ensureNativeServer());
           break;
         }
@@ -2450,6 +2458,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'STOP_CAPTURE': {
           const result = await stopCapture();
           sendResponse(result);
+          break;
+        }
+
+        case 'I18N_MESSAGES': {
+          // For content scripts, which can't fetch extension files (i18n.js).
+          const code = globalThis.__subdatI18n.UI_LANGS.includes(message.lang) ? message.lang : 'en';
+          const res = await fetch(chrome.runtime.getURL(`_locales/${code}/messages.json`));
+          sendResponse(await res.json());
           break;
         }
 
@@ -3236,7 +3252,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           const patch = { wsState: message.state };
           if (message.engine) patch.activeEngine = message.engine;
-          if (message.error) patch.lastError = message.error;
+          const error = localize(message.error);
+          if (error) patch.lastError = error;
           else if (message.state === 'connected') patch.lastError = '';
           await chrome.storage.session.set(patch);
           await updateBadge(session.captureState, message.state, session.captureMode);
@@ -3245,7 +3262,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             await sendToTab(overlayTabId, {
               type: 'OVERLAY_STATUS',
               status: message.state,
-              message: message.error || ''
+              message: error || ''
             });
           }
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });

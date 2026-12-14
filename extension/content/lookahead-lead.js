@@ -15,6 +15,8 @@
   if (window.__subdatLeadInstalled) return;
   window.__subdatLeadInstalled = true;
 
+  // Interface strings: i18n.js when injected with this file, else chrome.i18n (the browser's language).
+  const t = (key, ...subs) => globalThis.__subdatI18n?.t(key, ...subs) ?? chrome.i18n.getMessage(key, subs.map(String));
   const STYLE_ID = 'subdat-lead-style';
   const BANNER_HOST_ID = 'subdat-lead-banner-host';
   const SYNC_THROTTLE_MS = 500;
@@ -429,7 +431,7 @@
         }
       </style>
       <div class="cover" role="status" aria-live="polite">
-        <h1 class="title">This is a service tab for SubDat</h1>
+        <h1 class="title"></h1>
         <p class="subtitle"></p>
         <p class="status-line"></p>
       </div>
@@ -445,17 +447,17 @@
 
   function updateBannerText() {
     if (coverTitleEl) {
-      coverTitleEl.textContent = 'This is a service tab for SubDat';
+      coverTitleEl.textContent = t('overlay_lead_title');
     }
     if (coverSubtitleEl) {
       const speedText = formatSpeedLabel(targetPlaybackRate);
-      coverSubtitleEl.textContent = `Transcribing audio ahead at ${speedText}× speed for your main viewing tab. Keep this tab open — audio is muted here.`;
+      coverSubtitleEl.textContent = t('overlay_lead_subtitle', speedText);
     }
     if (!coverStatusEl) return;
 
     const video = boundVideo && boundVideo.isConnected ? boundVideo : null;
     if (!video) {
-      coverStatusEl.textContent = 'Waiting for video...';
+      coverStatusEl.textContent = t('overlay_lead_waiting');
       return;
     }
 
@@ -467,15 +469,14 @@
 
     if (video.paused) {
       coverStatusEl.textContent = pausedByThrottle
-        ? `Paused (buffer full) · ${clock}`
-        : `Paused · ${clock}${progressSuffix}`;
+        ? t('overlay_lead_paused_full', clock)
+        : t('overlay_lead_paused', `${clock}${progressSuffix}`);
     } else {
       const rate =
         Number.isFinite(video.playbackRate) && video.playbackRate > 0
           ? video.playbackRate
           : targetPlaybackRate;
-      const prefix = didFallbackSpeed ? 'Fallback' : 'Active';
-      coverStatusEl.textContent = `${prefix} · ${rate.toFixed(1)}× · ${clock}${progressSuffix}`;
+      coverStatusEl.textContent = t(didFallbackSpeed ? 'overlay_lead_fallback' : 'overlay_lead_active', rate.toFixed(1), `${clock}${progressSuffix}`);
     }
   }
 

@@ -4,6 +4,10 @@ globalThis.chrome = { storage: { local: {
   get: async (k) => ({ [k]: db[k] }),
   set: async (o) => Object.assign(db, structuredClone(o))
 } } };
+// Export text comes from the English messages.json, as in the extension.
+await import('../extension/i18n.js');
+const { readFileSync } = await import('node:fs');
+globalThis.__subdatI18n.useMessages(JSON.parse(readFileSync(new URL('../extension/_locales/en/messages.json', import.meta.url), 'utf8')));
 const S = await import('../extension/background/word-store.js');
 
 const c = S.cleanFilmTitle;
@@ -211,4 +215,8 @@ const two = { ...all[0], contexts: [{ ...all[0].contexts[0], filmKey: 'a', filmT
   { ...all[0].contexts[0], filmKey: 'b', filmTitle: 'Other', sentence: 'Due.' }] };
 const mdColl = S.toMarkdown([two], { film: (c) => c.filmKey === 'a', title: 'Dark' });
 assert.ok(mdColl.startsWith('# Dark\n') && mdColl.includes('Uno.') && !mdColl.includes('Due.'), mdColl);
+// Export headings and labels follow the interface language.
+globalThis.__subdatI18n.useMessages({ export_saved_words: { message: 'Parole salvate' }, export_pos_verb: { message: 'verbo' } }, 'it');
+const mdIt = S.toMarkdown(all);
+assert.ok(mdIt.startsWith('# Parole salvate\n\n## ') && mdIt.includes('\n*verbo* · '), mdIt);
 console.log('word-store ok');

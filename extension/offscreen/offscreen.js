@@ -232,7 +232,9 @@ function toHealthUrl(httpOrWsUrl) {
   return toWebSocketUrl(httpOrWsUrl).replace(/^ws/i, 'http').replace(/\/ws$/, '/health');
 }
 
-const NO_ENGINE_ERROR = 'No transcription engine: install the native server or download the browser model.';
+// Errors for the user travel as { key, subs } (_locales messages): this document has no chrome.i18n,
+// the service worker words them (localize).
+const NO_ENGINE_ERROR = { key: 'err_no_engine' };
 
 // settings.engine: 'native' | 'browser' | 'auto' (native if /health answers, else the
 // downloaded browser model). null: auto found neither.
@@ -329,7 +331,7 @@ async function connectWebSocket() {
       type: 'OFFSCREEN_WS_STATE',
       tabId: currentTabId,
       state: 'error',
-      error: `Invalid server URL: ${err.message}`
+      error: { key: 'err_invalid_server_url', subs: [err.message] }
     });
     return;
   }
@@ -392,7 +394,7 @@ async function connectWebSocket() {
       tabId: currentTabId,
       state: 'error',
       error: ws?.lastError ||
-        (picked ? `Cannot reach local ASR server at ${wsUrl}. Make sure start-server.sh is running.` : NO_ENGINE_ERROR)
+        (picked ? { key: 'err_server_unreachable', subs: [wsUrl] } : NO_ENGINE_ERROR)
     });
   };
 
