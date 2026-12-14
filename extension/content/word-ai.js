@@ -1,8 +1,10 @@
 /**
- * SubDat "AI in context" for the word card: Chrome's built-in model (Prompt API, `LanguageModel`),
- * run here in the content script (the API is exposed on Window in the isolated world too, so no
- * messaging). Injected after overlay-renderer.js and before overlay.js, which uses
- * globalThis.__subdatWordAi. The prompts are the plain templates at the top: tweak freely.
+ * SubDat "AI in context": Chrome's built-in model (Prompt API, `LanguageModel`), exposed as
+ * globalThis.__subdatWordAi. Runs in the content script (the API is on Window in the isolated world
+ * too, so no messaging; injected after overlay-renderer.js, before overlay.js) for the live card's
+ * meaning pick and "Explain with AI", and in the popup page for the deferred "Add AI notes".
+ * Nothing here runs unless a caller asks (setting wordAiEnabled). The prompts are the plain
+ * templates at the top: tweak freely.
  */
 (() => {
   if (globalThis.__subdatWordAi) return;
@@ -38,7 +40,12 @@ Fill these fields:
 - examples: 2-3 new ${v.src} sentences using the word with the same meaning as in this line, each with its ${v.tgt} translation.
 - commonExamples: only if the meaning here is rare or colloquial, 1-2 ${v.src} sentences using the word's most common meaning, each with its ${v.tgt} translation; otherwise [].
 - related: up to 4 common or interesting ${v.src} expressions with the same or a related meaning, each with a short ${v.tgt} gloss.
-- pitfalls: up to 3 common mistakes or misunderstandings for a ${v.tgt} speaker (false friends, confusions), in ${v.tgt}; otherwise [].`;
+- pitfalls: up to 3 common mistakes or misunderstandings for a ${v.tgt} speaker (false friends, confusions), in ${v.tgt}; otherwise [].
+- lemma: the dictionary form of "${v.word}" in ${v.src} (for example the infinitive of a verb).
+- pos: its part of speech, in English (noun, verb, adjective...).`;
+
+  const translateLinePrompt = (v) => `SOURCE language: ${v.src}. TARGET language: ${v.tgt}.
+Translate this subtitle line naturally into ${v.tgt}: "${v.sentence}"`;
 
   const TITLE_SYSTEM_PROMPT = `You extract the film or show name from a browser tab or video player title.
 Remove site names (Netflix, YouTube, Prime Video, Disney+...), "Watch", notification counts like "(3)" and other page noise.
@@ -68,10 +75,13 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       examples: pairs('text', 'translation', 3),
       commonExamples: pairs('text', 'translation', 2),
       related: pairs('text', 'gloss', 4),
-      pitfalls: strings(3)
+      pitfalls: strings(3),
+      lemma: { type: 'string' },
+      pos: { type: 'string' }
     },
     required: ['lineTranslation', 'explanation']
   };
+  const TRANSLATE_SCHEMA = { type: 'object', properties: { translation: { type: 'string' } }, required: ['translation'] };
   const TITLE_SCHEMA = { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] };
 
   // ---------------------------------------------------------------- pure helpers
@@ -112,7 +122,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     }).join('\n');
   }
 
-  // Picked entry first; its picked senses first, marked picked. Bad indices (1-based) -> result unchanged.
+  // Picked entry first, marked fits; its picked senses first, marked picked. Bad indices (1-based) -> result unchanged.
   function applyPick(result, pick) {
     const entries = result?.entries || [];
     const ei = Number.isInteger(pick?.entry) ? pick.entry - 1 : -1;
@@ -125,8 +135,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       .map((n) => n - 1)
       .filter((n) => n >= 0 && n < Math.min(list.length, MAX_SENSES)))
       .slice(0, 2);
-    if (ei === 0 && idx.length === 0) return result;
-    const picked = { ...entry, [key]: [...idx.map((n) => ({ ...list[n], picked: true })), ...list.filter((_, n) => !idx.includes(n))] };
+    const picked = { ...entry, fits: true, [key]: [...idx.map((n) => ({ ...list[n], picked: true })), ...list.filter((_, n) => !idx.includes(n))] };
     return { ...result, entries: [picked, ...entries.filter((_, n) => n !== ei)] };
   }
 
@@ -162,7 +171,9 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       examples: pairList(r.examples, 'text', 'translation', 3),
       commonExamples: pairList(r.commonExamples, 'text', 'translation', 2),
       related: pairList(r.related, 'text', 'gloss', 4),
-      pitfalls: strList(r.pitfalls, 3)
+      pitfalls: strList(r.pitfalls, 3),
+      lemma: str(r.lemma).slice(0, 60), // for entries the dictionary didn't know (word-store applyAiNotes)
+      pos: str(r.pos).slice(0, 30)
     };
   }
 
@@ -184,6 +195,9 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       return 'unavailable';
     }
   };
+
+  // False when the model can't run on this device for these languages (downloadable counts as usable).
+  const usable = async (lang, target) => (await availability(sessionOptions(lang, target))) !== 'unavailable';
 
   // One base session per declared language pair (the model load is the slow part: ~25 s the first time);
   // every query runs on a clone so it starts from the bare system prompt.
@@ -209,50 +223,73 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     if ((await availability(sessionOptions('en', 'en'))) === 'available') baseSession('en', 'en').catch(() => {});
   }
 
-  // Pick + explain for a looked-up card. update(patch) gets { ai } and { result } (reordered by the pick)
-  // patches; nothing after signal aborts. No API / model unavailable on this device -> no update at all.
-  async function run({ word, sentence, result, signal }, update) {
-    const emit = (patch) => {
-      if (!signal?.aborted) update(patch);
-    };
-    const { lang, target } = result;
-    const experimental = isExperimental(lang, target);
+  // One prompt on a clone of the language pair's base session. onLoading(note) is called once the model
+  // is known to be usable here, before the possibly slow load ('' when already loaded). Returns the
+  // reply, or null when the model can't run on this device; throws on prompt failure or abort.
+  async function ask(lang, target, text, schema, { signal, onLoading } = {}) {
     const avail = await availability(sessionOptions(lang, target));
-    if (avail === 'unavailable') return;
-    const note = avail !== 'available' ? 'AI model downloading…' : loaded.has(baseKey(lang, target)) ? '' : 'Loading AI model…';
-    emit({ ai: { status: 'loading', experimental, note } });
+    if (avail === 'unavailable' || signal?.aborted) return null;
+    const key = baseKey(lang, target);
+    onLoading?.(avail !== 'available' ? 'AI model downloading…' : loaded.has(key) ? '' : 'Loading AI model…');
     try {
-      const base = await baseSession(lang, target);
-      const ask = async (text, schema) => {
-        const s = await base.clone({ signal });
-        try {
-          return await s.prompt(text, { responseConstraint: schema, signal });
-        } finally {
-          s.destroy();
-        }
-      };
-      const v = { src: langName(lang), tgt: langName(target), sentence, word, lemma: result.entries?.[0]?.lemma };
-      if (needsPick(result)) {
-        ask(pickPrompt({ ...v, candidates: candidatesText(result) }), PICK_SCHEMA)
-          .then((r) => {
-            const next = applyPick(result, parse(r));
-            if (next !== result) emit({ result: next });
-          })
-          .catch(() => {});
+      const s = await (await baseSession(lang, target)).clone({ signal });
+      try {
+        return await s.prompt(text, { responseConstraint: schema, signal });
+      } finally {
+        s.destroy();
       }
-      const ai = normalizeExplain(await ask(explainPrompt(v), EXPLAIN_SCHEMA), sentence);
-      emit({ ai: ai ? { ...ai, experimental } : { status: 'unavailable', experimental } });
-    } catch {
+    } catch (err) {
       if (!signal?.aborted) {
         // e.g. session evicted: recreate next time
-        bases.delete(baseKey(lang, target));
-        loaded.delete(baseKey(lang, target));
+        bases.delete(key);
+        loaded.delete(key);
       }
-      emit({ ai: { status: 'unavailable', experimental } });
+      throw err;
     }
   }
 
-  // Film/show name from a raw tab or player title, once per distinct raw title. Falls back to the raw title.
+  const vars = ({ word, lemma, sentence, lang, target }) => ({ src: langName(lang), tgt: langName(target), sentence, word, lemma });
+
+  // Live card: which dictionary meaning fits the line. The reordered result (picked entry first, marked
+  // fits), or null: nothing to choose, model not usable here, bad answer or aborted.
+  async function pick({ word, sentence, result, signal }, onLoading) {
+    if (!needsPick(result)) return null;
+    try {
+      const v = vars({ word, sentence, lemma: result.entries[0].lemma, lang: result.lang, target: result.target });
+      const reply = await ask(result.lang, result.target, pickPrompt({ ...v, candidates: candidatesText(result) }), PICK_SCHEMA, { signal, onLoading });
+      const next = reply == null || signal?.aborted ? result : applyPick(result, parse(reply));
+      return next === result ? null : next;
+    } catch {
+      return null;
+    }
+  }
+
+  // Full notes for a word in its line (card button, popup "Add AI notes"): the card's ai shape
+  // ({ status: 'ready' | 'unavailable', experimental, ... }), or null when the model can't run here.
+  async function explain({ word, lemma, sentence, lang, target, signal }, onLoading) {
+    const experimental = isExperimental(lang, target);
+    try {
+      const reply = await ask(lang, target, explainPrompt(vars({ word, lemma, sentence, lang, target })), EXPLAIN_SCHEMA, { signal, onLoading });
+      if (reply == null) return null;
+      const ai = normalizeExplain(reply, sentence);
+      return ai ? { ...ai, experimental } : { status: 'unavailable', experimental };
+    } catch {
+      return { status: 'unavailable', experimental };
+    }
+  }
+
+  // Natural target-language translation of one line (popup "Add AI notes", contexts without one); '' on failure.
+  async function translateLine({ sentence, lang, target, signal }) {
+    try {
+      const reply = await ask(lang, target, translateLinePrompt(vars({ sentence, lang, target })), TRANSLATE_SCHEMA, { signal });
+      return str(parse(reply)?.translation);
+    } catch {
+      return '';
+    }
+  }
+
+  // Film/show name from a raw tab or player title (popup "Add AI notes"), once per distinct raw title.
+  // '' when the model finds none; the raw title when the model can't run.
   const titles = new Map();
   function filmTitle(raw) {
     raw = String(raw || '').trim();
@@ -275,10 +312,138 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     return titles.get(raw);
   }
 
+  // ---------------------------------------------------------------- "Test AI on this machine" (popup)
+
+  // Fixed samples per source language: [clicked word, line, [[lemma, pos, 'sense; sense; ...'], ...]].
+  const BENCH_SAMPLES = {
+    en: [
+      ['fired', 'He got fired after the meeting.', [['fire', 'verb', 'to shoot; to dismiss from a job; to bake pottery'], ['fired', 'adjective', 'baked']]],
+      ['bank', 'We sat on the river bank all afternoon.', [['bank', 'noun', 'financial institution; edge of a river; supply']]],
+      ['runs', 'She runs a small bakery downtown.', [['run', 'verb', 'to move quickly on foot; to manage; to operate']]]
+    ],
+    es: [
+      ['banco', 'Nos sentamos en un banco del parque.', [['banco', 'noun', 'bank; bench; school of fish']]],
+      ['coger', 'Voy a coger el autobús de las ocho.', [['coger', 'verb', 'to take; to catch; to grab']]],
+      ['tiempo', 'Hace buen tiempo hoy.', [['tiempo', 'noun', 'time; weather; tempo']]]
+    ],
+    de: [
+      ['Kohle', 'Hast du genug Kohle für das Konzert?', [['Kohle', 'noun', 'coal; charcoal; money']]],
+      ['Bank', 'Er sitzt auf der Bank vor dem Haus.', [['Bank', 'noun', 'bank; bench']]],
+      ['zieht', 'Es zieht hier, mach das Fenster zu.', [['ziehen', 'verb', 'to pull; to move house; to be draughty']]]
+    ],
+    fr: [
+      ['temps', "Il fait beau temps aujourd'hui.", [['temps', 'noun', 'time; weather; tense']]],
+      ['louer', 'On va louer une voiture pour le week-end.', [['louer', 'verb', 'to rent; to praise']]],
+      ['glace', 'Je voudrais une glace à la vanille.', [['glace', 'noun', 'ice; ice cream; mirror']]]
+    ],
+    ja: [
+      ['聞いて', '駅への道を聞いてもいいですか。', [['聞く', 'verb', 'to hear; to listen; to ask']]],
+      ['かけて', '眼鏡をかけて新聞を読む。', [['掛ける', 'verb', 'to hang; to put on (glasses); to call']]],
+      ['甘すぎる', 'このケーキは甘すぎる。', [['甘い', 'adjective', 'sweet; lenient; naive']]]
+    ]
+  };
+  const benchSample = ([word, sentence, entries], lang, target) => ({
+    word, sentence, lemma: entries[0][0],
+    result: { word, lang, target, entries: entries.map(([lemma, pos, senses]) => ({ lemma, pos, translations: senses.split('; ').map((text) => ({ text })), definitions: [] })) }
+  });
+
+  // ponytail: verdict thresholds are first guesses until tuned on real machines: a pick under 2.5 s
+  // feels live; background notes are fine while transcription loses at most 15 % and stays >= 2x real time.
+  const BENCH_PICK_OK_MS = 2500;
+  const BENCH_MAX_SLOWDOWN_PCT = 15;
+  const BENCH_MIN_SPEED = 2; // SLOW_CHUNK_SPEED in the service worker
+  const BENCH_IMPACT_MS = 20000; // each of the baseline and the AI-loaded transcription windows
+
+  const median = (a) => {
+    const v = a.filter(Number.isFinite).sort((x, y) => x - y);
+    const m = v.length >> 1;
+    return v.length ? (v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2) : null;
+  };
+
+  // Transcription speed (x real time) from the service worker's speedStats.recent samples ({ audioSec, ms, at }) in [from, to].
+  function speedBetween(samples, from, to) {
+    const inside = (samples || []).filter((x) => x.at >= from && x.at <= to && x.ms > 0 && x.audioSec > 0);
+    if (inside.length < 2) return null;
+    const audio = inside.reduce((n, x) => n + x.audioSec, 0);
+    const ms = inside.reduce((n, x) => n + x.ms, 0);
+    return { speed: (audio * 1000) / ms, chunks: inside.length };
+  }
+
+  function benchVerdicts(r) {
+    const pick = r.pickMs == null ? 'unavailable' : r.pickMs <= BENCH_PICK_OK_MS ? 'OK' : 'slow';
+    const im = r.impact;
+    const bg = !im
+      ? 'not measured (start subtitles on a video to also measure the effect on transcription)'
+      : im.slowdownPct > BENCH_MAX_SLOWDOWN_PCT || im.during < BENCH_MIN_SPEED
+        ? `not recommended (slows transcription by ${Math.round(im.slowdownPct)}%)`
+        : 'OK';
+    return [
+      `Meaning pick while watching: ${pick}`,
+      `Background notes while watching: ${bg}`,
+      `Explain on demand: ${r.explainMs == null ? 'unavailable' : `~${Math.round(r.explainMs / 1000)} s`}`
+    ];
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const log = (...a) => console.info('[SubDat AI]', ...a);
+
+  // Model load, meaning pick (median of 3), explain (median of 2) in the user's languages (en when
+  // unsupported) and, when speedSamples is given (subtitles running somewhere), the transcription
+  // slowdown while explain prompts run back to back. progress(text) reports each step.
+  async function benchmark({ lang, target, progress = () => {}, speedSamples = null } = {}) {
+    const src = BENCH_SAMPLES[lang] ? lang : 'en';
+    const tgt = SUPPORTED.has(target) ? target : 'en';
+    const samples = BENCH_SAMPLES[src].map((x) => benchSample(x, src, tgt));
+    const r = { at: new Date().toISOString(), lang: src, target: tgt, availability: await availability(sessionOptions(src, tgt)), loadMs: null, pickMs: null, explainMs: null, impact: null, error: '' };
+    const time = async (label, fn) => {
+      const t0 = performance.now();
+      await fn();
+      const ms = Math.round(performance.now() - t0);
+      log(label, ms, 'ms');
+      return ms;
+    };
+    const pickOf = (x) => ask(src, tgt, pickPrompt({ ...vars({ ...x, lang: src, target: tgt }), candidates: candidatesText(x.result) }), PICK_SCHEMA);
+    const explainOf = (x) => ask(src, tgt, explainPrompt(vars({ ...x, lang: src, target: tgt })), EXPLAIN_SCHEMA);
+    if (r.availability === 'unavailable') return { ...r, verdicts: benchVerdicts(r) };
+    try {
+      progress('Loading the AI model…');
+      r.loadMs = await time('model load', () => baseSession(src, tgt));
+      const picks = [];
+      for (const [i, x] of samples.entries()) {
+        progress(`Meaning pick ${i + 1}/${samples.length}…`);
+        picks.push(await time('pick', () => pickOf(x)));
+      }
+      r.pickMs = median(picks);
+      const explains = [];
+      for (const [i, x] of samples.slice(0, 2).entries()) {
+        progress(`Explain ${i + 1}/2…`);
+        explains.push(await time('explain', () => explainOf(x)));
+      }
+      r.explainMs = median(explains);
+      if (speedSamples) {
+        progress('Transcription without AI (20 s)…');
+        const t0 = Date.now();
+        await sleep(BENCH_IMPACT_MS);
+        const t1 = Date.now();
+        const base = speedBetween(await speedSamples(), t0, t1);
+        progress('Transcription with AI running (20 s)…');
+        for (let i = 0; Date.now() - t1 < BENCH_IMPACT_MS; i += 1) await time('explain under load', () => explainOf(samples[i % 2]));
+        const during = speedBetween(await speedSamples(), t1, Date.now());
+        if (base && during) {
+          r.impact = { baseline: base.speed, during: during.speed, slowdownPct: Math.max(0, (1 - during.speed / base.speed) * 100) };
+        }
+      }
+    } catch (err) {
+      r.error = String(err?.message || err);
+    }
+    return { ...r, verdicts: benchVerdicts(r) };
+  }
+
   globalThis.__subdatWordAi = {
-    hasApi, warmUp, run, filmTitle,
+    hasApi, usable, warmUp, pick, explain, translateLine, filmTitle, benchmark, log,
     // pure, for scripts/test_word_ai.mjs
     sessionOptions, isExperimental, needsPick, candidatesText, applyPick, normalizeExplain, normalizeTitle,
+    median, speedBetween, benchVerdicts, BENCH_SAMPLES,
     pickPrompt, explainPrompt, titlePrompt, SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT
   };
 })();

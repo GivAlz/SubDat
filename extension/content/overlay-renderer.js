@@ -24,9 +24,13 @@
  *     wordLookup: boolean,         // double-clicking a caption word asks for a lookup
  *     wordCard: null | { word, sentence, status: 'loading' | 'ready' | 'error', error,
  *                        result: null | { lang, target, fallbackNote,
- *                                         entries: [{ lemma, pos, formNote, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }] },
+ *                                         entries: [{ lemma, pos, formNote, fits, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }] },
  *                        saveState: 'idle' | 'saving' | 'saved' | 'error',
- *                        ai: null | { status: 'loading' | 'ready' | 'unavailable', experimental, note,  // from word-ai.js
+ *                        canExplain: boolean,   // AI on: show "Explain with AI" (until ai is set)
+ *                        picking: string,       // non-empty while the AI chooses the meaning (fits: its choice)
+ *                        saved: null | { film, times },  // the word was saved before (Save adds this example)
+ *                        ai: null | { status: 'loading' | 'ready' | 'unavailable', experimental, note,  // from word-ai.js;
+ *                                     fromSaved,                                 // the saved entry's notes
  *                                     lineTranslation, lineVariations: [string], explanation, usageNote,
  *                                     examples: [{ text, translation }], commonExamples: [{ text, translation }],
  *                                     related: [{ text, gloss }], pitfalls: [string] } }
@@ -40,6 +44,7 @@
  *   { type: 'wordLookup', word, sentence }         // a caption word was double-clicked
  *   { type: 'wordCardClose' }                      // ✕, Esc or a click outside the overlay
  *   { type: 'wordSave' }
+ *   { type: 'wordExplain' }                        // "Explain with AI"
  *
  * Pure layout helpers are also exposed as globalThis.__subdatOverlayLayout.
  */
@@ -581,6 +586,7 @@
     let latencyEl = null;
     let cardEl = null;
     let cardKey = ''; // JSON of the word card last drawn ('' = closed)
+    let flashedFor = ''; // the card (word|time) whose AI-picked entry already had its move-to-top flash
     let model = { visible: false }; // last model rendered (a hidden one keeps the last settings)
     let position = null; // { x, y } once user drags; renderer-local, not persisted
     let lastRenderedSpeakerId = null;
@@ -947,13 +953,40 @@
               color: #fde68a;
             }
 
+            .wc-small {
+              font-size: 0.85em;
+            }
+
+            .wc-fits {
+              margin-inline-start: 6px;
+              font-size: 0.8em;
+              color: #fde68a;
+            }
+
+            /* The AI-picked entry moving to the top of the card. */
+            .wc-flash {
+              animation: wc-flash 0.9s ease-out;
+            }
+
+            @keyframes wc-flash {
+              from {
+                transform: translateY(14px);
+                background: rgba(253, 230, 138, 0.22);
+              }
+              to {
+                transform: none;
+                background: transparent;
+              }
+            }
+
             .word-ai {
               margin-block-start: 8px;
               padding-block-start: 6px;
               border-block-start: 1px solid rgba(255, 255, 255, 0.12);
             }
 
-            .wc-save {
+            .wc-save,
+            .wc-explain {
               margin-block-start: 8px;
               font-size: 0.95em;
             }
@@ -972,6 +1005,10 @@
               .toolbar,
               .caption-box {
                 transition: none;
+              }
+
+              .wc-flash {
+                animation: none;
               }
             }
           }
@@ -1210,6 +1247,7 @@
         const action = e.target.closest('button[data-action]')?.dataset.action;
         if (action === 'close') onAction({ type: 'wordCardClose' });
         else if (action === 'save') onAction({ type: 'wordSave' });
+        else if (action === 'explain') onAction({ type: 'wordExplain' });
       });
     }
 
@@ -1271,11 +1309,21 @@
       } else if (entries.length === 0) {
         addEl(cardEl, 'p', 'wc-muted', 'No entry found');
       }
+      if (card.saved) {
+        const n = card.saved.times;
+        addEl(cardEl, 'p', 'wc-muted wc-small', ['Saved before', card.saved.film, `${n} time${n === 1 ? '' : 's'}`].filter(Boolean).join(' · '));
+      }
+      if (card.picking) addEl(cardEl, 'p', 'wc-muted wc-small', card.picking);
       for (const entry of entries) {
         const box = addEl(cardEl, 'div', 'wc-entry');
+        if (entry.fits && flashedFor !== `${card.word}|${card.time}`) {
+          box.classList.add('wc-flash');
+          flashedFor = `${card.word}|${card.time}`;
+        }
         const lemma = addEl(box, 'div');
         addEl(lemma, 'b', '', entry.lemma || card.word);
         if (entry.pos) addEl(lemma, 'span', 'wc-muted', ` ${entry.pos}`);
+        if (entry.fits) addEl(lemma, 'span', 'wc-fits', '✓ fits this line');
         if (entry.formNote) addEl(box, 'div', 'wc-muted', entry.formNote);
         if (entry.translations?.length) {
           const list = addEl(box, 'ul', 'wc-tr');
@@ -1296,10 +1344,16 @@
       aiEl.hidden = !card.ai;
       if (card.ai) renderWordAi(aiEl, card.ai);
 
-      if (entries.length) {
+      const ready = card.status === 'ready';
+      if (ready && card.canExplain && !card.ai) {
+        const explainBtn = addEl(cardEl, 'button', 'tool-btn wc-explain', 'Explain with AI');
+        explainBtn.type = 'button';
+        explainBtn.dataset.action = 'explain';
+      }
+      if (ready) {
         const saveBtn = addEl(cardEl, 'button', 'tool-btn wc-save', {
           saving: 'Saving…', saved: 'Saved ✓', error: 'Save failed, retry'
-        }[card.saveState] || 'Save');
+        }[card.saveState] || (card.saved ? 'Add this example' : 'Save'));
         saveBtn.type = 'button';
         saveBtn.dataset.action = 'save';
         saveBtn.disabled = card.saveState === 'saving' || card.saveState === 'saved';
@@ -1313,7 +1367,7 @@
 
     // "AI in context" section of the word card (on-device model, word-ai.js).
     function renderWordAi(section, ai) {
-      addEl(section, 'div', 'wc-label', `AI · may be wrong${ai.experimental ? ' · experimental' : ''}`);
+      addEl(section, 'div', 'wc-label', `AI${ai.fromSaved ? ' · saved notes' : ''} · may be wrong${ai.experimental ? ' · experimental' : ''}`);
       if (ai.status === 'loading') {
         addEl(section, 'p', 'wc-muted', ai.note || 'Thinking…');
         return;
@@ -1329,8 +1383,10 @@
         const ul = addEl(section, 'ul');
         for (const item of items) addEl(ul, 'li', '', pair(item, b));
       };
-      if (ai.lineTranslation) addEl(section, 'p', '', ai.lineTranslation);
-      list('Better wording', ai.lineVariations);
+      if (!ai.fromSaved) { // saved notes were written for another line
+        if (ai.lineTranslation) addEl(section, 'p', '', ai.lineTranslation);
+        list('Better wording', ai.lineVariations);
+      }
       if (ai.explanation) addEl(section, 'p', '', ai.explanation);
       if (ai.usageNote) addEl(section, 'p', 'wc-muted', ai.usageNote);
       list('Examples', ai.examples, 'translation');

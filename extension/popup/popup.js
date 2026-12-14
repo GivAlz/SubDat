@@ -7,7 +7,7 @@
 
 import { isDrmMediaKey, isDrmUrl } from '../background/subtitle-cache.js';
 import { findPlayerFrameOrigins } from '../background/media-frame.js';
-import { listWords, deleteWord, markExported, filterWords, toAnkiTsv, toMarkdown } from '../background/word-store.js';
+import { listWords, filterWords, filmsOf, toAnkiTsv, toMarkdown } from '../background/word-store.js';
 
 const SPEAKER_COLORS = [
   '#FFFFFF',
@@ -61,7 +61,9 @@ const els = {
   opacityValue: document.getElementById('opacity-value'),
   scriptFilterToggle: document.getElementById('script-filter-toggle'),
   wordLookupToggle: document.getElementById('word-lookup-toggle'),
+  wordAiToggle: document.getElementById('word-ai-toggle'),
   wordAiWarmUpToggle: document.getElementById('word-ai-warmup-toggle'),
+  wordAiBackgroundToggle: document.getElementById('word-ai-background-toggle'),
   wordTargetSelect: document.getElementById('word-target-select'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
@@ -194,8 +196,28 @@ function initTabs() {
   }
 }
 
-// Words tab: saved words list + export (Anki TSV / Markdown).
+// Words tab: saved words list + export (Anki TSV / Markdown) + deferred AI notes (word-ai.js).
 const wordsEl = (id) => document.getElementById(id);
+const wordAi = globalThis.__subdatWordAi;
+// Writes go through the service worker, the only writer of savedWords (word-store.js WORDS_UPDATE_OPS).
+const wordsUpdate = async (op, ...args) => (await chrome.runtime.sendMessage({ type: 'WORDS_UPDATE', op, args }))?.result;
+// AI on, and the model can run on this device: checked once, and only when on (AI off = no LanguageModel call).
+let aiUsableHere = null;
+function aiOn() {
+  if (!currentState.settings || currentState.settings.wordAiEnabled === false || !wordAi?.hasApi()) return false;
+  if (aiUsableHere === null) {
+    aiUsableHere = false;
+    wordAi.usable('en', 'en').then((ok) => {
+      aiUsableHere = ok;
+      renderWords();
+    });
+  }
+  return aiUsableHere;
+}
+// Missing AI notes: no ready notes, or a context still without its line translation.
+const needsNotes = (w) => w.ai?.status !== 'ready' || w.contexts.some((c) => c.sentence && !c.lineTranslation);
+let aiRun = null; // AbortController while "Add AI notes" runs
+const renamedFilms = new Map(); // old -> AI-cleaned film title, keeps the Film filter on the same film
 
 async function renderWords() {
   const all = await listWords();
@@ -206,59 +228,263 @@ async function renderWords() {
   for (const w of all.slice().reverse()) {
     const li = document.createElement('li');
     const b = document.createElement('strong');
-    b.textContent = w.lemma || w.word;
+    b.textContent = w.lemma;
     const tr = document.createElement('span');
     tr.textContent = ` ${(w.translations || []).join('; ')}`;
     const film = document.createElement('span');
     film.className = 'server-meta';
-    film.textContent = ` ${w.filmTitle || ''}`;
+    const n = w.contexts.length;
+    film.textContent = ` ${w.contexts.at(-1)?.filmTitle || ''}${n > 1 ? ` · ${n}×` : ''}`;
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'ghost-btn word-del';
-    del.textContent = '\u2715';
-    del.setAttribute('aria-label', `Delete ${w.lemma || w.word}`);
+    del.textContent = '✕';
+    del.setAttribute('aria-label', `Delete ${w.lemma}`);
     del.addEventListener('click', async () => {
-      await deleteWord(w.id);
+      await wordsUpdate('deleteWord', w.id);
       renderWords();
     });
-    li.append(b, tr, film, del);
+    li.append(b, tr, film);
+    if (w.ai?.status === 'ready') {
+      const mark = document.createElement('span');
+      mark.className = 'word-ai-mark';
+      mark.textContent = 'AI';
+      mark.title = 'Has AI notes';
+      li.append(mark);
+    }
+    li.append(del);
     ul.append(li);
   }
   const sel = wordsEl('words-film');
-  const keep = sel.value;
+  const keep = renamedFilms.get(sel.value) ?? sel.value;
   sel.length = 1;
-  for (const f of new Set(all.map((w) => w.filmTitle).filter(Boolean))) sel.add(new Option(f, f));
+  for (const f of new Set(all.flatMap(filmsOf))) sel.add(new Option(f, f));
   sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
+
+  const on = aiOn();
+  wordsEl('words-ai-tools').hidden = !on;
+  wordsEl('words-export-ai-field').hidden = !on;
+  const missing = filterWords(all, { film: sel.value }).filter(needsNotes).length;
+  const btn = wordsEl('words-ai-btn');
+  btn.textContent = `Add AI notes (${missing})`;
+  btn.disabled = !missing || Boolean(aiRun);
+}
+
+// The action popup closes when it loses focus: long AI jobs move to the popup page in a tab
+// (#job=<json>), which resumes them there (resumeJob). Returns true when it moved.
+async function moveToTab(job) {
+  if (await chrome.tabs.getCurrent()) return false;
+  await chrome.tabs.create({ url: chrome.runtime.getURL(`popup/popup.html#job=${encodeURIComponent(JSON.stringify(job))}`) });
+  window.close();
+  return true;
+}
+const wordsJob = (exportAfter) => ({
+  words: true, film: wordsEl('words-film').value, which: wordsEl('words-which').value, format: wordsEl('words-format').value, exportAfter
+});
+
+// Notes for the given words, one at a time, each written as soon as it is ready (Stop or closing keeps
+// what is done; a re-run continues): explain on the most recent context (also its line translation and,
+// for words the dictionary didn't know, the lemma), a short translation for every other context, and
+// each film's title cleaned once per filmKey.
+async function addAiNotes(ids) {
+  const ctrl = (aiRun = new AbortController());
+  const { signal } = ctrl;
+  const progress = wordsEl('words-ai-progress');
+  const stop = wordsEl('words-ai-stop');
+  stop.hidden = false;
+  const todo = (await listWords()).filter((w) => ids.has(w.id) && needsNotes(w));
+  await renderWords();
+  const titled = new Set();
+  let done = 0;
+  let failedInRow = 0;
+  const show = (note = '') => {
+    progress.textContent = `${done}/${todo.length}${note ? ` · ${note}` : ''}`;
+  };
+  for (const w of todo) {
+    if (signal.aborted) break;
+    show();
+    for (const c of w.contexts) {
+      if (!c.filmKey || !c.filmTitle || titled.has(c.filmKey)) continue;
+      titled.add(c.filmKey);
+      const t = await wordAi.filmTitle(c.filmTitle);
+      if (t && t !== c.filmTitle) {
+        renamedFilms.set(c.filmTitle, t);
+        await wordsUpdate('setFilmTitle', c.filmKey, t);
+      }
+    }
+    let id = w.id;
+    const recent = w.contexts.at(-1) || {};
+    let explained = '';
+    if (w.ai?.status !== 'ready') {
+      const t0 = performance.now();
+      const ai = await wordAi.explain(
+        { word: recent.word || w.lemma, lemma: w.lemmaSource === 'none' ? '' : w.lemma, sentence: recent.sentence, lang: w.lang, target: w.target, signal },
+        show
+      );
+      wordAi.log('note', w.lemma, Math.round(performance.now() - t0), 'ms', ai?.status ?? 'model unavailable');
+      if (signal.aborted) break;
+      if (!ai) {
+        progress.textContent = 'The on-device AI model is not available here.';
+        break;
+      }
+      failedInRow = ai.status === 'ready' ? 0 : failedInRow + 1;
+      if (ai.status === 'ready') {
+        id = (await wordsUpdate('applyAiNotes', w.id, ai, recent.sentence)) || w.id;
+        explained = recent.sentence;
+      }
+    }
+    for (const c of w.contexts) {
+      if (signal.aborted || !c.sentence || c.lineTranslation || c.sentence === explained) continue;
+      const text = await wordAi.translateLine({ sentence: c.sentence, lang: w.lang, target: w.target, signal });
+      if (text) await wordsUpdate('setContextTranslation', id, c.sentence, text);
+    }
+    if (signal.aborted) break;
+    done += 1;
+    show();
+    if (failedInRow >= 3) {
+      progress.textContent = `AI failed ${failedInRow} times in a row, stopped at ${done}/${todo.length}.`;
+      break;
+    }
+  }
+  if (signal.aborted) progress.textContent = `Stopped at ${done}/${todo.length}.`;
+  aiRun = null;
+  stop.hidden = true;
+  await renderWords();
+}
+
+async function addAiNotesForFilter() {
+  if (await moveToTab(wordsJob(false))) return;
+  const ids = filterWords(await listWords(), { film: wordsEl('words-film').value }).filter(needsNotes).map((w) => w.id);
+  await addAiNotes(new Set(ids));
+}
+
+async function exportWords() {
+  const format = wordsEl('words-format').value;
+  const film = wordsEl('words-film').value;
+  let rows = filterWords(await listWords(), { film, onlyNew: wordsEl('words-which').value === 'new', format });
+  const hint = wordsEl('words-export-hint');
+  if (!rows.length) {
+    hint.textContent = 'Nothing to export.';
+    return;
+  }
+  let shownFilm = film;
+  if (aiOn() && wordsEl('words-export-ai').checked && rows.some(needsNotes)) {
+    if (await moveToTab(wordsJob(true))) return;
+    const ids = new Set(rows.map((r) => r.id));
+    await addAiNotes(ids);
+    rows = (await listWords()).filter((w) => ids.has(w.id)); // with the new notes (merged entries drop out)
+    shownFilm = renamedFilms.get(film) ?? film;
+  }
+  const isAnki = format === 'anki';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(
+    new Blob([isAnki ? toAnkiTsv(rows) : toMarkdown(rows, { film: shownFilm })], { type: 'text/plain;charset=utf-8' })
+  );
+  a.download = `subdat-words-${new Date().toISOString().slice(0, 10)}.${isAnki ? 'tsv' : 'md'}`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  await wordsUpdate('markExported', rows.map((r) => r.id), format);
+  hint.textContent = `Exported ${rows.length} word${rows.length === 1 ? '' : 's'}.`;
+}
+
+// "Test AI on this machine" (Settings): word-ai.js benchmark; the last result is kept in storage.
+const BENCH_KEY = 'aiBenchmark';
+
+async function renderBenchmark() {
+  const has = Boolean(wordAi?.hasApi());
+  wordsEl('ai-bench-btn').hidden = !has;
+  wordsEl('ai-bench-missing').hidden = has;
+  const { [BENCH_KEY]: r } = await chrome.storage.local.get(BENCH_KEY);
+  const out = wordsEl('ai-bench-result');
+  out.textContent = '';
+  if (!r) return;
+  const sec = (ms) => (ms == null ? '—' : `${(ms / 1000).toFixed(1)} s`);
+  const rows = [
+    ['Tested', `${new Date(r.at).toLocaleString()} (${r.lang} → ${r.target})`],
+    ['Model', r.availability],
+    ['Model load', sec(r.loadMs)],
+    ['Meaning pick (median of 3)', sec(r.pickMs)],
+    ['Explain (median of 2)', sec(r.explainMs)],
+    ['Transcription speed', r.impact
+      ? `${r.impact.baseline.toFixed(1)}× → ${r.impact.during.toFixed(1)}× with AI (−${Math.round(r.impact.slowdownPct)}%)`
+      : 'not measured']
+  ];
+  const table = document.createElement('table');
+  table.className = 'ai-bench-table';
+  for (const [k, v] of rows) {
+    const tr = table.insertRow();
+    tr.insertCell().textContent = k;
+    tr.insertCell().textContent = v;
+  }
+  out.append(table);
+  for (const line of [...(r.verdicts || []), r.error ? `Error: ${r.error}` : '']) {
+    if (!line) continue;
+    const p = document.createElement('p');
+    p.className = 'field-hint';
+    p.textContent = line;
+    out.append(p);
+  }
+}
+
+async function runBenchmark() {
+  if (await moveToTab({ bench: true })) return;
+  const btn = wordsEl('ai-bench-btn');
+  const progress = wordsEl('ai-bench-progress');
+  btn.disabled = true;
+  const session = currentState.session;
+  const transcribing = session?.captureState === 'capturing' && session.captureMode !== 'cache-only';
+  const settings = currentState.settings || {};
+  const r = await wordAi.benchmark({
+    lang: settings.language && settings.language !== 'auto' ? settings.language : 'en',
+    target: settings.wordTargetLang || 'en',
+    progress: (t) => {
+      progress.textContent = t;
+    },
+    speedSamples: transcribing ? async () => (await chrome.storage.session.get('speedStats')).speedStats?.recent || [] : null
+  });
+  progress.textContent = transcribing ? '' : 'Start subtitles on a video to also measure the effect on transcription.';
+  await chrome.storage.local.set({ [BENCH_KEY]: r });
+  btn.disabled = false;
+  renderBenchmark();
+}
+
+// In the tab opened by moveToTab: restore the filters and run the job once (the hash is dropped).
+async function resumeJob() {
+  const m = location.hash.match(/^#job=(.*)$/);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname);
+  let job;
+  try {
+    job = JSON.parse(decodeURIComponent(m[1]));
+  } catch {
+    return;
+  }
+  if (job.bench) {
+    setActiveTab('tab-settings');
+    if (wordAi?.hasApi()) await runBenchmark();
+    return;
+  }
+  setActiveTab('tab-words');
+  await renderWords();
+  wordsEl('words-film').value = job.film || '';
+  wordsEl('words-which').value = job.which === 'new' ? 'new' : 'all';
+  wordsEl('words-format').value = job.format === 'md' ? 'md' : 'anki';
+  wordsEl('words-export-ai').checked = Boolean(job.exportAfter);
+  if (!aiOn()) return;
+  await (job.exportAfter ? exportWords() : addAiNotesForFilter());
 }
 
 function initWords() {
   renderWords();
+  renderBenchmark();
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.savedWords) renderWords();
   });
-  wordsEl('words-export-btn').addEventListener('click', async () => {
-    const format = wordsEl('words-format').value;
-    const rows = filterWords(await listWords(), {
-      film: wordsEl('words-film').value,
-      onlyNew: wordsEl('words-which').value === 'new',
-      format
-    });
-    const hint = wordsEl('words-export-hint');
-    if (!rows.length) {
-      hint.textContent = 'Nothing to export.';
-      return;
-    }
-    const isAnki = format === 'anki';
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(
-      new Blob([isAnki ? toAnkiTsv(rows) : toMarkdown(rows)], { type: 'text/plain;charset=utf-8' })
-    );
-    a.download = `subdat-words-${new Date().toISOString().slice(0, 10)}.${isAnki ? 'tsv' : 'md'}`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    await markExported(rows.map((r) => r.id), format);
-    hint.textContent = `Exported ${rows.length} word${rows.length === 1 ? '' : 's'}.`;
-  });
+  wordsEl('words-film').addEventListener('change', renderWords);
+  wordsEl('words-ai-btn').addEventListener('click', addAiNotesForFilter);
+  wordsEl('words-ai-stop').addEventListener('click', () => aiRun?.abort());
+  wordsEl('words-export-btn').addEventListener('click', exportWords);
+  wordsEl('ai-bench-btn').addEventListener('click', runBenchmark);
 }
 
 function isCurrentContextDrm() {
@@ -1259,7 +1485,12 @@ function applySettingsToForm(settings) {
   els.opacityValue.textContent = `${opacityPct}%`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
   els.wordLookupToggle.checked = settings.wordLookupEnabled !== false;
+  els.wordAiToggle.checked = settings.wordAiEnabled !== false;
   els.wordAiWarmUpToggle.checked = settings.wordAiWarmUp === true;
+  els.wordAiWarmUpToggle.disabled = !els.wordAiToggle.checked;
+  els.wordAiBackgroundToggle.checked = settings.wordAiBackgroundNotes === true;
+  els.wordAiBackgroundToggle.disabled = !els.wordAiToggle.checked;
+  if (wordsEl('words-ai-tools').hidden === aiOn()) renderWords(); // AI tools follow wordAiEnabled
   els.wordTargetSelect.value = settings.wordTargetLang || 'en';
   els.engineSelect.value = settings.engine || 'auto';
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
@@ -2173,6 +2404,15 @@ function wireEvents() {
   els.wordLookupToggle.addEventListener('change', () => {
     saveSetting({ wordLookupEnabled: els.wordLookupToggle.checked });
   });
+  els.wordAiToggle.addEventListener('change', async () => {
+    els.wordAiWarmUpToggle.disabled = !els.wordAiToggle.checked;
+    els.wordAiBackgroundToggle.disabled = !els.wordAiToggle.checked;
+    await saveSetting({ wordAiEnabled: els.wordAiToggle.checked });
+    renderWords();
+  });
+  els.wordAiBackgroundToggle.addEventListener('change', () => {
+    saveSetting({ wordAiBackgroundNotes: els.wordAiBackgroundToggle.checked });
+  });
   els.wordAiWarmUpToggle.addEventListener('change', () => {
     saveSetting({ wordAiWarmUp: els.wordAiWarmUpToggle.checked });
   });
@@ -2486,6 +2726,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
   wireEvents();
   await refreshState();
+  resumeJob(); // "Add AI notes" / "Test AI" moved here from the action popup
   await probeActiveTabCache();
   pollUntilMseAvailable();
   await ensureServer(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');

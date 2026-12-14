@@ -18,6 +18,7 @@ const session = (opts) => ({
     if (signal?.aborted) throw new Error('AbortError');
     if (opts.initialPrompts[0].content.startsWith('You extract')) return titleReply;
     if (text.includes('Dictionary candidates')) return '{"entry":2,"senses":[2]}';
+    if (text.includes('Translate this subtitle line')) return '{"translation":" We talked. "}';
     return explainReply;
   }
 });
@@ -62,10 +63,12 @@ assert.equal(picked.entries[0].pos, 'verb');
 assert.deepEqual(picked.entries[0].translations.map((t) => [t.text, !!t.picked]), [['to say', true], ['to talk', true], ['to speak', false]]);
 assert.equal(picked.entries[1].pos, 'noun');
 assert.equal(result.entries[0].pos, 'noun', 'input not mutated');
-for (const bad of [null, {}, { entry: 0, senses: [] }, { entry: 3, senses: [1] }, { entry: 1.5 }, { entry: '2', senses: [1] }, { entry: 1, senses: [0, 9] }]) {
+for (const bad of [null, {}, { entry: 0, senses: [] }, { entry: 3, senses: [1] }, { entry: 1.5 }, { entry: '2', senses: [1] }]) {
   assert.equal(A.applyPick(result, bad), result, JSON.stringify(bad));
 }
 assert.equal(A.applyPick(result, { entry: 2, senses: [0, 'x', 7] }).entries[0].translations[0].picked, undefined, 'bad senses -> entry only');
+const same = A.applyPick(result, { entry: 1, senses: [0, 9] });
+assert.deepEqual([same.entries[0].pos, same.entries[0].fits], ['noun', true], 'first entry confirmed: marked, not moved');
 const defsOnly = { entries: [{ lemma: 'x', translations: [], definitions: [{ text: 'a' }, { text: 'b' }] }] };
 assert.deepEqual(A.applyPick(defsOnly, { entry: 1, senses: [2] }).entries[0].definitions.map((d) => d.text), ['b', 'a']);
 
@@ -86,8 +89,11 @@ assert.deepEqual(n, {
   examples: [{ text: 'Parlavo.', translation: 'I talked.' }, { text: 'Bare string', translation: '' }],
   commonExamples: [],
   related: [{ text: 'dire', gloss: 'say' }, { text: 'a', gloss: '' }, { text: 'b', gloss: '' }, { text: 'c', gloss: '' }],
-  pitfalls: []
+  pitfalls: [],
+  lemma: '',
+  pos: ''
 });
+assert.equal(A.normalizeExplain({ lineTranslation: 'a', explanation: 'b', lemma: ' parlare ', pos: 'verb' }).lemma, 'parlare');
 
 // Title: cached per raw title, invented names rejected, '' kept (none found), unavailable not cached.
 assert.equal(A.normalizeTitle('{"title":"Stranger Things"}', 'Netflix'), 'Netflix');
@@ -103,47 +109,88 @@ avail = 'available';
 titleReply = '{"title":"Other"}';
 assert.equal(await A.filmTitle('Other - Netflix'), 'Other', 'fallback was not cached');
 
-// run: loading -> pick reorder -> ai ready; experimental for Italian; base session reused.
-explainReply = JSON.stringify({ lineTranslation: 'I was talking to you.', explanation: 'Imperfect of parlare.' });
+// pick: the only live prompt; reordered result with the entry marked fits; base session reused.
 creates = [];
 prompts = [];
-const updates = [];
-await A.run({ word: 'parlavo', sentence: 'Ti parlavo.', result, signal: new AbortController().signal }, (p) => updates.push(p));
-assert.deepEqual(updates[0], { ai: { status: 'loading', experimental: true, note: '' } }, 'warmed base: no load note');
-assert.equal(updates.find((u) => u.result)?.result.entries[0].pos, 'verb');
-const last = updates.at(-1).ai;
-assert.equal(last.status, 'ready');
-assert.equal(last.experimental, true);
-assert.equal(last.lineTranslation, 'I was talking to you.');
-assert.match(prompts.find((p) => p.includes('Fill these fields')), /SOURCE language: Italian\. TARGET language: English\.\nSubtitle line: "Ti parlavo\."\nWord: "parlavo" \(dictionary form: "parlare"\)/);
-await A.run({ word: 'parlavo', sentence: 'Ti parlavo.', result, signal: new AbortController().signal }, () => {});
+const notes = [];
+const args = { word: 'parlavo', sentence: 'Ti parlavo.', result, signal: new AbortController().signal };
+const pickedLive = await A.pick(args, (n) => notes.push(n));
+assert.deepEqual(notes, [''], 'warmed base: no load note');
+assert.equal(pickedLive.entries[0].pos, 'verb');
+assert.equal(pickedLive.entries[0].fits, true);
+assert.equal(prompts.length, 1, 'pick only, no explain');
+assert.match(prompts[0], /Dictionary candidates:\nE1\./);
+assert.equal(await A.pick({ ...args, result: { ...result, entries: [result.entries[0]] } }), null, 'nothing to choose -> no prompt');
+assert.equal(prompts.length, 1);
 assert.equal(creates.length, 0, 'it->en declares en only: the warm base session is reused');
+const aborted = new AbortController();
+const pending = A.pick({ ...args, signal: aborted.signal });
+aborted.abort();
+assert.equal(await pending, null, 'aborted (card closed) -> null');
 
-// Malformed explain -> one-line unavailable; aborted (card closed) -> nothing after the abort.
+// explain: on demand (card button, popup), the card's ai shape.
+explainReply = JSON.stringify({ lineTranslation: 'I was talking to you.', explanation: 'Imperfect of parlare.' });
+prompts = [];
+const ai = await A.explain({ word: 'parlavo', lemma: 'parlare', sentence: 'Ti parlavo.', lang: 'it', target: 'en' });
+assert.equal(ai.status, 'ready');
+assert.equal(ai.experimental, true);
+assert.equal(ai.lineTranslation, 'I was talking to you.');
+assert.match(prompts[0], /SOURCE language: Italian\. TARGET language: English\.\nSubtitle line: "Ti parlavo\."\nWord: "parlavo" \(dictionary form: "parlare"\)\nFill these fields/);
+// Malformed reply -> unavailable; a new pair loads its own base lazily.
 explainReply = '{"oops":1}';
-updates.length = 0;
-await A.run({ word: 'x', sentence: 's', result: { ...result, lang: 'es' }, signal: new AbortController().signal }, (p) => updates.push(p));
-assert.deepEqual(updates.at(-1), { ai: { status: 'unavailable', experimental: false } });
+notes.length = 0;
+assert.deepEqual(await A.explain({ word: 'x', sentence: 's', lang: 'es', target: 'en' }, (n) => notes.push(n)), { status: 'unavailable', experimental: false });
 assert.equal(creates.length, 1, 'es->en: one new base session');
-assert.equal(updates[0].ai.note, 'Loading AI model…', 'no warm-up for es->en: lazy load shown');
-const ctrl = new AbortController();
-updates.length = 0;
-const running = A.run({ word: 'x', sentence: 's', result, signal: ctrl.signal }, (p) => updates.push(p));
-await new Promise((r) => setTimeout(r, 1));
-ctrl.abort();
-await running;
-assert.ok(updates.every((u) => u.ai?.status === 'loading'), 'no reply after abort');
+assert.deepEqual(notes, ['Loading AI model…'], 'no warm-up for es->en: lazy load shown');
 
-// Model unavailable on this device -> no update at all (section stays hidden).
+// Model unavailable on this device -> null, no load note; download needed -> its note.
 avail = 'unavailable';
-updates.length = 0;
-await A.run({ word: 'x', sentence: 's', result, signal: null }, (p) => updates.push(p));
-assert.equal(updates.length, 0);
-// Download needed -> loading note.
+notes.length = 0;
+assert.equal(await A.explain({ word: 'x', sentence: 's', lang: 'it', target: 'en' }, (n) => notes.push(n)), null);
+assert.equal(await A.pick(args, (n) => notes.push(n)), null);
+assert.equal(notes.length, 0);
 avail = 'downloading';
+await A.pick(args, (n) => notes.push(n));
+assert.deepEqual(notes, ['AI model downloading…']);
+avail = 'available';
+
+// Line translation for contexts (popup "Add AI notes").
+assert.equal(await A.translateLine({ sentence: 'Ne parlavamo.', lang: 'it', target: 'en' }), 'We talked.');
+
+// "Test AI on this machine": pure verdicts, speed window, median, and a run on the fake model.
+assert.equal(A.median([3, 1, 2]), 2);
+assert.equal(A.median([4, 1]), 2.5);
+assert.equal(A.median([]), null);
+const samples = [{ at: 10, audioSec: 2, ms: 500 }, { at: 20, audioSec: 2, ms: 500 }, { at: 30, audioSec: 2, ms: 1000 }, { at: 40, audioSec: 2, ms: 1000 }];
+assert.deepEqual(A.speedBetween(samples, 0, 25), { speed: 4, chunks: 2 });
+assert.deepEqual(A.speedBetween(samples, 25, 50), { speed: 2, chunks: 2 });
+assert.equal(A.speedBetween(samples, 35, 50), null, 'one chunk is not enough');
+const v = (r) => A.benchVerdicts({ pickMs: 900, explainMs: 6400, impact: null, ...r });
+assert.deepEqual(v({}), [
+  'Meaning pick while watching: OK',
+  'Background notes while watching: not measured (start subtitles on a video to also measure the effect on transcription)',
+  'Explain on demand: ~6 s'
+]);
+assert.equal(v({ pickMs: 4000 })[0], 'Meaning pick while watching: slow');
+assert.equal(v({ pickMs: null, explainMs: null })[2], 'Explain on demand: unavailable');
+assert.equal(v({ impact: { baseline: 6, during: 5.4, slowdownPct: 10 } })[1], 'Background notes while watching: OK');
+assert.equal(v({ impact: { baseline: 6, during: 3, slowdownPct: 50 } })[1], 'Background notes while watching: not recommended (slows transcription by 50%)');
+assert.equal(v({ impact: { baseline: 2.1, during: 1.9, slowdownPct: 9.5 } })[1], 'Background notes while watching: not recommended (slows transcription by 10%)', 'too close to real time');
+for (const [lang, list] of Object.entries(A.BENCH_SAMPLES)) {
+  assert.equal(list.length, 3, lang);
+  for (const [word, line] of list) assert.ok(line.includes(word), `${lang}: "${word}" in "${line}"`);
+}
+const steps = [];
 explainReply = JSON.stringify({ lineTranslation: 'a', explanation: 'b' });
-await A.run({ word: 'x', sentence: 's', result: { ...result, entries: [result.entries[0]] }, signal: null }, (p) => updates.push(p));
-assert.equal(updates[0].ai.note, 'AI model downloading…');
+const bench = await A.benchmark({ lang: 'it', target: 'de', progress: (t) => steps.push(t) });
+assert.deepEqual([bench.lang, bench.target, bench.availability], ['en', 'de', 'available'], 'unsupported source -> en samples');
+assert.ok(bench.loadMs >= 0 && bench.pickMs > 0 && bench.explainMs > 0 && bench.impact === null && !bench.error, JSON.stringify(bench));
+assert.deepEqual(steps, ['Loading the AI model…', 'Meaning pick 1/3…', 'Meaning pick 2/3…', 'Meaning pick 3/3…', 'Explain 1/2…', 'Explain 2/2…']);
+assert.equal(bench.verdicts.length, 3);
+avail = 'unavailable';
+const none = await A.benchmark({ lang: 'en', target: 'en' });
+assert.deepEqual([none.loadMs, none.pickMs, none.verdicts[0]], [null, null, 'Meaning pick while watching: unavailable']);
+avail = 'available';
 
 delete globalThis.LanguageModel;
 assert.equal(A.hasApi(), false);
