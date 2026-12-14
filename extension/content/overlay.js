@@ -2201,6 +2201,7 @@
         ...(entry ? {} : { lemmaSource: 'none' }), // the Words page's "Add AI notes" asks the model for the lemma
         pos: entry?.pos || '',
         formNote: entry?.formNote || '',
+        ...(entry ? { grammar: entry.grammar || null } : {}), // no entry: looked up at export, after the AI lemma
         ...(card.result.unit?.kind ? { kind: card.result.unit.kind } : {}), // separable / phrasal / pronominal
         translations: (entry?.translations || []).map((t) => t.text),
         definitions: (entry?.definitions || []).map((d) => d.text),

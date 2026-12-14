@@ -1635,6 +1635,98 @@
     "message": "verbe pronominal",
     "description": "Markdown export of saved words (a study card per word): part of speech (lowercase, grammar term)"
   },
+  "export_gender_m": {
+    "message": "masculin",
+    "description": "Markdown / Anki export of saved words: a noun's gender or a verb's aspect after the part of speech (lowercase, grammar term)"
+  },
+  "export_gender_f": {
+    "message": "féminin",
+    "description": "Markdown / Anki export of saved words: a noun's gender or a verb's aspect after the part of speech (lowercase, grammar term)"
+  },
+  "export_gender_n": {
+    "message": "neutre",
+    "description": "Markdown / Anki export of saved words: a noun's gender or a verb's aspect after the part of speech (lowercase, grammar term)"
+  },
+  "export_gender_c": {
+    "message": "commun",
+    "description": "Markdown / Anki export of saved words: a noun's gender or a verb's aspect after the part of speech (lowercase, grammar term)"
+  },
+  "export_gender_pl": {
+    "message": "pluriel uniquement",
+    "description": "Markdown / Anki export of saved words: a noun's gender or a verb's aspect after the part of speech (lowercase, grammar term)"
+  },
+  "export_gender_impf": {
+    "message": "imperfectif",
+    "description": "Markdown / Anki export of saved words: a noun's gender or a verb's aspect after the part of speech (lowercase, grammar term)"
+  },
+  "export_gender_pf": {
+    "message": "perfectif",
+    "description": "Markdown / Anki export of saved words: a noun's gender or a verb's aspect after the part of speech (lowercase, grammar term)"
+  },
+  "export_gram_gen": {
+    "message": "gén.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_pl": {
+    "message": "pl.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_pres3": {
+    "message": "3e sg. prés.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_pres1": {
+    "message": "1re sg. prés.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_pret1": {
+    "message": "1re sg. passé simple",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_past": {
+    "message": "passé",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_pp": {
+    "message": "p. p.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_aux": {
+    "message": "aux.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_comp": {
+    "message": "comp.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_sup": {
+    "message": "superl.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_fem": {
+    "message": "fém.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_perf": {
+    "message": "perf.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_impf": {
+    "message": "imperf.",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_inv": {
+    "message": "invariable",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_unc": {
+    "message": "indénombrable",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
+  "export_gram_nopl": {
+    "message": "sans pluriel",
+    "description": "Markdown / Anki export of saved words: dictionary label before an inflected form (e.g. \"pl. Häuser\"), abbreviated like a dictionary"
+  },
   "welcome_page_title": {
     "message": "Bienvenue dans SubDat",
     "description": "Welcome / setup page (opened at install and from the popup's setup link): page title and main heading"

@@ -1,6 +1,8 @@
 // Saved words (double-click a subtitle word -> Save). Writes happen only in the service worker
 // (popup and content scripts send WORD_SAVE / WORD_AI_NOTES / WORDS_UPDATE), serialized by `locked`;
 // anyone may read savedWords directly.
+import { grammarOf } from './dictionary.js';
+
 const KEY = 'savedWords';
 
 const SITE = 'Netflix|YouTube|Prime Video|Amazon\\.com|Disney\\+|Amazon Prime Video';
@@ -23,6 +25,8 @@ export function cleanFilmTitle(tabTitle, fallbackKey = '') {
 // frameKey: a storage key of its own holding up to 3 JPEG data URLs, the video around the line (kept out of
 // this list so it stays small to read and write); frame: the one the user picked, -1 none, absent not picked.
 // lemmaSource: 'none' when the dictionary had no entry (lemma = clicked word), 'ai' once AI notes found it.
+// grammar: dictionary.js headGrammar ({ gender, forms }); null when the dictionary has none, absent when never
+// looked up (saved before it was kept, or no dictionary entry): fillGrammar looks those up at export.
 // kind (optional): the lemma is a multi-word unit the clicked word belongs to (dictionary.js lookupInContext).
 const lc = (s) => String(s || '').toLowerCase();
 const keyOf = (e) => `${lc(e.lemma || e.word)}|${e.lang}|${e.target}`;
@@ -69,6 +73,7 @@ function mergeInto(old, e) {
   old.definitions = union(old.definitions, e.definitions);
   old.ai = old.ai || e.ai || null;
   if (e.kind) old.kind = old.kind || e.kind;
+  if (!old.grammar && e.grammar !== undefined) old.grammar = e.grammar;
 }
 
 // p: the flat WORD_SAVE payload ({ word, lemma, ..., sentence, time, filmKey, filmTitle, lineTranslation, ai }).
@@ -105,6 +110,27 @@ export function saveWord(p) {
 }
 
 export const listWords = load;
+
+// Grammar for the entries in ids that never had it looked up (Words page, before an export). lookup: tests.
+export async function fillGrammar(ids, lookup = grammarOf) {
+  const set = new Set(ids);
+  const todo = (await load()).filter((e) => set.has(e.id) && e.grammar === undefined && e.lemmaSource !== 'none');
+  if (!todo.length) return 0;
+  // Fetched outside the lock; a failed lookup stays absent, to try again next export.
+  const found = new Map(await Promise.all(todo.map(async (e) =>
+    [e.id, await lookup({ lang: e.lang, lemma: e.lemma, pos: e.pos }).catch(() => undefined)])));
+  return locked(async () => {
+    const list = await load();
+    let n = 0;
+    for (const e of list) {
+      if (e.grammar !== undefined || found.get(e.id) === undefined) continue;
+      e.grammar = found.get(e.id);
+      n++;
+    }
+    await store(list);
+    return n;
+  });
+}
 
 // AI notes for an entry (popup "Add AI notes", background notes while watching): fills ai unless ready
 // notes exist, the line translation of the context they were generated from, and, when the dictionary
@@ -253,7 +279,7 @@ export function markExported(ids, format) {
 }
 
 // Service worker WORDS_UPDATE { op, args }: the writes the popup asks for.
-export const WORDS_UPDATE_OPS = { deleteWord, markExported, applyAiNotes, setContextTranslation, setFilmTitle, updateFilm, pickWordFrame };
+export const WORDS_UPDATE_OPS = { deleteWord, markExported, fillGrammar, applyAiNotes, setContextTranslation, setFilmTitle, updateFilm, pickWordFrame };
 
 // format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: a context's film or '' for all;
 // lang: the word's language or '' for all.
@@ -283,8 +309,10 @@ function bolded(c) {
 export function toAnkiTsv(entries) {
   const rows = entries.map((e) => {
     const recent = e.contexts.at(-1) || {};
-    const front = `${flat(e.lemma)}<br>${bolded(recent)}`;
+    const front = `${flat(headword(e))}<br>${bolded(recent)}`;
+    const { head, forms } = grammarText(e);
     const back = [
+      [head && `<i>${flat(head)}</i>`, flat(forms)].filter(Boolean).join(' · '),
       e.formNote ? flat(e.formNote) : '',
       flat((e.translations || []).join('; ')),
       e.definitions?.[0] ? `<i>${flat(e.definitions[0])}</i>` : '',
@@ -314,6 +342,26 @@ const POS_LABELS = {
 // In the film's language, like the corrected line it labels; others use the interface language.
 const FIX_LABELS = { it: 'Più naturale', de: 'Natürlicher', fr: 'Plus naturel', es: 'Más natural' };
 const posLabel = (term) => term && tOr(`export_pos_${term.replace(/ /g, '_')}`, term);
+
+// German and Dutch nouns carry their article, as their dictionaries print them: "das Haus", "der/das Teil".
+const ARTICLES = { de: { m: 'der', f: 'die', n: 'das', pl: 'die' }, nl: { m: 'de', f: 'de', c: 'de', n: 'het', pl: 'de' } };
+export function headword(e) {
+  const arts = e.pos === 'noun' && ARTICLES[e.lang];
+  const g = (arts && e.grammar?.gender) || [];
+  const art = [...new Set(g.includes('pl') ? [arts.pl] : g.map((x) => arts[x]).filter(Boolean))].join('/');
+  return art ? `${art} ${e.lemma}` : e.lemma;
+}
+
+// What a dictionary prints after the headword: head "noun, neuter" (part of speech, gender or aspect) and
+// forms "gen. Hauses, pl. Häuser".
+export function grammarText(e) {
+  const g = e.grammar || {};
+  const gender = (g.gender || []).filter((x) => x !== 'pl').map((x) => t(`export_gender_${x}`)).join(' / ');
+  const head = [posLabel(KIND_LABELS[e.kind] || POS_LABELS[e.pos] || e.pos), gender,
+    g.gender?.includes('pl') && t('export_gender_pl')].filter(Boolean).join(', ');
+  const forms = (g.forms || []).map(([k, v]) => (v ? `${t(`export_gram_${k}`)} ${v}` : t(`export_gram_${k}`))).join(', ');
+  return { head, forms };
+}
 const PLACEHOLDER = /definizione mancante|aggiungila tu/i; // dictionary filler, not a meaning
 const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -364,9 +412,9 @@ function wordCard(e, ctx, showFilm, frames) {
   const fn = one(e.formNote);
   const form = lc(fn).endsWith(` of ${lc(e.lemma)}`) ? fn.slice(0, -(e.lemma.length + 4)) : fn;
   const from = forms.length ? `*${t('export_from')}* ${forms.map((f) => `**${one(f)}**`).join(', ')}${form ? ` *(${form})*` : ''}` : form ? `*${form}*` : '';
-  const pos = posLabel(KIND_LABELS[e.kind] || POS_LABELS[e.pos] || e.pos);
-  const out = [`## ${e.lemma}`];
-  const sub = [pos && `*${pos}*`, from].filter(Boolean).join(' · ');
+  const { head, forms: gram } = grammarText(e);
+  const out = [`## ${headword(e)}`];
+  const sub = [head && `*${head}*`, gram, from].filter(Boolean).join(' · ');
   if (sub) out.push(sub);
   out.push('');
 

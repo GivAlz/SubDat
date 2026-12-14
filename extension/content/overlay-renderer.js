@@ -25,7 +25,7 @@
  *     wordLookup: boolean,         // double-clicking a caption word asks for a lookup
  *     wordCard: null | { word, sentence, status: 'loading' | 'ready' | 'error', error,
  *                        result: null | { lang, target, fallbackNote,
- *                                         entries: [{ lemma, pos, formNote, fits, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }],
+ *                                         entries: [{ lemma, pos, formNote, grammar, fits, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }],
  *                                         unit, alternatives: [{ headword, kind }] },  // multi-word unit (dictionary.js lookupInContext)
  *                        saveState: 'idle' | 'saving' | 'saved' | 'error',
  *                        canExplain: boolean,   // AI on: show "Explain with AI" (until ai is set)
@@ -1380,7 +1380,7 @@
         }
         const lemma = addEl(box, 'div');
         addEl(lemma, 'b', '', entry.lemma || card.word);
-        if (entry.pos) addEl(lemma, 'span', 'wc-muted', ` ${entry.pos}`);
+        if (entry.pos) addEl(lemma, 'span', 'wc-muted', ` ${[entry.pos, ...(entry.grammar?.gender || [])].join(' ')}`);
         if (entry.fits) addEl(lemma, 'span', 'wc-fits', i18n.t('card_fits_line'));
         if (entry.formNote) addEl(box, 'div', 'wc-muted', entry.formNote);
         if (entry.translations?.length) {

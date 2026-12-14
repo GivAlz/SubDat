@@ -169,6 +169,69 @@ function targetEditionTranslations(entries, target) {
   });
 }
 
+// Headword-line labels a dictionary prints, longest first; null: a label to skip, not to misread as a shorter one.
+const GRAM_LABELS = [
+  ['third-person singular simple present', 'pres3'], ['third-person singular present', 'pres3'],
+  ['first-person singular present', 'pres1'], ['first-person singular preterite', 'pret1'],
+  ['past participle', 'pp'], ['simple past', 'past'], ['past tense', 'past'], ['auxiliary', 'aux'],
+  ['genitive', 'gen'], ['plural only', null], ['plural', 'pl'], ['comparative', 'comp'], ['superlative', 'sup'],
+  ['feminine plural', null], ['feminine singular', null], ['feminine', 'fem'],
+  ['perfective', 'perf'], ['imperfective', 'impf'],
+  ['invariable', 'inv'], ['uncountable', 'unc'], ['no plural', 'nopl']
+];
+const GENDER = /\s((?:[mfnc]|pl|impf|pf)(?: (?:anim|inan|pers|pl))?(?: or (?:[mfnc]|pl|impf|pf)(?: (?:anim|inan|pers|pl))?)*)(?: by sense)?$/;
+
+// Top-level comma parts of "a, b (c, d), e".
+function topParts(s) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of s) {
+    if (ch === ',' && !depth) {
+      out.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    cur += ch;
+  }
+  return [...out, cur.trim()].filter(Boolean);
+}
+
+// What a dictionary prints after a headword, from a kaikki entry's English-edition headword line:
+// "Haus n (strong, genitive Hauses, plural Häuser, diminutive …)" -> { gender: ['n'], forms: [['gen', 'Hauses'],
+// ['pl', 'Häuser']] }. gender: a noun's m f n c or pl (plural only), a verb's impf / pf (Polish aspect). First
+// variant of each form only; diminutives, verb classes and the like are left out. null when the line has none.
+const NOUNS = new Set(['noun', 'name']);
+// Italian headwords mark stress inside the word (fàccio, avére): a dictionary's spelling drops it.
+const unstress = (s, lang) => (lang === 'it' ? s.normalize('NFD').replace(/[\u0300\u0301](?=\p{L})/gu, '').normalize('NFC') : s);
+export function headGrammar(entry) {
+  const line = clean(entry?.head_templates?.[0]?.expansion).replace(/ • \([^)]*\)/, '');
+  const open = line.indexOf(' (');
+  const head = open < 0 ? line : line.slice(0, open);
+  const g = GENDER.exec(head);
+  const kinds = NOUNS.has(entry.pos) ? /\b(?:[mfnc]|pl)\b/g : entry.pos === 'verb' ? /\b(?:impf|pf)\b/g : null;
+  const gender = g && kinds ? [...new Set(g[1].match(kinds) || [])] : [];
+  const forms = [];
+  for (const part of open < 0 ? [] : topParts(line.slice(open + 2).replace(/\)$/, ''))) {
+    const text = part.replace(/^\([^)]*\)\s*/, '');
+    const hit = GRAM_LABELS.find(([label]) => text === label || text.startsWith(`${label} `));
+    if (!hit?.[1] || forms.some(([k]) => k === hit[1])) continue;
+    const value = text.slice(hit[0].length).split(' or ')[0].replace(/\([^)]*\)/g, '').replace(/\s(?:[mfnc])$/, '').trim();
+    forms.push(value ? [hit[1], unstress(value, entry.lang_code)] : [hit[1]]);
+  }
+  return gender.length || forms.length ? { gender, forms } : null;
+}
+
+// The grammar of a lemma's first English-edition entry with that pos that has any.
+const grammarIn = (enEntries, pos) => samePos(enEntries, pos).map(headGrammar).find(Boolean) || null;
+
+// headGrammar for a saved word (Words page export of words saved before grammar was kept).
+export async function grammarOf({ lang, lemma, pos = '', fetchImpl = fetch }) {
+  return grammarIn(await get(fetchImpl, 'en', String(lang || 'en').toLowerCase(), lemma), pos);
+}
+
 // A kaikki file's entries, fetched once while the service worker lives (a failed fetch is retried).
 function get(fetchImpl, edition, lang, word) {
   const k = `${edition}|${lang}|${word}`;
@@ -220,17 +283,18 @@ export async function lookupWord({ word, sourceLang, targetLang, fetchImpl = fet
   // the whole card, so these swallow errors.
   const safe = (p) => p.catch(() => []);
   const data = new Map(await Promise.all(lemmas.map(async (lemma) => {
-    const [src, tgt] = await Promise.all([
+    const [src, tgt, en] = await Promise.all([
       safe(getIn(lang, lang, lemma)),
-      target === lang ? [] : safe(getIn(target, lang, lemma))
+      target === lang ? [] : safe(getIn(target, lang, lemma)),
+      lang === 'en' ? null : safe(getIn('en', lang, lemma)) // headword grammar, English fallback
     ]);
-    return [lemma, { src, tgt }];
+    return [lemma, { src, tgt, en: en || src }];
   })));
 
   let usedFallback = false;
   const entries = [];
   for (const { lemma, pos, formNote } of pairs) {
-    const { src, tgt } = data.get(lemma);
+    const { src, tgt, en: enAll } = data.get(lemma);
     const srcPos = samePos(src, pos);
     const definitions = dedupe(lemmaSenses(srcPos).map((s) => ({ text: lastGloss(s) })), MAX_DEFINITIONS);
     let translations = target === lang ? [] : dedupe([
@@ -239,12 +303,11 @@ export async function lookupWord({ word, sourceLang, targetLang, fetchImpl = fet
     ], MAX_TRANSLATIONS);
     // English glosses stand in for missing target data (pointless when the source is English).
     if (!translations.length && target !== lang && target !== 'en' && lang !== 'en') {
-      const en = samePos(await safe(getIn('en', lang, lemma)), pos);
-      translations = dedupe(targetEditionTranslations(en, 'en'), MAX_TRANSLATIONS);
+      translations = dedupe(targetEditionTranslations(samePos(enAll, pos), 'en'), MAX_TRANSLATIONS);
       if (translations.length) usedFallback = true;
     }
     if (translations.length || definitions.length || formNote) {
-      entries.push({ lemma, pos, formNote, translations, definitions });
+      entries.push({ lemma, pos, formNote, grammar: grammarIn(enAll, pos), translations, definitions });
     }
   }
 

@@ -76,7 +76,7 @@ assert.deepEqual(tsv.slice(0, 3), ['#separator:tab', '#html:true', '#tags column
 const cols = tsv[3].split('\t');
 assert.equal(cols.length, 3);
 assert.equal(cols[0], 'parlare<br>Parlavamo ieri.', 'clicked form not in the line: nothing bolded');
-assert.equal(cols[1], 'imperfect of parlare<br>reden; sprechen<br><i>pronunciare parole</i><br>We talked yesterday.<br>Common meaning.'
+assert.equal(cols[1], '<i>verb</i><br>imperfect of parlare<br>reden; sprechen<br><i>pronunciare parole</i><br>We talked yesterday.<br>Common meaning.'
   + '<br>Parlavo con lui. — I was talking to him.<br>Ne parlavo ieri.<br>Ne parlo spesso.<br>Ti parlavo &lt;proprio&gt; di questo. — I was talking about this.');
 assert.equal(cols[2], 'Other_film it-de');
 const front = S.toAnkiTsv([{ ...all[0], contexts: all[0].contexts.slice(0, 1) }]).split('\n')[3].split('\t')[0];
@@ -105,6 +105,38 @@ assert.ok(noted.includes('### Other meanings\n- **to speak**, formal. *parlare i
 assert.ok(noted.includes('- Ne **parlavamo** già. → *x*\n- **Parlarono**. → *y*\n'), 'model bold kept; stem fallback');
 assert.ok(S.toMarkdown([{ ...all[0], lemma: 'anrufen', kind: 'separable' }]).includes('## anrufen\n*separable verb* · *from*'));
 assert.ok(S.toMarkdown([{ ...all[0], pos: 'adj' }]).includes('*adjective*'));
+
+// Dictionary grammar: German/Dutch nouns get their article; gender and the key forms follow the part of speech.
+const haus = { ...all[0], lemma: 'Haus', lang: 'de', pos: 'noun', kind: undefined, formNote: '',
+  grammar: { gender: ['n'], forms: [['gen', 'Hauses'], ['pl', 'Häuser']] } };
+assert.equal(S.headword(haus), 'das Haus');
+assert.equal(S.headword({ ...haus, grammar: { gender: ['m', 'n'], forms: [] } }), 'der/das Haus');
+assert.equal(S.headword({ ...haus, lang: 'it' }), 'Haus', 'no article outside de/nl');
+assert.equal(S.headword({ ...haus, grammar: null }), 'Haus');
+assert.ok(S.toMarkdown([haus]).includes('## das Haus\n*noun, neuter* · gen. Hauses, pl. Häuser'));
+assert.ok(S.toAnkiTsv([haus]).split('\n')[3].startsWith('das Haus<br>'));
+assert.ok(S.toAnkiTsv([haus]).split('\n')[3].split('\t')[1].startsWith('<i>noun, neuter</i> · gen. Hauses, pl. Häuser<br>'));
+assert.equal(S.grammarText({ pos: 'noun', grammar: { gender: ['pl'], forms: [] } }).head, 'noun, plural only');
+assert.equal(S.grammarText({ pos: 'verb', grammar: { gender: [], forms: [['pp', 'angerufen'], ['aux', 'haben']] } }).forms, 'p.p. angerufen, aux. haben');
+{
+  // fillGrammar: only entries never looked up; a failed lookup stays absent for the next export.
+  const gid = await S.saveWord({ ...base, word: 'Haus', lemma: 'Haus', lang: 'de', pos: 'noun', sentence: 'Das Haus.' });
+  const nid = await S.saveWord({ ...base, word: 'Tisch', lemma: 'Tisch', lang: 'de', pos: 'noun', sentence: 'Der Tisch.', grammar: null });
+  const asked = [];
+  const lookup = async ({ lemma }) => {
+    asked.push(lemma);
+    if (lemma === 'Haus') return haus.grammar;
+    throw new Error('offline');
+  };
+  assert.equal(await S.fillGrammar([gid, nid, id1], lookup), 1);
+  assert.deepEqual(asked.sort(), ['Haus', 'parlare']);
+  const after = await S.listWords();
+  assert.deepEqual(after.find((e) => e.id === gid).grammar, haus.grammar);
+  assert.equal(after.find((e) => e.id === nid).grammar, null);
+  assert.equal(after.find((e) => e.id === id1).grammar, undefined);
+  await S.deleteWord(gid);
+  await S.deleteWord(nid);
+}
 
 // Dictionary had no entry: the model's lemma re-keys it, merged into the existing entry.
 const lone = await S.saveWord({ word: 'parlavamo', lemmaSource: 'none', lang: 'it', target: 'de', sentence: 'Ne parlavamo.', filmKey: 'nf:9', filmTitle: 'La grande bellezza' });
