@@ -94,28 +94,42 @@ assert.deepEqual(A.applyPick(defsOnly, { entry: 1, senses: [2] }).entries[0].def
   prompts = [];
 }
 
+// Explain reference: card items or saved strings; nothing -> ''.
+assert.equal(A.dictionaryText({ pos: 'verb', formNote: 'imperfect', translations: [{ text: 'to talk', sense: 'chat', picked: true }, { text: 'to speak' }], definitions: [] }),
+  'verb, imperfect\nTranslations:\n  1. to talk — chat (picked for this line)\n  2. to speak');
+assert.equal(A.dictionaryText({ pos: 'verb', translations: [], definitions: ['pronunciare parole'] }), 'verb\nDefinitions:\n  1. pronunciare parole');
+assert.equal(A.dictionaryText({ pos: 'verb', translations: [], definitions: [] }), '');
+const many = (n) => Array.from({ length: n }, (_, i) => `t${i + 1}`);
+assert.equal(A.dictionaryText({ translations: many(12), definitions: many(5) }).split('\n').length, 1 + 6, 'at most 6: translations first');
+assert.equal(A.dictionaryText({ translations: many(1), definitions: many(5) }).split('\n').length, 3 + 5, 'definitions fill the rest');
+const marked = A.dictionaryText({ translations: many(12).map((text, i) => ({ text, picked: i === 9 })), definitions: [] });
+assert.equal(marked, 'Translations:\n  1. t10 (picked for this line)\n  2. t1\n  3. t2\n  4. t3\n  5. t4\n  6. t5');
+assert.equal(A.dictionaryText(undefined), '');
+
 // Normalizer: required fields, wrong types dropped, limits, strings tolerated, the line itself not a variation.
 assert.equal(A.normalizeExplain('not json'), null);
 assert.equal(A.normalizeExplain('{"lineTranslation":"x"}'), null);
 assert.equal(A.normalizeExplain({ lineTranslation: 1, explanation: 'y' }), null);
 const n = A.normalizeExplain(JSON.stringify({
   lineTranslation: ' I was talking. ', explanation: 'Imperfect.', usageNote: 5,
-  lineVariations: ['Ti parlavo.', 'Ti stavo parlando.', 7, '', 'a', 'b'],
+  lineVariations: ['Ti parlavo.', 'Ti stavo parlando.', 7, '', 'a', 'b'], meaning: ' to talk ', frequency: 'Common',
+  otherMeanings: [{ translation: 'to speak', note: 'formal' }, { note: 'no translation' }, 'x'],
   examples: [{ text: 'Parlavo.', translation: 'I talked.' }, { translation: 'no text' }, 'Bare string', null],
   related: [{ text: 'dire', gloss: 'say' }, { text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }],
   pitfalls: 'not a list'
 }), 'Ti parlavo.');
 assert.deepEqual(n, {
   status: 'ready', lineTranslation: 'I was talking.', explanation: 'Imperfect.', usageNote: '',
-  lineVariations: ['Ti stavo parlando.', 'a'],
+  lineVariations: ['Ti stavo parlando.'], meaning: 'to talk', frequency: 'common',
+  otherMeanings: [{ translation: 'to speak', note: 'formal', example: '' }],
   examples: [{ text: 'Parlavo.', translation: 'I talked.' }, { text: 'Bare string', translation: '' }],
-  commonExamples: [],
   related: [{ text: 'dire', gloss: 'say' }, { text: 'a', gloss: '' }, { text: 'b', gloss: '' }, { text: 'c', gloss: '' }],
   pitfalls: [],
   lemma: '',
   pos: ''
 });
 assert.equal(A.normalizeExplain({ lineTranslation: 'a', explanation: 'b', lemma: ' parlare ', pos: 'verb' }).lemma, 'parlare');
+assert.equal(A.normalizeExplain({ lineTranslation: 'a', explanation: 'b', frequency: 'often' }).frequency, '');
 
 // Title: cached per raw title, invented names rejected, '' kept (none found), unavailable not cached.
 assert.equal(A.normalizeTitle('{"title":"Stranger Things"}', 'Netflix'), 'Netflix');

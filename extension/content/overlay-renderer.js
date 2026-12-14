@@ -32,7 +32,8 @@
  *                        saved: null | { id, film, times },  // the word was saved before (Save adds this example)
  *                        ai: null | { status: 'loading' | 'ready' | 'unavailable', experimental, note,  // from word-ai.js;
  *                                     fromSaved,                                 // the saved entry's notes
- *                                     lineTranslation, lineVariations: [string], explanation, usageNote,
+ *                                     lineTranslation, lineVariations: [string], meaning, frequency, explanation, usageNote,
+ *                                     otherMeanings: [{ translation, note, example }],
  *                                     examples: [{ text, translation }], commonExamples: [{ text, translation }],
  *                                     related: [{ text, gloss }], pitfalls: [string] } }
  *   }
@@ -1411,7 +1412,7 @@
         addEl(section, 'p', 'wc-muted', 'AI unavailable');
         return;
       }
-      const pair = (x, b) => (typeof x === 'string' ? x : [x?.text, x?.[b]].filter(Boolean).join(' — '));
+      const pair = (x, b) => (typeof x === 'string' ? x : [x?.text, x?.[b]].filter(Boolean).join(' — ')).replace(/\*\*/g, ''); // examples mark the word **bold**
       const list = (label, items, b) => {
         if (!items?.length) return;
         addEl(section, 'div', 'wc-label', label);
@@ -1422,8 +1423,10 @@
         if (ai.lineTranslation) addEl(section, 'p', '', ai.lineTranslation);
         list('Better wording', ai.lineVariations);
       }
+      if (ai.meaning) addEl(section, 'p', '', `${ai.meaning}${ai.frequency ? ` (${ai.frequency} usage)` : ''}`);
       if (ai.explanation) addEl(section, 'p', '', ai.explanation);
       if (ai.usageNote) addEl(section, 'p', 'wc-muted', ai.usageNote);
+      list('Other meanings', ai.otherMeanings?.map((m) => [m.translation, m.note, m.example].filter(Boolean).join(' — ')));
       list('Examples', ai.examples, 'translation');
       list('Common meaning', ai.commonExamples, 'translation');
       list('Related', ai.related, 'gloss');

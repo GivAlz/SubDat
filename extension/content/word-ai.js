@@ -16,11 +16,12 @@
 Each request names the SOURCE language (the subtitle's language) and the TARGET language (the learner's language).
 Rules:
 - Write translations, explanations, notes and glosses in the TARGET language.
-- Write "lineVariations", "related" expressions and the "text" of every example in the SOURCE language, never in the TARGET language.
+- Write "lineVariations", "related" expressions, the "example" of every other meaning and the "text" of every example in the SOURCE language, never in the TARGET language.
 - Be accurate and brief. When unsure, leave a field empty instead of guessing.
 Example. SOURCE Italian, TARGET English, line "Mi sono rotto di aspettare.", word "rotto":
-"lineVariations": ["Mi sono stufato di aspettare.", "Non ne posso più di aspettare."] (Italian, like the line)
-"examples": [{"text": "Mi sono rotto di questo lavoro.", "translation": "I'm fed up with this job."}]`;
+"meaning": "fed up", "frequency": "less common" (colloquial)
+"otherMeanings": [{"translation": "broken", "note": "the literal meaning", "example": "un vaso rotto"}] (example in Italian)
+"examples": [{"text": "Mi sono **rotto** di questo lavoro.", "translation": "I'm fed up with this job."}]`;
 
   const head = ({ src, tgt, sentence, word, lemma }) =>
     `SOURCE language: ${src}. TARGET language: ${tgt}.
@@ -32,14 +33,19 @@ Dictionary candidates:
 ${v.candidates}
 Which entry, and which of its senses (at most 2), match the word as it is used in this line? Answer with the entry number and the sense numbers.`;
 
-  const explainPrompt = (v) => `${head(v)}
-Fill these fields:
+  const explainPrompt = (v) => `${head(v)}${v.dict ? `
+Dictionary entry (reference only: it may be incomplete, repetitive, too technical or contain placeholder text):
+${v.dict}` : ''}
+Fill these fields:${v.dict ? `
+Build "meaning" and "otherMeanings" from the dictionary entry: choose the sense that fits this line for "meaning". For "otherMeanings", choose among the remaining senses: prefer the most common ones, then those that help understand this line; leave out rare, archaic or overlapping ones (fewer is fine). Simplify, shorten, merge near-duplicates and reword them into natural ${v.tgt}; ignore placeholders and junk. Add a meaning the entry lacks only if you are sure of it.` : ''}
 - lineTranslation: a natural ${v.tgt} translation of the whole line.
-- lineVariations: only if the line is stiff, unnatural, rare or dialectal, up to 3 more common ways a native speaker would say it, in ${v.src}; otherwise [].
-- explanation: what "${v.word}" means in this line and why this form is used, at most 2 sentences, in ${v.tgt}.
+- lineVariations: only if the line is ungrammatical or looks garbled by the transcription, the one corrected line in ${v.src}; otherwise [].
+- meaning: the ${v.tgt} translation that fits "${v.word}" in this line (one, or two close synonyms separated by a comma).
+- frequency: how usual this meaning of the word is: "common", "less common" or "rare".
+- explanation: why this meaning and this form are used here, 1-2 sentences, in ${v.tgt}. If the word is used in an uncommon way (for Italian "vengono percepite": "venire" as passive auxiliary), say so.
 - usageNote: if the meaning used here is rare, colloquial, slang or figurative, a short note in ${v.tgt} relating it to the common meaning (for German "Kohle": "Kohle literally means coal, but colloquially it is often used to mean money, as here."); otherwise "".
-- examples: 2-3 new ${v.src} sentences using the word with the same meaning as in this line, each with its ${v.tgt} translation.
-- commonExamples: only if the meaning here is rare or colloquial, 1-2 ${v.src} sentences using the word's most common meaning, each with its ${v.tgt} translation; otherwise [].
+- otherMeanings: up to 4 other meanings worth knowing, most common first, each with its ${v.tgt} translation, a short ${v.tgt} note (register, typical context) and a short ${v.src} example phrase. Skip vulgar, archaic and very rare meanings. When the meaning here is uncommon, the common meanings must be here.
+- examples: 2-3 new short, natural ${v.src} sentences using the word with the same meaning as in this line, the word in **bold**, each with its ${v.tgt} translation.
 - related: up to 4 common or interesting ${v.src} expressions with the same or a related meaning, each with a short ${v.tgt} gloss.
 - pitfalls: up to 3 common mistakes or misunderstandings for a ${v.tgt} speaker (false friends, confusions), in ${v.tgt}; otherwise [].
 - lemma: the dictionary form of "${v.word}" in ${v.src} (for example the infinitive of a verb).
@@ -81,16 +87,26 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     type: 'array', maxItems: max,
     items: { type: 'object', properties: { [a]: { type: 'string' }, [b]: { type: 'string' } }, required: [a, b] }
   });
+  const FREQUENCIES = ['common', 'less common', 'rare'];
   const strings = (max) => ({ type: 'array', items: { type: 'string' }, maxItems: max });
   const EXPLAIN_SCHEMA = {
     type: 'object',
     properties: {
       lineTranslation: { type: 'string' },
-      lineVariations: strings(3),
+      lineVariations: strings(1),
+      meaning: { type: 'string' },
+      frequency: { type: 'string', enum: FREQUENCIES },
       explanation: { type: 'string' },
       usageNote: { type: 'string' },
+      otherMeanings: {
+        type: 'array', maxItems: 4,
+        items: {
+          type: 'object',
+          properties: { translation: { type: 'string' }, note: { type: 'string' }, example: { type: 'string' } },
+          required: ['translation', 'note', 'example']
+        }
+      },
       examples: pairs('text', 'translation', 3),
-      commonExamples: pairs('text', 'translation', 2),
       related: pairs('text', 'gloss', 4),
       pitfalls: strings(3),
       lemma: { type: 'string' },
@@ -140,6 +156,22 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     }).join('\n');
   }
 
+  // The explain prompt's reference, kept short: at most 6 senses, picked ones first, translations before
+  // definitions (live card: { text, sense, picked } items; a saved word keeps strings, picked first), or ''.
+  const MAX_REFERENCE = 6;
+  function dictionaryText(e) {
+    const line = (x) => (typeof x === 'string' ? x : `${x?.text || ''}${x?.sense ? ` — ${x.sense}` : ''}${x?.picked ? ' (picked for this line)' : ''}`).trim().slice(0, 150);
+    const ordered = (items = []) => [...items.filter((x) => x?.picked), ...items.filter((x) => !x?.picked)].map(line).filter(Boolean);
+    const tr = ordered(e?.translations).slice(0, MAX_REFERENCE);
+    const defs = ordered(e?.definitions).slice(0, MAX_REFERENCE - tr.length);
+    if (!tr.length && !defs.length) return '';
+    return [
+      [e.pos, e.formNote].filter(Boolean).join(', '),
+      tr.length ? `Translations:\n${tr.map((t, i) => `  ${i + 1}. ${t}`).join('\n')}` : '',
+      defs.length ? `Definitions:\n${defs.map((d, i) => `  ${i + 1}. ${d}`).join('\n')}` : ''
+    ].filter(Boolean).join('\n');
+  }
+
   // Picked entry first, marked fits; its picked senses first, marked picked. Bad indices (1-based) -> result unchanged.
   function applyPick(result, pick) {
     const entries = result?.entries || [];
@@ -186,11 +218,16 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     return {
       status: 'ready',
       lineTranslation,
-      lineVariations: strList(r.lineVariations, 3).filter((s) => !same(s)),
+      lineVariations: strList(r.lineVariations, 3).filter((s) => !same(s)).slice(0, 1),
+      meaning: str(r.meaning),
+      frequency: FREQUENCIES.includes(str(r.frequency).toLowerCase()) ? str(r.frequency).toLowerCase() : '',
       explanation,
       usageNote: str(r.usageNote),
+      otherMeanings: (Array.isArray(r.otherMeanings) ? r.otherMeanings : [])
+        .map((m) => ({ translation: str(m?.translation), note: str(m?.note), example: str(m?.example) }))
+        .filter((m) => m.translation)
+        .slice(0, 4),
       examples: pairList(r.examples, 'text', 'translation', 3),
-      commonExamples: pairList(r.commonExamples, 'text', 'translation', 2),
       related: pairList(r.related, 'text', 'gloss', 4),
       pitfalls: strList(r.pitfalls, 3),
       lemma: str(r.lemma).slice(0, 60), // for entries the dictionary didn't know (word-store applyAiNotes)
@@ -326,7 +363,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     }
   }
 
-  const vars = ({ word, lemma, sentence, lang, target }) => ({ src: langName(lang), tgt: langName(target), sentence, word, lemma });
+  const vars = ({ word, lemma, sentence, lang, target, dict }) => ({ src: langName(lang), tgt: langName(target), sentence, word, lemma, dict: dictionaryText(dict) });
 
   // Live card: which dictionary meaning fits the line. The reordered result (picked entry first, marked
   // fits), or null: nothing to choose, model not usable here, bad answer or aborted.
@@ -360,10 +397,11 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   // Full notes for a word in its line (card button, popup "Add AI notes"): the card's ai shape
   // ({ status: 'ready' | 'unavailable', experimental, ... ; error: the engine's message when it failed}),
   // or null when the model can't run here.
-  async function explain({ word, lemma, sentence, lang, target, signal }, onLoading) {
+  // dict: the word's dictionary entry (optional), the notes' reference.
+  async function explain({ word, lemma, sentence, lang, target, dict, signal }, onLoading) {
     const experimental = isExperimental(lang, target);
     try {
-      const reply = await ask(lang, target, explainPrompt(vars({ word, lemma, sentence, lang, target })), EXPLAIN_SCHEMA, { signal, onLoading });
+      const reply = await ask(lang, target, explainPrompt(vars({ word, lemma, sentence, lang, target, dict })), EXPLAIN_SCHEMA, { signal, onLoading });
       if (reply == null) return null;
       const ai = normalizeExplain(reply, sentence);
       return ai ? { ...ai, experimental } : { status: 'unavailable', experimental };
@@ -539,7 +577,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     hasApi, usable, warmUp, chooseUnit, pick, explain, translateLine, filmTitle, benchmark, log, ping,
     engine: () => cfg, reload: () => (ready = loadConfig()), ready: () => ready,
     // pure, for scripts/test_word_ai.mjs
-    sessionOptions, isExperimental, needsPick, candidatesText, applyPick, unitOptions, choosePrompt, normalizeExplain, normalizeTitle,
+    sessionOptions, isExperimental, needsPick, candidatesText, dictionaryText, applyPick, unitOptions, choosePrompt, normalizeExplain, normalizeTitle,
     median, speedBetween, benchVerdicts, BENCH_SAMPLES,
     pickPrompt, explainPrompt, titlePrompt, SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT, langName
   };

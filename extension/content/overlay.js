@@ -1957,7 +1957,7 @@
     const { lang, target, entries } = card.result;
     const experimental = wordAi.isExperimental(lang, target);
     patchWordCard(seq, { ai: { status: 'loading', experimental, note: '' } });
-    const ai = await wordAi.explain({ word: card.word, lemma: entries[0]?.lemma || '', sentence: card.sentence, lang, target, signal: wordAiAbort?.signal },
+    const ai = await wordAi.explain({ word: card.word, lemma: entries[0]?.lemma || '', sentence: card.sentence, lang, target, dict: entries[0], signal: wordAiAbort?.signal },
       (note) => patchWordCard(seq, { ai: { status: 'loading', experimental, note } }));
     const done = ai || { status: 'unavailable', experimental };
     // Saved before the AI finished (card maybe closed since): re-save, the store fills an empty ai.
@@ -2025,7 +2025,7 @@
     const t0 = performance.now();
     const ai = await wordAi.explain({
       word: c.word || w.lemma, lemma: w.lemmaSource === 'none' ? '' : w.lemma, sentence: c.sentence,
-      lang: w.lang, target: w.target, signal: ctrl.signal
+      lang: w.lang, target: w.target, dict: w, signal: ctrl.signal
     });
     bgNote = null;
     wordAi.log('background note', w.lemma, Math.round(performance.now() - t0), 'ms', ctrl.signal.aborted ? 'paused (retried later)' : ai?.status ?? 'model unavailable');

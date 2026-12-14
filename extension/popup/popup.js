@@ -342,7 +342,7 @@ async function addAiNotes(ids) {
     if (w.ai?.status !== 'ready') {
       const t0 = performance.now();
       const ai = await wordAi.explain(
-        { word: recent.word || w.lemma, lemma: w.lemmaSource === 'none' ? '' : w.lemma, sentence: recent.sentence, lang: w.lang, target: w.target, signal },
+        { word: recent.word || w.lemma, lemma: w.lemmaSource === 'none' ? '' : w.lemma, sentence: recent.sentence, lang: w.lang, target: w.target, dict: w, signal },
         show
       );
       wordAi.log('note', w.lemma, Math.round(performance.now() - t0), 'ms', ai?.status ?? 'model unavailable');
