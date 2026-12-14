@@ -202,7 +202,7 @@ export function toAnkiTsv(entries) {
       e.definitions?.[0] ? `<i>${flat(e.definitions[0])}</i>` : '',
       flat(recent.lineTranslation),
       e.ai?.usageNote ? flat(e.ai.usageNote) : '',
-      ...(e.ai?.examples || []).map((x) => flat(item(x))),
+      ...(e.ai?.examples || []).map((x) => flat(item(x)).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')),
       ...e.contexts.slice(0, -1).reverse().slice(0, 3).map((c) => flat(item({ text: c.sentence, translation: c.lineTranslation })))
     ].filter(Boolean).join('<br>');
     const tag = `${String(recent.filmTitle || '').trim().replace(/\s+/g, '_')} ${e.lang}-${e.target}`.trim();
@@ -213,47 +213,96 @@ export function toAnkiTsv(entries) {
 
 const KIND_LABELS = { separable: 'separable verb', phrasal: 'phrasal verb', pronominal: 'pronominal verb' };
 
-// Grouped by film: an entry appears under every film it has contexts in (only `film` when given).
+const POS_LABELS = {
+  adj: 'adjective', adv: 'adverb', intj: 'interjection', prep: 'preposition', conj: 'conjunction', pron: 'pronoun',
+  det: 'determiner', num: 'numeral', name: 'proper noun', abbrev: 'abbreviation', prep_phrase: 'prepositional phrase'
+};
+const FIX_LABELS = { it: 'Più naturale', de: 'Natürlicher', fr: 'Plus naturel', es: 'Más natural' };
+const PLACEHOLDER = /definizione mancante|aggiungila tu/i; // dictionary filler, not a meaning
+const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// The first whole-word match of any form (else a word starting with `stem`) in **bold**; text the model
+// already bolded is kept.
+export function boldWord(text, forms, stem = '') {
+  const t = one(text);
+  if (t.includes('**')) return t;
+  const pats = forms.map(one).filter(Boolean).map(reEsc);
+  if (stem.length >= 4) pats.push(`${reEsc(stem)}\\p{L}*`); // percepiti <- percepi(re|te)
+  for (const p of pats) {
+    const m = new RegExp(`(^|[^\\p{L}])(${p})(?=$|[^\\p{L}])`, 'iu').exec(t);
+    if (m) {
+      const i = m.index + m[1].length;
+      return `${t.slice(0, i)}**${m[2]}**${t.slice(i + m[2].length)}`;
+    }
+  }
+  return t;
+}
+
+// One card per word (its most recent context in `film`, or in any film), under one title.
 export function toMarkdown(entries, { film = '' } = {}) {
-  const films = new Map();
+  const cards = [];
+  const films = new Set();
   for (const e of entries) {
-    for (const f of filmsOf(e)) {
-      if (film && f !== film) continue;
-      if (!films.has(f)) films.set(f, []);
-      films.get(f).push(e);
-    }
+    const ctx = e.contexts.filter((c) => !film || filmOf(c) === film);
+    if (!ctx.length) continue;
+    ctx.forEach((c) => films.add(filmOf(c)));
+    cards.push([e, ctx]);
   }
-  const out = [];
-  for (const [f, words] of films) {
-    out.push(`# ${f}`, '');
-    for (const e of words) {
-      const a = e.ai || {};
-      const fields = [
-        ['clicked', (e.forms || []).filter((x) => lc(x) !== lc(e.lemma)).join(', ')],
-        ['form', e.formNote],
-        ['pos', e.pos],
-        ['kind', KIND_LABELS[e.kind]],
-        ['languages', e.lang && e.target ? `${e.lang} → ${e.target}` : ''],
-        ['translations', list(e.translations)],
-        ['definition', list(e.definitions)],
-        ['better wording', list(a.lineVariations)],
-        ['explanation', a.explanation],
-        ['usage', a.usageNote],
-        ['examples', list(a.examples)],
-        ['common meaning examples', list(a.commonExamples)],
-        ['related', list(a.related)],
-        ['pitfalls', list(a.pitfalls)],
-        ...e.contexts.filter((c) => filmOf(c) === f).map((c) => ['context', [
-          c.sentence ? `"${c.sentence}"` : '',
-          c.lineTranslation ? `— ${c.lineTranslation}` : '',
-          typeof c.time === 'number' ? `(${hms(c.time)})` : ''
-        ].filter(Boolean).join(' ')]),
-        ['saved', String(e.savedAt || '').slice(0, 10)]
-      ];
-      out.push(`## ${e.lemma}`);
-      for (const [k, v] of fields) if (v) out.push(`- ${k}: ${v}`);
-      out.push('');
-    }
-  }
+  const title = film || (films.size === 1 ? [...films][0] : 'Saved words');
+  return [`# ${title}`, '', cards.map(([e, ctx]) => wordCard(e, ctx, films.size > 1)).join('\n---\n\n')].join('\n');
+}
+
+function wordCard(e, ctx, showFilm) {
+  const a = e.ai || {};
+  const c = ctx.at(-1);
+  const forms = (e.forms || []).filter((x) => lc(x) !== lc(e.lemma));
+  const allForms = [c.word, ...(e.forms || []), e.lemma];
+  let stem = lc(e.lemma);
+  while (stem && !lc(c.word).startsWith(stem)) stem = stem.slice(0, -1);
+  const bold = (s) => boldWord(s, allForms, stem);
+  const fn = one(e.formNote);
+  const form = lc(fn).endsWith(` of ${lc(e.lemma)}`) ? fn.slice(0, -(e.lemma.length + 4)) : fn;
+  const from = forms.length ? `*from* ${forms.map((f) => `**${one(f)}**`).join(', ')}${form ? ` *(${form})*` : ''}` : form ? `*${form}*` : '';
+  const pos = KIND_LABELS[e.kind] || POS_LABELS[e.pos] || e.pos;
+  const out = [`## ${e.lemma}`];
+  const sub = [pos && `*${pos}*`, from].filter(Boolean).join(' · ');
+  if (sub) out.push(sub);
+  out.push('');
+
+  if (c.sentence) out.push(`> "${boldWord(c.sentence, [c.word])}"`, '');
+  const fix = one(a.lineVariations?.[0]);
+  const stamp = [
+    typeof c.time === 'number' ? `\`${hms(c.time)}\`` : '',
+    showFilm ? filmOf(c) : '',
+    `saved ${String(c.savedAt || e.savedAt || '').slice(0, 10)}`
+  ].filter(Boolean).join(' · ');
+  out.push(...[c.lineTranslation && `*${one(c.lineTranslation)}*`, fix && `*${FIX_LABELS[e.lang] || 'More natural'}:* ${fix}`, stamp].filter(Boolean), '');
+
+  const section = (heading, lines) => {
+    if (lines.length) out.push(`### ${heading}`, ...lines, '');
+  };
+  const defs = (e.definitions || []).map(one).filter((d) => d && !PLACEHOLDER.test(d));
+  const meaning = one(a.meaning) || (e.translations || []).map(one).filter((t) => t && !PLACEHOLDER.test(t)).join(', ');
+  section('Meaning here', [
+    meaning && `**${meaning}**${a.frequency ? ` (${a.frequency} usage)` : ''}`,
+    one(a.explanation) || defs[0], // no AI notes: the dictionary's definition
+    one(a.usageNote)
+  ].filter(Boolean));
+  section('Other meanings', [
+    ...(a.otherMeanings || []).map((m) => `- **${one(m.translation)}**${m.note ? `, ${one(m.note).replace(/\.$/, '')}` : ''}.${m.example ? ` *${one(m.example)}*` : ''}`),
+    ...(a.commonExamples || []).map((x) => `- ${bold(typeof x === 'string' ? x : x.text)}${x?.translation ? ` → *${one(x.translation)}*` : ''}`) // older notes
+  ]);
+  section('Examples', (a.examples || []).map((x) => `- ${bold(typeof x === 'string' ? x : x.text)}${x?.translation ? ` → *${one(x.translation)}*` : ''}`));
+  const pitfalls = (a.pitfalls || []).map(one).filter(Boolean);
+  section('Watch out', pitfalls.length === 1 ? pitfalls : pitfalls.map((p) => `- ${p}`));
+  const related = (a.related || []).map((r) => (typeof r === 'string' ? `*${one(r)}*` : `*${one(r.text)}*${r.gloss ? ` (${one(r.gloss)})` : ''}`));
+  section('Related', related.length ? [related.join(' · ')] : []);
+  section('Also seen', ctx.slice(0, -1).filter((o) => o.sentence).reverse().map((o) => [
+    `- "${boldWord(o.sentence, [o.word])}"`,
+    o.lineTranslation && `→ *${one(o.lineTranslation)}*`,
+    typeof o.time === 'number' && `\`${hms(o.time)}\``,
+    showFilm && `· ${filmOf(o)}`
+  ].filter(Boolean).join(' ')));
   return out.join('\n');
 }
