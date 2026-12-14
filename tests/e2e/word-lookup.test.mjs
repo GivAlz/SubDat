@@ -1,5 +1,5 @@
 // Double-click word lookup: dblclick a caption word -> card (live kaikki.org) -> Save -> Esc ->
-// Words tab list + Markdown / Anki TSV export. Cache-only path (import .srt), no ASR server.
+// Words page (review of the new title, list) + Markdown / Anki TSV export. Cache-only path (import .srt), no ASR server.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -82,6 +82,17 @@ const cardState = (page) => inOverlay(page, `(box, root) => {
 const clickInCard = (page, sel) => inOverlay(page, `(box, root, s) => { root.querySelector('.word-card ' + s).click(); }`, sel);
 const paused = (page) => page.evaluate(() => document.querySelector('video').paused);
 
+// The Words page, opened from the popup's Words bar.
+async function openWordsPage(browser, popup) {
+  const tab = browser.waitForTarget((t) => t.url().endsWith('/words/words.html'), { timeout: 10000 });
+  await popup.click('#words-bar');
+  const page = await (await tab).asPage();
+  await waitFor(() => page.$('#side .nav'), 'words page');
+  return page;
+}
+const clickNav = (page, label) => page.evaluate((l) => [...document.querySelectorAll('.nav')].find((b) => b.textContent.includes(l)).click(), label);
+const contentText = (page) => page.$eval('#content', (c) => c.textContent);
+
 async function setup(settings, srt = `1\n00:00:00,000 --> 00:01:00,000\n${SENTENCE}\n`, firstWord = 'parlavo') {
   const srtPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-srt-')), 'film.srt');
   fs.writeFileSync(srtPath, srt);
@@ -101,7 +112,7 @@ async function setup(settings, srt = `1\n00:00:00,000 --> 00:01:00,000\n${SENTEN
   return { browser, worker, page, popup, dir: path.dirname(srtPath) };
 }
 
-test('double-click a caption word: lookup, save, close, Words tab, exports', { timeout: 120000 }, async () => {
+test('double-click a caption word: lookup, save, close, Words page, exports', { timeout: 120000 }, async () => {
   const { browser, worker, page, popup, dir } = await setup({ wordLookupEnabled: true });
   try {
     assert.equal(await paused(page), false, 'video should be playing before lookup');
@@ -146,16 +157,24 @@ test('double-click a caption word: lookup, save, close, Words tab, exports', { t
     await page.keyboard.press('Escape');
     await waitFor(async () => (await cardState(page)).hidden === true, 'card hidden again', 3000);
 
-    // 6. Words tab + exports
+    // 6. Words page: the new title waits for review, then the list + exports
+    const films = await worker.evaluate(async () => (await chrome.storage.local.get('savedFilms')).savedFilms);
+    const [film] = Object.values(films || {});
+    assert.equal(film?.reviewed, false, 'a record for the title, to review');
+    console.log(`title record: ${film.frames.length} frame(s), page image ${JSON.stringify(film.pageImage)}`);
+    const words = await openWordsPage(browser, popup);
     const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-dl-'));
-    const cdp = await popup.createCDPSession();
+    const cdp = await words.createCDPSession();
     await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads, eventsEnabled: true });
-    await popup.click('#tab-words');
-    await waitFor(() => popup.$eval('#words-list', (u) => u.textContent.includes('parlare')), 'word listed');
+    await waitFor(async () => (await contentText(words)).includes('New additions (1)'), 'review strip');
+    await words.locator('::-p-text(Looks good)').click();
+    await waitFor(async () => !(await contentText(words)).includes('New additions'), 'title reviewed');
+    assert.equal(Object.values(await worker.evaluate(async () => (await chrome.storage.local.get('savedFilms')).savedFilms))[0].reviewed, true);
+    await clickNav(words, 'All words');
+    await waitFor(async () => (await contentText(words)).includes('parlare'), 'word listed');
     const exportAs = async (format, ext) => {
-      await popup.select('#words-format', format);
-      await popup.select('#words-which', 'all'); // the Markdown run must not skip the already-exported word
-      await popup.click('#words-export-btn');
+      await words.$eval('#only-new', (c) => { c.checked = false; }); // the Markdown run must not skip the already-exported word
+      await words.click(format === 'md' ? '#export-md' : '#export-anki');
       const f = await waitFor(() => fs.readdirSync(downloads).find((n) => n.endsWith('.' + ext)), `${ext} download`, 10000);
       await waitFor(() => !fs.readdirSync(downloads).some((n) => n.endsWith('.crdownload')), 'download finished', 5000);
       return fs.readFileSync(path.join(downloads, f), 'utf8');
@@ -164,7 +183,7 @@ test('double-click a caption word: lookup, save, close, Words tab, exports', { t
     console.log('--- MD ---\n' + md);
     assert.match(md, /^# .+/m);
     assert.match(md, /^## parlare/m);
-    assert.match(md, /^- clicked: parlavo/m);
+    assert.match(md, /\*from\* \*\*parlavo\*\*/);
     const tsv = await exportAs('anki', 'tsv');
     console.log('--- TSV ---\n' + tsv);
     assert.match(tsv, /^#separator:tab/m);
@@ -224,8 +243,8 @@ test('separable verb across cues: anrufen, Also: rufen, saved as anrufen', { tim
   }
 });
 
-// Saved first (on an earlier card), then "Explain with AI": the store gets the notes and the Words tab shows them.
-test('saved word, then Explain with AI: notes stored and shown in the Words tab', { timeout: 120000 }, async () => {
+// Saved first (on an earlier card), then "Explain with AI": the store gets the notes and the Words page shows them.
+test('saved word, then Explain with AI: notes stored and shown on the Words page', { timeout: 120000 }, async () => {
   const { browser, worker, page, popup, dir } = await setup({ wordLookupEnabled: true, ...llmSettings() });
   try {
     const { x, y } = await wordRect(page, 'parlavo');
@@ -246,8 +265,9 @@ test('saved word, then Explain with AI: notes stored and shown in the Words tab'
       return w?.ai?.status === 'ready' ? w.ai : null;
     }, 'stored ai notes', 10000);
     assert.equal(ai.explanation, 'mock explanation');
-    await popup.click('#tab-words');
-    await waitFor(() => popup.$eval('#words-list', (u) => u.textContent.includes('mock explanation')), 'explanation in the Words tab', 5000);
+    const words = await openWordsPage(browser, popup);
+    await clickNav(words, 'All words');
+    await waitFor(async () => (await contentText(words)).includes('mock explanation'), 'explanation on the Words page', 5000);
   } finally {
     await browser.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -265,30 +285,21 @@ const seedWords = (worker, words) => worker.evaluate(async (words) => {
 }, words);
 const storedWords = (worker) => worker.evaluate(async () => (await chrome.storage.local.get('savedWords')).savedWords);
 
-// "Add AI notes" in the action popup moves the job to popup.html#job=... in a tab, which runs it.
-async function addNotesInTab(browser, popup) {
-  await waitFor(() => popup.$eval('#words-ai-tools', (d) => !d.hidden), 'AI tools shown', 10000);
-  const tab = browser.waitForTarget((t) => t !== popup.target() && t.url().includes('/popup/popup.html'), { timeout: 10000 });
-  await popup.click('#words-ai-btn');
-  return (await tab).asPage();
-}
-
-test('Words tab: Add AI notes runs in its own tab, shows why a note failed', { timeout: 90000 }, async () => {
+test('Words page: Add AI notes, shows why a note failed', { timeout: 90000 }, async () => {
   const { browser, worker } = await launchWithExtension(EXTENSION_DIR);
   try {
     await patchSettings(worker, llmSettings());
     await seedWords(worker, [['guasto', 'it', 'Film A'], ['casa', 'it', 'Film A'], ['Haus', 'de', 'Film B']]);
-    const popup = await openPopup(browser, worker);
-    await popup.click('#tab-words');
-    await waitFor(() => popup.$eval('#words-ai-btn', (b) => b.textContent === 'Add AI notes (3)'), 'Add AI notes (3)', 10000);
-    const job = await addNotesInTab(browser, popup);
+    const job = await openWordsPage(browser, await openPopup(browser, worker));
+    await waitFor(() => job.$eval('#ai-btn', (b) => !b.closest('[hidden]') && b.textContent === 'Add AI notes (3)'), 'Add AI notes (3)', 10000);
+    await job.click('#ai-btn');
     const words = await waitFor(async () => {
       const w = await storedWords(worker);
       return w.filter((x) => x.ai?.status === 'ready').length === 2 ? w : null;
     }, 'two words with notes', 20000);
     assert.deepEqual(words.filter((x) => x.ai?.status === 'ready').map((x) => x.lemma).sort(), ['Haus', 'casa']);
     const progress = await waitFor(async () => {
-      const t = await job.$eval('#words-ai-progress', (p) => p.textContent);
+      const t = await job.$eval('#ai-progress', (p) => p.textContent);
       return /^3\/3/.test(t) ? t : null;
     }, 'job finished', 10000);
     assert.match(progress, /guasto.*model exploded/, 'the failure reason is shown');
@@ -297,25 +308,25 @@ test('Words tab: Add AI notes runs in its own tab, shows why a note failed', { t
   }
 });
 
-test('Words tab: language filter scopes the list, Add AI notes and export', { timeout: 90000 }, async () => {
+test('Words page: language filter scopes the list, Add AI notes and export', { timeout: 90000 }, async () => {
   const { browser, worker } = await launchWithExtension(EXTENSION_DIR);
   try {
     await patchSettings(worker, llmSettings());
     await seedWords(worker, [['casa', 'it', 'Film A'], ['cane', 'it', 'Film A'], ['Haus', 'de', 'Film B']]);
-    const popup = await openPopup(browser, worker);
-    await popup.click('#tab-words');
-    await waitFor(() => popup.$eval('#words-ai-btn', (b) => b.textContent === 'Add AI notes (3)'), 'Add AI notes (3)', 10000);
-    assert.deepEqual(await popup.$$eval('#words-lang option', (o) => o.map((x) => x.value)), ['', 'de', 'it']);
-    await popup.select('#words-lang', 'de');
-    await waitFor(() => popup.$eval('#words-ai-btn', (b) => b.textContent === 'Add AI notes (1)'), 'Add AI notes (1)', 5000);
-    const listed = await popup.$eval('#words-list', (u) => u.textContent);
+    const words = await openWordsPage(browser, await openPopup(browser, worker));
+    await waitFor(() => words.$eval('#ai-btn', (b) => b.textContent === 'Add AI notes (3)'), 'Add AI notes (3)', 10000);
+    const langs = await words.$$eval('.nav', (b) => b.map((x) => x.textContent));
+    assert.ok(langs.some((t) => /German/.test(t)) && langs.some((t) => /Italian/.test(t)), `languages: ${langs}`);
+    await clickNav(words, 'German');
+    await clickNav(words, 'All words');
+    await waitFor(() => words.$eval('#ai-btn', (b) => b.textContent === 'Add AI notes (1)'), 'Add AI notes (1)', 5000);
+    const listed = await contentText(words);
     assert.ok(listed.includes('Haus') && !listed.includes('casa'), `list scoped to German: ${listed}`);
 
     const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-dl-'));
-    const cdp = await popup.createCDPSession();
+    const cdp = await words.createCDPSession();
     await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
-    await popup.select('#words-format', 'md');
-    await popup.click('#words-export-btn');
+    await words.click('#export-md');
     const f = await waitFor(() => fs.readdirSync(downloads).find((n) => n.endsWith('.md')), 'md download', 10000);
     await waitFor(() => !fs.readdirSync(downloads).some((n) => n.endsWith('.crdownload')), 'download finished', 5000);
     const md = fs.readFileSync(path.join(downloads, f), 'utf8');
@@ -323,7 +334,7 @@ test('Words tab: language filter scopes the list, Add AI notes and export', { ti
     assert.match(md, /^## Haus/m);
     assert.doesNotMatch(md, /^## casa/m);
 
-    await addNotesInTab(browser, popup); // the job carries the language
+    await words.click('#ai-btn'); // scoped to the language
     await waitFor(async () => (await storedWords(worker)).find((x) => x.lemma === 'Haus').ai?.status === 'ready', 'Haus noted', 20000);
     await new Promise((r) => setTimeout(r, 1000));
     assert.deepEqual((await storedWords(worker)).filter((x) => x.ai).map((x) => x.lemma), ['Haus'], 'only the German word');

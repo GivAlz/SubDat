@@ -22,10 +22,16 @@
   <nav class="tab-bar" role="tablist" aria-label="Popup sections">
     <button id="tab-main" class="tab-btn" type="button" role="tab" aria-controls="panel-main" aria-selected="true" tabindex="0">Transcribe</button>
     <button id="tab-session" class="tab-btn" type="button" role="tab" aria-controls="panel-session" aria-selected="false" tabindex="-1">Transcript</button>
-    <button id="tab-words" class="tab-btn" type="button" role="tab" aria-controls="panel-words" aria-selected="false" tabindex="-1">Words</button>
     <button id="tab-settings" class="tab-btn" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button>
     <button id="tab-stats" class="tab-btn" type="button" role="tab" aria-controls="panel-stats" aria-selected="false" tabindex="-1">Stats</button>
   </nav>
+
+  <button id="words-bar" class="words-bar" type="button" title="Open your saved words in a tab">
+    <span id="words-bar-stack" class="words-bar-stack" aria-hidden="true"></span>
+    <span class="words-bar-label"><strong>Words</strong><span id="words-bar-text"></span></span>
+    <span id="words-bar-review" class="words-bar-review"></span>
+    <span class="words-bar-open" aria-hidden="true">↗</span>
+  </button>
 
   <main class="main">
     <section id="panel-main" class="tab-panel" role="tabpanel" aria-labelledby="tab-main">
@@ -124,49 +130,6 @@
         </p>
         <div id="transcript-box" class="transcript-box" tabindex="0">
           <p class="transcript-empty">Subtitles from the current session will appear here.</p>
-        </div>
-      </section>
-    </section>
-
-    <section id="panel-words" class="tab-panel" role="tabpanel" aria-labelledby="tab-words" hidden>
-      <section class="card" aria-labelledby="words-heading">
-        <h2 id="words-heading" class="section-title">Saved words (<span id="words-count">0</span>)</h2>
-        <div class="settings-grid words-filters">
-          <div class="field">
-            <label for="words-film">Film</label>
-            <select id="words-film"><option value="">All films</option></select>
-          </div>
-          <div class="field">
-            <label for="words-lang">Language</label>
-            <select id="words-lang"><option value="">All languages</option></select>
-          </div>
-        </div>
-        <ul id="words-list" class="words-list"></ul>
-        <p id="words-empty" class="server-meta">No saved words yet. Double-click a subtitle word and press Save.</p>
-        <div id="words-ai-tools" class="words-ai" hidden>
-          <button id="words-ai-btn" type="button" class="secondary-btn">Add AI notes (0)</button>
-          <button id="words-ai-stop" type="button" class="ghost-btn" hidden>Stop</button>
-          <span id="words-ai-progress" class="field-hint" role="status"></span>
-        </div>
-      </section>
-      <section class="card settings-grid" aria-labelledby="words-export-heading">
-        <h2 id="words-export-heading" class="section-title">Export</h2>
-        <div class="field">
-          <label for="words-which">Words</label>
-          <select id="words-which"><option value="all">All</option><option value="new">Not exported yet</option></select>
-        </div>
-        <div class="field">
-          <label for="words-format">Format</label>
-          <select id="words-format"><option value="anki">Anki (TSV)</option><option value="md">Markdown</option></select>
-        </div>
-        <div id="words-export-ai-field" class="field field-full" hidden>
-          <label class="checkbox-field" for="words-export-ai">
-            <input id="words-export-ai" type="checkbox"> Add missing AI notes before exporting
-          </label>
-        </div>
-        <div class="field field-full">
-          <button id="words-export-btn" type="button" class="secondary-btn">Export</button>
-          <span id="words-export-hint" class="field-hint" role="status"></span>
         </div>
       </section>
     </section>
