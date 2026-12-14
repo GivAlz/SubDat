@@ -167,6 +167,18 @@ export function guessCollection(title) {
   return m ? t.slice(0, m.index).replace(/[\s\-–—|:·,(]+$/, '').trim() : '';
 }
 
+// A page image on two different titles is the site's logo, or a tag the page did not update when it
+// switched video: never offered, never a fallback (an image the user already picked stays).
+export function genericPageImages(films) {
+  const seen = new Set();
+  const dup = new Set();
+  for (const f of Object.values(films)) if (f.pageImage) (seen.has(f.pageImage) ? dup : seen).add(f.pageImage);
+  return dup;
+}
+// The image a title shows: the chosen one, else its first frame, else its page image; '' = generated.
+export const filmImage = (f, generic = new Set()) =>
+  (f ? f.image ?? f.frames?.[0] ?? (f.pageImage && !generic.has(f.pageImage) ? f.pageImage : '') : '');
+
 // A save's frame candidates (overlay.js, random picks while watching) and the page's preview image.
 // Until the title is reviewed, candidates from earlier visits are kept: the union, cut to `cap` at random.
 export function noteFilm(id, { frames = [], pageImage = '', cap = 3 } = {}) {
