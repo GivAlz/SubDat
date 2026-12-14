@@ -16,6 +16,16 @@
   const MAX_MUXED_RING_SEGMENTS = 6;
   const MAX_MUXED_RING_BYTES = 24 * 1024 * 1024; // 24 MB cap for muxed A/V tracks
   const DEFAULT_WEBM_TIMESCALE = 1000000; // 1 ms in ns
+  // YouTube appends one ~10 s audio Cluster in several appendBuffer calls as it downloads
+  // (16-128 KiB first chunk, 16 KiB continuations 5-220 ms apart). A unit is recorded once its
+  // last byte (size from its header) is appended, or when the next unit starts on its
+  // SourceBuffer. ponytail: the idle timeouts only close a unit the player stopped appending
+  // to; a continuation arriving after that is dropped (re-posting a grown segment would need
+  // the overlay to send only the new tail). Known size (YouTube): only a stalled download is
+  // cut, so wait long. Unknown size (live WebM): the end is only seen as silence, so wait
+  // a few appends' worth.
+  const OPEN_SEGMENT_IDLE_MS = 3000;
+  const OPEN_SEGMENT_STALL_MS = 30000;
 
   const MP4_CONTAINERS = new Set([
     'moov', 'trak', 'mdia', 'minf', 'stbl', 'moof', 'traf', 'dinf', 'edts'
@@ -443,6 +453,24 @@
     return result;
   }
 
+  // Byte length of the media unit at bytes[0] (WebM Cluster, or MP4 [styp/sidx] moof ... mdat),
+  // read from its headers; Infinity if unknown (unknown-size Cluster, 64-bit/open-ended box).
+  function mediaUnitLength(bytes) {
+    if (isWebmCluster(bytes)) {
+      const id = readEbmlId(bytes, 0, bytes.length);
+      const size = id && readEbmlSize(bytes, id.nextPos, bytes.length);
+      return size && !size.unknown ? size.nextPos + size.size : Infinity;
+    }
+    let offset = 0;
+    while (offset + 8 <= bytes.length) {
+      const size = readUint32BE(bytes, offset);
+      if (size < 8) return Infinity;
+      if (readFourCC(bytes, offset + 4) === 'mdat') return offset + size;
+      offset += size;
+    }
+    return Infinity;
+  }
+
   function diffBufferedStart(before, after) {
     if (!Array.isArray(after) || after.length === 0) return null;
     const prev = Array.isArray(before) ? before : [];
@@ -711,6 +739,37 @@
     }
   }
 
+  // meta.open: the media unit (WebM Cluster / MP4 fragment) still being appended to this
+  // SourceBuffer: { bytes, startSec, fallback, url, timer }. Recorded once, here, so a
+  // replayed or streamed segment always carries the whole unit. Not on remove(): YouTube evicts
+  // played ranges while the current cluster is still arriving.
+  function finalizeOpen(meta) {
+    const open = meta.open;
+    if (!open) return;
+    meta.open = null;
+    clearTimeout(open.timer);
+    checkUrlChange();
+    if (open.url !== state.lastUrl) return; // the previous video's audio
+    recordMediaSegment(meta, open.bytes, open.startSec ?? open.fallback);
+  }
+
+  function touchOpen(meta) {
+    const open = meta.open;
+    clearTimeout(open.timer);
+    const length = mediaUnitLength(open.bytes);
+    if (open.startSec !== null && open.bytes.byteLength >= length) {
+      finalizeOpen(meta);
+      return;
+    }
+    open.timer = setTimeout(() => {
+      try {
+        if (meta.open === open) finalizeOpen(meta);
+      } catch {
+        // Never disrupt media playback
+      }
+    }, Number.isFinite(length) ? OPEN_SEGMENT_STALL_MS : OPEN_SEGMENT_IDLE_MS);
+  }
+
   function hookMediaSourceClass(MsClass) {
     if (!MsClass || !MsClass.prototype || typeof MsClass.prototype.addSourceBuffer !== 'function') {
       return;
@@ -812,13 +871,16 @@
               if (info.timescalesByTrackId) {
                 Object.assign(meta.timescalesByTrackId, info.timescalesByTrackId);
               }
+              if (info.isInit || info.moofOffset >= 0) {
+                finalizeOpen(meta);
+              }
               if (info.isInit) {
                 if (meta.kind === 'muxed-probe') {
                   meta.confirmedAudio = Boolean(info.hasAudioTrack);
                 }
                 if (meta.confirmedAudio) {
                   const initSlice =
-                    info.isMedia && info.moofOffset > 0 ? copy.slice(0, info.moofOffset) : copy;
+                    info.moofOffset > 0 ? copy.slice(0, info.moofOffset) : copy;
                   meta.initSegment = initSlice;
                   if (meta.kind === 'audio' && !state.hasPureAudio) {
                     state.hasPureAudio = true;
@@ -835,7 +897,8 @@
                   }
                 }
               }
-              if (info.isMedia && meta.confirmedAudio) {
+              // A moof starts a fragment; its mdat may still be cut short (continued below).
+              if (info.moofOffset >= 0 && meta.confirmedAudio) {
                 const mediaSlice =
                   info.isInit && info.moofOffset > 0 ? copy.slice(info.moofOffset) : copy;
                 const rawStartSec = resolveMp4StartSec(info, meta);
@@ -845,6 +908,7 @@
               }
             }
           } else if (isWebmInit(copy)) {
+            finalizeOpen(meta);
             const info = parseWebmInit(copy);
             if (info.encrypted) {
               meta.encrypted = true;
@@ -879,41 +943,55 @@
 
       const result = origAppendBuffer.call(this, data);
 
-      if (pendingMediaBytes) {
-        try {
-          const sb = this;
-          const capturedBefore = beforeBuffered;
-          const capturedFallback = fallbackStartSec;
-          const capturedBytes = pendingMediaBytes;
-          let recorded = false;
-
-          const finalizeSegment = () => {
-            if (recorded) return;
-            recorded = true;
+      try {
+        if (pendingMediaBytes) {
+          finalizeOpen(meta);
+          const open = (meta.open = {
+            bytes: pendingMediaBytes,
+            startSec: null,
+            fallback: fallbackStartSec,
+            url: state.lastUrl,
+            timer: null
+          });
+          this.addEventListener('updateend', () => {
+            if (meta.open !== open) return;
             try {
               // Prefer authoritative SourceBuffer.buffered delta (exact video.currentTime
               // coordinates regardless of HLS timestampOffset or edit lists).
-              const afterBuffered = snapshotBuffered(sb);
-              const inferredStart = diffBufferedStart(capturedBefore, afterBuffered);
-              const startSec = inferredStart !== null ? inferredStart : capturedFallback;
-              if (startSec !== null && Number.isFinite(startSec)) {
-                recordMediaSegment(meta, capturedBytes, startSec);
-              }
+              open.startSec = diffBufferedStart(beforeBuffered, snapshotBuffered(this)) ?? open.fallback;
+              touchOpen(meta);
             } catch {
-              // Ignore fallback errors
+              // Never disrupt media playback
             }
-          };
-
-          sb.addEventListener('updateend', finalizeSegment, { once: true });
-        } catch {
-          if (fallbackStartSec !== null) {
-            recordMediaSegment(meta, pendingMediaBytes, fallbackStartSec);
-          }
+          }, { once: true });
+          touchOpen(meta);
+        } else if (copy && meta.open && !meta.encrypted && !state.encrypted) {
+          // Continuation: starts mid-Cluster / mid-mdat, matches nothing on its own.
+          meta.open.bytes = new Uint8Array(concatBuffers(meta.open.bytes, copy));
+          touchOpen(meta);
         }
+      } catch {
+        // Never disrupt media playback
       }
 
       return result;
     };
+
+    // abort() resets the parser: what follows starts a new unit.
+    const origAbort = window.SourceBuffer.prototype.abort;
+    if (typeof origAbort === 'function') {
+      window.SourceBuffer.prototype.abort = function subdatAbort() {
+        const meta = trackedBuffers.get(this);
+        if (meta) {
+          try {
+            finalizeOpen(meta);
+          } catch {
+            // Never disrupt media playback
+          }
+        }
+        return origAbort.apply(this, arguments);
+      };
+    }
   }
 
   window.addEventListener('popstate', checkUrlChange);
