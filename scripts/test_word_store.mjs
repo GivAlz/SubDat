@@ -20,55 +20,118 @@ assert.equal(c('', 'key'), 'key');
 
 const base = { word: 'parlavo', lemma: 'parlare', pos: 'verb', formNote: 'imperfect of parlare', lang: 'it', target: 'de',
   translations: ['reden'], definitions: ['pronunciare parole'], sentence: 'Ti parlavo <proprio>\tdi questo.',
-  filmTitle: 'La grande bellezza', time: 2533 };
+  filmTitle: 'La grande bellezza', filmKey: 'nf:9', time: 2533 };
+
+// Old entries (one sentence/film each) read as forms + one context.
+const old = S.migrate({ id: 'w0', word: 'parlo', lemma: 'parlare', sentence: 'Parlo.', time: 3, filmKey: 'k', filmTitle: 'F', savedAt: 'x', ai: { lineTranslation: 'I speak.' } });
+assert.deepEqual([old.forms, old.contexts], [['parlo'], [{ word: 'parlo', sentence: 'Parlo.', lineTranslation: 'I speak.', time: 3, filmKey: 'k', filmTitle: 'F', savedAt: 'x' }]]);
+assert.equal(old.sentence, undefined);
+
+// Same lemma again: new context (same sentence+film deduped), forms case-insensitive, translations merged.
 const id1 = await S.saveWord(base);
-const id2 = await S.saveWord({ ...base, translations: ['sprechen'], sentence: 'other' });
+const id2 = await S.saveWord({ ...base, word: 'Parlavo', translations: ['sprechen'], sentence: 'Ne parlo spesso.', time: 10 });
+await S.saveWord({ ...base, word: 'parlo', sentence: 'Ne parlo spesso.', time: 99 });
+await S.saveWord({ ...base, sentence: 'Parlavamo ieri.', filmTitle: 'Other film', filmKey: 'nf:2', time: 5 });
 assert.equal(id1, id2);
 let all = await S.listWords();
 assert.equal(all.length, 1);
 assert.deepEqual(all[0].translations, ['reden', 'sprechen']);
-assert.equal(all[0].sentence, base.sentence);
-await S.saveWord({ ...base, word: 'ciao', lemma: 'ciao', filmTitle: 'Other' });
+assert.deepEqual(all[0].forms, ['parlavo', 'parlo']);
+assert.deepEqual(all[0].contexts.map((c) => [c.sentence, c.time]), [[base.sentence, 2533], ['Ne parlo spesso.', 10], ['Parlavamo ieri.', 5]]);
+assert.deepEqual(S.filmsOf(all[0]), ['La grande bellezza', 'Other film']);
+await S.saveWord({ ...base, word: 'ciao', lemma: 'ciao', filmTitle: 'Other', filmKey: 'nf:3', sentence: 'Ciao!' });
 all = await S.listWords();
+assert.equal(S.filterWords(all, { film: 'Other film' }).length, 1);
+assert.equal(S.filterWords(all, { film: 'Other' }).length, 1);
 
+// AI notes: fill ai (lemma/pos stripped) + the explained context's line translation; ready notes stay.
+const ai = { status: 'ready', lineTranslation: 'I was talking about this.', lineVariations: ['Ti stavo parlando di questo.'],
+  explanation: 'Imperfect: ongoing action.', usageNote: 'Common meaning.',
+  examples: [{ text: 'Parlavo con lui.', translation: 'I was talking to him.' }, { text: 'Ne parlavo ieri.', translation: '' }],
+  commonExamples: [], related: [{ text: 'chiacchierare', gloss: 'to chat' }, 'dire'], pitfalls: ['not "parlato"'], lemma: 'parlare', pos: 'verb' };
+assert.equal(await S.applyAiNotes(id1, ai, base.sentence), id1);
+assert.equal(await S.applyAiNotes(id1, { ...ai, explanation: 'other' }, 'nope'), id1);
+await S.setContextTranslation(id1, 'Parlavamo ieri.', 'We talked yesterday.');
+await S.setContextTranslation(id1, 'Parlavamo ieri.', 'ignored');
+all = await S.listWords();
+assert.equal(all[0].ai.explanation, 'Imperfect: ongoing action.');
+assert.equal(all[0].ai.lemma, undefined);
+assert.deepEqual(all[0].contexts.map((c) => c.lineTranslation), ['I was talking about this.', '', 'We talked yesterday.']);
+
+// Anki: one row; front = most recent context; back = notes + up to 3 other contexts.
 const tsv = S.toAnkiTsv(all.slice(0, 1)).split('\n');
 assert.deepEqual(tsv.slice(0, 3), ['#separator:tab', '#html:true', '#tags column:3']);
 const cols = tsv[3].split('\t');
 assert.equal(cols.length, 3);
-assert.equal(cols[0], 'parlare<br>Ti <b>parlavo</b> &lt;proprio&gt; di questo.');
-assert.equal(cols[1], 'imperfect of parlare<br>reden; sprechen<br><i>pronunciare parole</i>');
-assert.equal(cols[2], 'La_grande_bellezza it-de');
+assert.equal(cols[0], 'parlare<br>Parlavamo ieri.', 'clicked form not in the line: nothing bolded');
+assert.equal(cols[1], 'imperfect of parlare<br>reden; sprechen<br><i>pronunciare parole</i><br>We talked yesterday.<br>Common meaning.'
+  + '<br>Parlavo con lui. — I was talking to him.<br>Ne parlavo ieri.<br>Ne parlo spesso.<br>Ti parlavo &lt;proprio&gt; di questo. — I was talking about this.');
+assert.equal(cols[2], 'Other_film it-de');
+const front = S.toAnkiTsv([{ ...all[0], contexts: all[0].contexts.slice(0, 1) }]).split('\n')[3].split('\t')[0];
+assert.equal(front, 'parlare<br>Ti <b>parlavo</b> &lt;proprio&gt; di questo.');
 
+// Markdown: under every film with that film's contexts.
 const md = S.toMarkdown(all);
-assert.ok(md.startsWith('# La grande bellezza\n\n## parlare\n- clicked: parlavo\n- form: imperfect of parlare\n- pos: verb\n- languages: it → de\n- translations: reden; sprechen\n- definition: pronunciare parole\n- context: "Ti parlavo <proprio>\tdi questo."\n- at: 00:42:13\n- saved: '));
-assert.ok(md.includes('# Other\n\n## ciao\n'));
-assert.ok(!/## ciao\n- clicked/.test(md) && !md.includes('- form:\n'));
-
-// ai: saved first without (AI still running), then re-saved with it -> filled; never overwritten.
-const ai = { status: 'ready', lineTranslation: 'I was talking about this.', lineVariations: ['Ti stavo parlando di questo.'],
-  explanation: 'Imperfect: ongoing action.', usageNote: 'Common meaning.',
-  examples: [{ text: 'Parlavo con lui.', translation: 'I was talking to him.' }, { text: 'Ne parlavo ieri.', translation: '' }],
-  commonExamples: [], related: [{ text: 'chiacchierare', gloss: 'to chat' }, 'dire'], pitfalls: ['not "parlato"'] };
-await S.saveWord({ ...base, ai });
-await S.saveWord({ ...base, ai: { ...ai, lineTranslation: 'other' } });
-all = await S.listWords();
-assert.equal(all[0].ai.lineTranslation, 'I was talking about this.');
-const back = S.toAnkiTsv([all[0]]).split('\n')[3].split('\t')[1];
-assert.equal(back, 'imperfect of parlare<br>reden; sprechen<br><i>pronunciare parole</i><br>I was talking about this.'
-  + '<br>Common meaning.<br>Parlavo con lui. — I was talking to him.<br>Ne parlavo ieri.');
-const md2 = S.toMarkdown([all[0]]);
-assert.ok(md2.includes('- definition: pronunciare parole\n- line translation: I was talking about this.\n'
-  + '- better wording: Ti stavo parlando di questo.\n- explanation: Imperfect: ongoing action.\n- usage: Common meaning.\n'
-  + '- examples: Parlavo con lui. — I was talking to him.; Ne parlavo ieri.\n- related: chiacchierare — to chat; dire\n'
-  + '- pitfalls: not "parlato"\n- context:'), md2);
-assert.ok(!md2.includes('common meaning examples'));
+assert.ok(md.startsWith('# La grande bellezza\n\n## parlare\n- clicked: parlavo, parlo\n- form: imperfect of parlare\n- pos: verb\n- languages: it → de\n'
+  + '- translations: reden; sprechen\n- definition: pronunciare parole\n- better wording: Ti stavo parlando di questo.\n'
+  + '- explanation: Imperfect: ongoing action.\n- usage: Common meaning.\n- examples: Parlavo con lui. — I was talking to him.; Ne parlavo ieri.\n'
+  + '- related: chiacchierare — to chat; dire\n- pitfalls: not "parlato"\n'
+  + '- context: "Ti parlavo <proprio>\tdi questo." — I was talking about this. (00:42:13)\n- context: "Ne parlo spesso." (00:00:10)\n- saved: '), md);
+assert.ok(md.includes('# Other film\n\n## parlare\n'));
+assert.ok(md.includes('- context: "Parlavamo ieri." — We talked yesterday. (00:00:05)\n'));
+assert.ok(md.includes('# Other\n\n## ciao\n') && !/## ciao\n- clicked/.test(md));
+assert.ok(!md.includes('common meaning examples'));
+const mdOne = S.toMarkdown(all, { film: 'Other film' });
+assert.ok(mdOne.startsWith('# Other film\n') && !mdOne.includes('# La grande'));
 assert.ok(S.toMarkdown([{ ...all[0], ai: { related: ['old', 'strings'] } }]).includes('- related: old; strings\n'));
+
+// Dictionary had no entry: the model's lemma re-keys it, merged into the existing entry.
+const lone = await S.saveWord({ word: 'parlavamo', lemmaSource: 'none', lang: 'it', target: 'de', sentence: 'Ne parlavamo.', filmKey: 'nf:9', filmTitle: 'La grande bellezza' });
+assert.equal((await S.listWords()).find((e) => e.id === lone).lemma, 'parlavamo');
+assert.equal(await S.applyAiNotes(lone, { ...ai, lineTranslation: 'We talked about it.' }, 'Ne parlavamo.'), id1);
+all = await S.listWords();
+assert.equal(all.length, 2);
+assert.deepEqual(all[0].forms, ['parlavo', 'parlo', 'parlavamo']);
+assert.equal(all[0].contexts.at(-1).lineTranslation, 'We talked about it.');
+const lone2 = await S.saveWord({ word: 'ciaone', lemmaSource: 'none', lang: 'it', target: 'de', sentence: 'Ciaone!' });
+assert.equal(await S.applyAiNotes(lone2, { ...ai, lemma: 'ciaone' }), lone2);
+assert.equal(await S.applyAiNotes(lone2, { ...ai, lemma: 'x' }), lone2);
+let e2 = (await S.listWords()).find((e) => e.id === lone2);
+assert.deepEqual([e2.lemma, e2.lemmaSource], ['ciaone', 'ai'], 'same lemma: only marked; asked once');
+const lone3 = await S.saveWord({ word: 'mangiavo', lemmaSource: 'none', lang: 'it', target: 'de', sentence: 'Mangiavo.' });
+await S.applyAiNotes(lone3, { ...ai, lemma: 'mangiare', pos: 'verb' });
+e2 = (await S.listWords()).find((e) => e.id === lone3);
+assert.deepEqual([e2.lemma, e2.pos, e2.lemmaSource], ['mangiare', 'verb', 'ai']);
+for (const id of [lone2, lone3]) await S.deleteWord(id);
+
+// Film title: every context with that filmKey.
+await S.setFilmTitle('nf:9', 'Grande bellezza');
+all = await S.listWords();
+assert.deepEqual(all[0].contexts.map((c) => c.filmTitle), ['Grande bellezza', 'Grande bellezza', 'Other film', 'Grande bellezza']);
 
 await S.markExported([all[0].id], 'anki');
 all = await S.listWords();
 assert.equal(S.filterWords(all, { onlyNew: true, format: 'anki' }).length, 1);
 assert.equal(S.filterWords(all, { onlyNew: true, format: 'md' }).length, 2);
-assert.equal(S.filterWords(all, { film: 'Other' }).length, 1);
 await S.deleteWord(all[0].id);
 assert.equal((await S.listWords()).length, 1);
+// Concurrent writes (popup + overlay + background notes): serialized, nothing lost. The fake storage
+// yields between get and set, so unserialized read-modify-writes would overwrite each other here.
+const yieldingGet = globalThis.chrome.storage.local.get; // like real storage: copies, after a delay
+const yieldingSet = globalThis.chrome.storage.local.set;
+const later = () => new Promise((r) => setTimeout(r, 5));
+globalThis.chrome.storage.local.get = async (k) => { await later(); return structuredClone(await yieldingGet(k)); };
+globalThis.chrome.storage.local.set = async (o) => { await later(); return yieldingSet(o); };
+const target = (await S.listWords())[0];
+const [a1, a2, n] = await Promise.all([
+  S.saveWord({ ...base, word: 'uno', lemma: 'uno', sentence: 'Uno.' }),
+  S.saveWord({ ...base, word: 'due', lemma: 'due', sentence: 'Due.' }),
+  S.applyAiNotes(target.id, { ...ai, explanation: 'concurrent' }, target.contexts[0].sentence)
+]);
+all = await S.listWords();
+assert.ok(all.some((e) => e.id === a1) && all.some((e) => e.id === a2), 'both saves kept');
+assert.equal(all.find((e) => e.id === n).ai.explanation, 'concurrent', 'notes kept');
+assert.equal(all.length, 3);
+await assert.rejects(S.saveWord(null)); // a failing write doesn't block the chain
+assert.equal(await S.saveWord({ ...base, word: 'tre', lemma: 'tre', sentence: 'Tre.' }) != null, true);
 console.log('word-store ok');

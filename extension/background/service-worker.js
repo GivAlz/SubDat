@@ -10,7 +10,7 @@ import {
   detectTextLanguage
 } from './lang-detect.js';
 import { mediaPageChanged } from './media-nav.js';
-import { saveWord, cleanFilmTitle } from './word-store.js';
+import { saveWord, applyAiNotes, cleanFilmTitle, WORDS_UPDATE_OPS } from './word-store.js';
 import { lookupWord } from './dictionary.js';
 
 import {
@@ -68,7 +68,9 @@ const DEFAULT_SETTINGS = {
   fullscreenFontSize: null,
   fullscreenCaptionWidth: null,
   wordLookupEnabled: true,
-  wordAiWarmUp: false, // pre-load the on-device AI model when subtitles start (extra RAM)
+  wordAiEnabled: true, // Chrome's built-in model: meaning pick, "Explain with AI", popup "Add AI notes"
+  wordAiWarmUp: false, // pre-load it when subtitles start (extra RAM); ignored when wordAiEnabled is off
+  wordAiBackgroundNotes: false, // experimental: notes for saved words while watching, only while transcription keeps up
   wordTargetLang: 'en'
 };
 
@@ -2198,11 +2200,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Saved words keep sentence/film/time even on DRM sites (explicit user choice): no DRM blanking here.
           const e = message.entry || {};
           const session = await getSession();
-          // The overlay sends the player/AI-cleaned title when it has one; the tab title otherwise.
+          // The overlay sends the player title (Netflix) or the page title; the tab title otherwise.
           const filmTitle = cleanFilmTitle(String(e.filmTitle || '').trim() || sender.tab?.title || session.activeTabTitle, e.mediaKey);
-          const { mediaKey, ...rest } = e;
-          const id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '' });
+          const { mediaKey, ai, ...rest } = e;
+          let id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '' });
+          if (ai?.status === 'ready') id = await applyAiNotes(id, ai, e.sentence); // "Explain with AI" on this line
           sendResponse({ ok: true, id });
+          break;
+        }
+
+        case 'WORDS_UPDATE': {
+          // The popup's saved-word writes (the service worker is the only writer of savedWords).
+          const op = Object.hasOwn(WORDS_UPDATE_OPS, message.op) ? WORDS_UPDATE_OPS[message.op] : null;
+          sendResponse(op ? { ok: true, result: await op(...(Array.isArray(message.args) ? message.args : [])) } : { ok: false, error: 'unknown op' });
+          break;
+        }
+
+        case 'WORD_AI_NOTES': {
+          // Background notes while watching (overlay.js backgroundNotesTick).
+          sendResponse({ ok: true, id: await applyAiNotes(message.id, message.ai, message.sentence || '') });
           break;
         }
 

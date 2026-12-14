@@ -1,4 +1,6 @@
-// Saved words (double-click a subtitle word -> Save). Used by the service worker and the popup.
+// Saved words (double-click a subtitle word -> Save). Writes happen only in the service worker
+// (popup and content scripts send WORD_SAVE / WORD_AI_NOTES / WORDS_UPDATE), serialized by `locked`;
+// anyone may read savedWords directly.
 const KEY = 'savedWords';
 
 const SITE = 'Netflix|YouTube|Prime Video|Amazon\\.com|Disney\\+|Amazon Prime Video';
@@ -14,54 +16,158 @@ export function cleanFilmTitle(tabTitle, fallbackKey = '') {
   return !t || SITE_ONLY.test(t) ? String(fallbackKey || '') : t;
 }
 
+// One entry per lemma+lang+target, with every encounter:
+//   { id, lemma, lang, target, pos, formNote, lemmaSource, translations, definitions, ai,
+//     forms: [clicked forms], contexts: [{ word, sentence, lineTranslation, time, filmKey, filmTitle, savedAt }],
+//     savedAt, exported }
+// lemmaSource: 'none' when the dictionary had no entry (lemma = clicked word), 'ai' once AI notes found it.
+const lc = (s) => String(s || '').toLowerCase();
+const keyOf = (e) => `${lc(e.lemma || e.word)}|${e.lang}|${e.target}`;
+
+// Entries saved before contexts existed (one sentence/time/film each) -> forms + one context.
+export function migrate(e) {
+  if (Array.isArray(e.contexts)) return e;
+  const { word, sentence, time, filmKey, filmTitle, ...rest } = e;
+  return {
+    ...rest,
+    forms: word ? [word] : [],
+    contexts: [{
+      word: word || '', sentence: sentence || '', lineTranslation: e.ai?.lineTranslation || '',
+      time: time ?? null, filmKey: filmKey || '', filmTitle: filmTitle || '', savedAt: e.savedAt || ''
+    }]
+  };
+}
+
 async function load() {
-  return (await chrome.storage.local.get(KEY))[KEY] || [];
+  return ((await chrome.storage.local.get(KEY))[KEY] || []).map(migrate);
 }
 const store = (list) => chrome.storage.local.set({ [KEY]: list });
+// One read-modify-write at a time; a failed one doesn't block the next.
+let chain = Promise.resolve();
+const locked = (fn) => (chain = chain.then(() => fn(), () => fn()));
 const union = (a = [], b = []) => [...new Set([...(a || []), ...(b || [])])];
+const unionCi = (a = [], b = []) => {
+  const out = [...(a || [])];
+  for (const f of b || []) if (f && !out.some((x) => lc(x) === lc(f))) out.push(f);
+  return out;
+};
 
-// Dedupe on lemma+lang+target: keep the original entry (sentence/time/film), merge translations and definitions.
-export async function saveWord(entry) {
-  const list = await load();
-  const k = (e) => `${String(e.lemma || e.word).toLowerCase()}|${e.lang}|${e.target}`;
-  const old = list.find((e) => k(e) === k(entry));
-  if (old) {
-    old.translations = union(old.translations, entry.translations);
-    old.definitions = union(old.definitions, entry.definitions);
-    old.ai = old.ai || entry.ai || null;
+// Same sentence in the same film: one context (its empty line translation gets filled).
+function addContext(e, c) {
+  const same = e.contexts.find((x) => x.sentence === c.sentence && x.filmKey === c.filmKey);
+  if (!same) e.contexts.push(c);
+  else if (!same.lineTranslation) same.lineTranslation = c.lineTranslation || '';
+}
+
+function mergeInto(old, e) {
+  old.forms = unionCi(old.forms, e.forms);
+  for (const c of e.contexts) addContext(old, c);
+  old.translations = union(old.translations, e.translations);
+  old.definitions = union(old.definitions, e.definitions);
+  old.ai = old.ai || e.ai || null;
+}
+
+// p: the flat WORD_SAVE payload ({ word, lemma, ..., sentence, time, filmKey, filmTitle, lineTranslation, ai }).
+// Saving a lemma again appends the encounter as a context.
+export function saveWord(p) {
+  return locked(async () => {
+    const list = await load();
+    const now = new Date().toISOString();
+    const { word, sentence, time, filmKey, filmTitle, lineTranslation, ...rest } = p;
+    const e = {
+      pos: '', formNote: '', translations: [], definitions: [], ai: null,
+      ...rest,
+      lemma: rest.lemma || word,
+      forms: word ? [word] : [],
+      contexts: [{
+        word: word || '', sentence: sentence || '', lineTranslation: lineTranslation || '',
+        time: time ?? null, filmKey: filmKey || '', filmTitle: filmTitle || '', savedAt: now
+      }]
+    };
+    const old = list.find((x) => keyOf(x) === keyOf(e));
+    if (old) mergeInto(old, e);
+    else list.push({ ...e, id: `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, savedAt: now, exported: { anki: null, md: null } });
     await store(list);
-    return old.id;
-  }
-  const id = `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  list.push({
-    lemma: entry.word, pos: '', formNote: '', translations: [], definitions: [], sentence: '',
-    filmTitle: '', filmKey: '', time: null, ai: null,
-    ...entry,
-    id,
-    savedAt: new Date().toISOString(),
-    exported: { anki: null, md: null }
+    return (old || list.at(-1)).id;
   });
-  await store(list);
-  return id;
 }
 
 export const listWords = load;
 
-export async function deleteWord(id) {
-  await store((await load()).filter((e) => e.id !== id));
+// AI notes for an entry (popup "Add AI notes", background notes while watching): fills ai unless ready
+// notes exist, the line translation of the context they were generated from, and, when the dictionary
+// had no entry, the lemma the model found (re-keyed; merged into an entry with that lemma if there is
+// one). Returns the entry's id afterwards (null when gone).
+export function applyAiNotes(id, ai, sentence = '') {
+  return locked(async () => {
+    const list = await load();
+    let e = list.find((x) => x.id === id);
+    if (!e || ai?.status !== 'ready') return e?.id ?? null;
+    const { lemma, pos, ...notes } = ai;
+    if (e.ai?.status !== 'ready') e.ai = notes;
+    for (const c of e.contexts) if (c.sentence === sentence && !c.lineTranslation) c.lineTranslation = notes.lineTranslation || '';
+    if (e.lemmaSource === 'none' && lemma) {
+      e.lemmaSource = 'ai';
+      if (lc(lemma) !== lc(e.lemma)) {
+        e.lemma = lemma;
+        e.pos = e.pos || pos || '';
+        const other = list.find((x) => x !== e && keyOf(x) === keyOf(e));
+        if (other) {
+          mergeInto(other, e);
+          list.splice(list.indexOf(e), 1);
+          e = other;
+        }
+      }
+    }
+    await store(list);
+    return e.id;
+  });
 }
 
-export async function markExported(ids, format) {
-  const set = new Set(ids);
-  const now = new Date().toISOString();
-  const list = await load();
-  for (const e of list) if (set.has(e.id)) e.exported = { ...e.exported, [format]: now };
-  await store(list);
+// A context's line translation (popup "Add AI notes"), only where it is still empty.
+export function setContextTranslation(id, sentence, text) {
+  return locked(async () => {
+    const list = await load();
+    const e = list.find((x) => x.id === id);
+    if (!e || !text) return;
+    for (const c of e.contexts) if (c.sentence === sentence && !c.lineTranslation) c.lineTranslation = text;
+    await store(list);
+  });
 }
 
-// format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: filmTitle or '' for all.
+// The AI-cleaned film title, on every context of that film.
+export function setFilmTitle(filmKey, title) {
+  return locked(async () => {
+    if (!filmKey || !title) return;
+    const list = await load();
+    for (const e of list) for (const c of e.contexts) if (c.filmKey === filmKey) c.filmTitle = title;
+    await store(list);
+  });
+}
+
+const filmOf = (c) => c.filmTitle || c.filmKey || 'Unknown film';
+export const filmsOf = (e) => [...new Set(e.contexts.map(filmOf))];
+
+export function deleteWord(id) {
+  return locked(async () => store((await load()).filter((e) => e.id !== id)));
+}
+
+export function markExported(ids, format) {
+  return locked(async () => {
+    const set = new Set(ids);
+    const now = new Date().toISOString();
+    const list = await load();
+    for (const e of list) if (set.has(e.id)) e.exported = { ...e.exported, [format]: now };
+    await store(list);
+  });
+}
+
+// Service worker WORDS_UPDATE { op, args }: the writes the popup asks for.
+export const WORDS_UPDATE_OPS = { deleteWord, markExported, applyAiNotes, setContextTranslation, setFilmTitle };
+
+// format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: a context's film or '' for all.
 export function filterWords(list, { film = '', onlyNew = false, format = 'anki' } = {}) {
-  return list.filter((e) => (!film || e.filmTitle === film) && (!onlyNew || !e.exported?.[format]));
+  return list.filter((e) => (!film || filmsOf(e).includes(film)) && (!onlyNew || !e.exported?.[format]));
 }
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -70,53 +176,60 @@ const flat = (s) => esc(s).replace(/[\t\r\n]+/g, ' ');
 const item = (x) => (typeof x === 'string' ? x : [x?.text, x?.translation ?? x?.gloss].filter(Boolean).join(' — '));
 const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(item).filter(Boolean).join('; ');
 
-export function toAnkiTsv(entries) {
-  const rows = entries.map((e) => {
-    let sent = flat(e.sentence);
-    const w = flat(e.word);
-    const i = w ? sent.toLowerCase().indexOf(w.toLowerCase()) : -1;
-    if (i >= 0) sent = `${sent.slice(0, i)}<b>${sent.slice(i, i + w.length)}</b>${sent.slice(i + w.length)}`;
-    const front = `${flat(e.lemma || e.word)}<br>${sent}`;
-    const back = [
-      e.formNote ? flat(e.formNote) : '',
-      flat((e.translations || []).join('; ')),
-      e.definitions?.[0] ? `<i>${flat(e.definitions[0])}</i>` : '',
-      e.ai?.lineTranslation ? flat(e.ai.lineTranslation) : '',
-      e.ai?.usageNote ? flat(e.ai.usageNote) : '',
-      ...(e.ai?.examples || []).map((x) => flat(item(x)))
-    ].filter(Boolean).join('<br>');
-    const tag = `${String(e.filmTitle || '').trim().replace(/\s+/g, '_')} ${e.lang}-${e.target}`.trim();
-    return [front, back, tag].join('\t');
-  });
-  return ['#separator:tab', '#html:true', '#tags column:3', ...rows].join('\n') + '\n';
-}
-
 const hms = (s) => {
   const n = Math.max(0, Math.floor(s));
   return [n / 3600, (n / 60) % 60, n % 60].map((v) => String(Math.floor(v)).padStart(2, '0')).join(':');
 };
 
-export function toMarkdown(entries) {
+function bolded(c) {
+  const sent = flat(c.sentence);
+  const w = flat(c.word);
+  const i = w ? sent.toLowerCase().indexOf(w.toLowerCase()) : -1;
+  return i < 0 ? sent : `${sent.slice(0, i)}<b>${sent.slice(i, i + w.length)}</b>${sent.slice(i + w.length)}`;
+}
+
+// One row per entry: front = lemma + the most recent context; back adds up to 3 other contexts.
+export function toAnkiTsv(entries) {
+  const rows = entries.map((e) => {
+    const recent = e.contexts.at(-1) || {};
+    const front = `${flat(e.lemma)}<br>${bolded(recent)}`;
+    const back = [
+      e.formNote ? flat(e.formNote) : '',
+      flat((e.translations || []).join('; ')),
+      e.definitions?.[0] ? `<i>${flat(e.definitions[0])}</i>` : '',
+      flat(recent.lineTranslation),
+      e.ai?.usageNote ? flat(e.ai.usageNote) : '',
+      ...(e.ai?.examples || []).map((x) => flat(item(x))),
+      ...e.contexts.slice(0, -1).reverse().slice(0, 3).map((c) => flat(item({ text: c.sentence, translation: c.lineTranslation })))
+    ].filter(Boolean).join('<br>');
+    const tag = `${String(recent.filmTitle || '').trim().replace(/\s+/g, '_')} ${e.lang}-${e.target}`.trim();
+    return [front, back, tag].join('\t');
+  });
+  return ['#separator:tab', '#html:true', '#tags column:3', ...rows].join('\n') + '\n';
+}
+
+// Grouped by film: an entry appears under every film it has contexts in (only `film` when given).
+export function toMarkdown(entries, { film = '' } = {}) {
   const films = new Map();
   for (const e of entries) {
-    const f = e.filmTitle || e.filmKey || 'Unknown film';
-    if (!films.has(f)) films.set(f, []);
-    films.get(f).push(e);
+    for (const f of filmsOf(e)) {
+      if (film && f !== film) continue;
+      if (!films.has(f)) films.set(f, []);
+      films.get(f).push(e);
+    }
   }
   const out = [];
-  for (const [film, words] of films) {
-    out.push(`# ${film}`, '');
+  for (const [f, words] of films) {
+    out.push(`# ${f}`, '');
     for (const e of words) {
-      const lemma = e.lemma || e.word;
       const a = e.ai || {};
       const fields = [
-        ['clicked', e.word && e.word !== lemma ? e.word : ''],
+        ['clicked', (e.forms || []).filter((x) => lc(x) !== lc(e.lemma)).join(', ')],
         ['form', e.formNote],
         ['pos', e.pos],
         ['languages', e.lang && e.target ? `${e.lang} → ${e.target}` : ''],
         ['translations', list(e.translations)],
         ['definition', list(e.definitions)],
-        ['line translation', a.lineTranslation],
         ['better wording', list(a.lineVariations)],
         ['explanation', a.explanation],
         ['usage', a.usageNote],
@@ -124,11 +237,14 @@ export function toMarkdown(entries) {
         ['common meaning examples', list(a.commonExamples)],
         ['related', list(a.related)],
         ['pitfalls', list(a.pitfalls)],
-        ['context', e.sentence ? `"${e.sentence}"` : ''],
-        ['at', typeof e.time === 'number' ? hms(e.time) : ''],
+        ...e.contexts.filter((c) => filmOf(c) === f).map((c) => ['context', [
+          c.sentence ? `"${c.sentence}"` : '',
+          c.lineTranslation ? `— ${c.lineTranslation}` : '',
+          typeof c.time === 'number' ? `(${hms(c.time)})` : ''
+        ].filter(Boolean).join(' ')]),
         ['saved', String(e.savedAt || '').slice(0, 10)]
       ];
-      out.push(`## ${lemma}`);
+      out.push(`## ${e.lemma}`);
       for (const [k, v] of fields) if (v) out.push(`- ${k}: ${v}`);
       out.push('');
     }

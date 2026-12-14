@@ -102,13 +102,25 @@ test('double-click a caption word: lookup, save, close, Words tab, exports', { t
     const saved = await worker.evaluate(async () => (await chrome.storage.local.get('savedWords')).savedWords);
     assert.equal(saved.length, 1);
     assert.equal(saved[0].lemma, 'parlare');
-    assert.match(saved[0].sentence, /parlavo/);
-    assert.ok(saved[0].filmTitle, 'filmTitle set');
+    assert.deepEqual(saved[0].forms, ['parlavo']);
+    assert.match(saved[0].contexts[0].sentence, /parlavo/);
+    assert.ok(saved[0].contexts[0].filmTitle, 'filmTitle set');
 
     // 5. Esc closes and resumes
     await page.keyboard.press('Escape');
     await waitFor(async () => (await cardState(page)).hidden === true, 'card hidden', 3000);
     await waitFor(async () => (await paused(page)) === false, 'video resumed', 3000);
+
+    // 5b. The same word again: recognised as saved, Save becomes "Add this example"
+    const again = await wordRect(page, 'parlavo');
+    await page.mouse.click(again.x, again.y, { count: 2 });
+    const seen = await waitFor(async () => {
+      const s = await cardState(page);
+      return /Saved before/.test(s?.text || '') && /parlare/i.test(s.text) ? s : null;
+    }, 'saved-before line', 30000);
+    assert.equal(seen.saveText, 'Add this example');
+    await page.keyboard.press('Escape');
+    await waitFor(async () => (await cardState(page)).hidden === true, 'card hidden again', 3000);
 
     // 6. Words tab + exports
     const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'subdat-dl-'));

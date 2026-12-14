@@ -60,7 +60,9 @@
       fullscreenFontSize: null,
       fullscreenCaptionWidth: null,
       wordLookupEnabled: true,
-      wordAiWarmUp: false
+      wordAiEnabled: true,
+      wordAiWarmUp: false,
+      wordAiBackgroundNotes: false
     },
     wordCard: null, // the renderer's word card (see overlay-renderer.js), null when closed
     rafPending: false,
@@ -105,6 +107,7 @@
   } = globalThis.__subdatOverlayLayout;
   const renderer = globalThis.__subdatCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
   const wordAi = globalThis.__subdatWordAi; // on-device "AI in context" (word-ai.js, injected before this file)
+  const aiOn = () => state.settings.wordAiEnabled && Boolean(wordAi?.hasApi());
 
   // True while a renderer inside the fullscreen player frame (overlay-frame-host.js)
   // draws the captions; the engine then relays its render models through the service worker.
@@ -1362,6 +1365,7 @@
         if (teardownIfOrphaned()) return;
         checkVideoAttachment();
         readPlayerTitle();
+        backgroundNotesTick();
       }, VIDEO_WATCHDOG_MS);
     }
 
@@ -1426,6 +1430,12 @@
     }
     if (incoming.wordLookupEnabled !== undefined) {
       state.settings.wordLookupEnabled = incoming.wordLookupEnabled !== false;
+    }
+    if (incoming.wordAiEnabled !== undefined) {
+      state.settings.wordAiEnabled = incoming.wordAiEnabled !== false;
+    }
+    if (incoming.wordAiBackgroundNotes !== undefined) {
+      state.settings.wordAiBackgroundNotes = incoming.wordAiBackgroundNotes === true;
     }
     if (incoming.wordAiWarmUp !== undefined) {
       state.settings.wordAiWarmUp = incoming.wordAiWarmUp === true;
@@ -1640,7 +1650,7 @@
     if (teardownIfOrphaned()) return;
     const model = buildRenderModel();
     // Opt-in: otherwise the model loads on the first double-click.
-    if (model.wordLookup && state.settings.wordAiWarmUp && model.segments?.length) wordAi?.warmUp();
+    if (model.wordLookup && aiOn() && state.settings.wordAiWarmUp && model.segments?.length) wordAi.warmUp();
     if (!remoteFullscreen) {
       renderer.render(model);
       return;
@@ -1795,6 +1805,8 @@
       closeWordCard();
     } else if (action.type === 'wordSave') {
       saveWordCard();
+    } else if (action.type === 'wordExplain') {
+      explainWordCard();
     }
   }
 
@@ -1804,7 +1816,7 @@
   let wordCardSeq = 0; // drops lookup and AI replies for a card that was closed or replaced
   let pausedForWordCard = null;
   let wordAiAbort = null;
-  let savedWord = null; // { seq, entry, sent }: the WORD_SAVE payload, re-sent once the AI result arrives
+  let savedWord = null; // { seq, entry, sent }: the WORD_SAVE payload, re-sent once "Explain with AI" answers
 
   // ponytail: Netflix tab titles are just "Netflix", so the name comes from the player DOM, only
   // present while the controls/pause overlay show: the last one seen is kept. Site-specific selector,
@@ -1826,27 +1838,127 @@
     wordAiAbort = null;
   }
 
-  function runWordAi(seq) {
+  // Patches the card if it is still the one seq opened.
+  function patchWordCard(seq, patch) {
+    if (seq !== wordCardSeq || !state.wordCard) return;
+    state.wordCard = { ...state.wordCard, ...patch };
+    scheduleRender();
+  }
+
+  // A word saved before: matched on its clicked forms at once, on lemma + languages once looked up.
+  // Reads the store directly (entries may predate forms/contexts). Its AI notes show even with AI off.
+  async function markSavedWord(seq, { word, lemma = '', lang = '', target = '' }) {
+    let list = [];
+    try {
+      list = (await chrome.storage.local.get('savedWords')).savedWords || [];
+    } catch {
+      // Extension reloaded
+    }
+    const k = (v) => String(v || '').toLowerCase();
+    const e = list.find((x) => (!lang || (x.lang === lang && x.target === target)) &&
+      ((lemma && k(x.lemma) === k(lemma)) || (x.forms || [x.word]).some((f) => k(f) === k(word))));
     const card = state.wordCard;
-    if (!wordAi?.hasApi() || !card?.result?.entries?.length) return;
-    wordAi.filmTitle(rawFilmTitle()); // prefetch for Save, ahead of the longer prompts
-    wordAiAbort = new AbortController();
-    wordAi.run({ word: card.word, sentence: card.sentence, result: card.result, signal: wordAiAbort.signal }, (patch) => {
-      // Saved before the AI finished (card maybe closed since): re-save, the store fills an empty ai.
-      const w = savedWord;
-      if (patch.ai?.status === 'ready' && w?.seq === seq && !w.entry.ai) {
-        w.entry = { ...w.entry, ai: patch.ai };
-        w.sent.then((res) => res?.ok && sendRuntimeMessage({ type: 'WORD_SAVE', entry: w.entry }));
-      }
-      if (seq !== wordCardSeq || !state.wordCard) return;
-      state.wordCard = { ...state.wordCard, ...patch };
-      scheduleRender();
+    if (seq !== wordCardSeq || !card || (!lang && card.result)) return; // the lookup's precise match wins
+    const contexts = e ? e.contexts || [e] : [];
+    const ai = card.ai && !card.ai.fromSaved ? card.ai : e?.ai?.status === 'ready' ? { ...e.ai, fromSaved: true } : null;
+    patchWordCard(seq, { saved: e ? { film: contexts.at(-1)?.filmTitle || '', times: contexts.length } : null, ai });
+  }
+
+  // The only automatic prompt: which meaning fits the line (it may take ~25 s while the model loads).
+  async function pickWordMeaning(seq) {
+    const card = state.wordCard;
+    const result = await wordAi.pick({ word: card.word, sentence: card.sentence, result: card.result, signal: wordAiAbort.signal },
+      (note) => patchWordCard(seq, { picking: `Choosing meaning…${note ? ` (${note})` : ''}` }));
+    patchWordCard(seq, result ? { picking: '', result } : { picking: '' });
+  }
+
+  // "Explain with AI" (on demand: the video is already paused).
+  async function explainWordCard() {
+    const card = state.wordCard;
+    if (!aiOn() || card?.status !== 'ready' || card.ai) return;
+    const seq = wordCardSeq;
+    const { lang, target, entries } = card.result;
+    const experimental = wordAi.isExperimental(lang, target);
+    patchWordCard(seq, { ai: { status: 'loading', experimental, note: '' } });
+    const ai = await wordAi.explain({ word: card.word, lemma: entries[0]?.lemma || '', sentence: card.sentence, lang, target, signal: wordAiAbort?.signal },
+      (note) => patchWordCard(seq, { ai: { status: 'loading', experimental, note } }));
+    const done = ai || { status: 'unavailable', experimental };
+    // Saved before the AI finished (card maybe closed since): re-save, the store fills an empty ai.
+    const w = savedWord;
+    if (done.status === 'ready' && w?.seq === seq && !w.entry.ai) {
+      w.entry = { ...w.entry, ai: done };
+      w.sent.then((res) => res?.ok && sendRuntimeMessage({ type: 'WORD_SAVE', entry: w.entry }));
+    }
+    patchWordCard(seq, { ai: done });
+  }
+
+  // Background AI notes (setting wordAiBackgroundNotes, experimental): words saved on this page without
+  // notes get them one at a time, only while transcription is comfortably ahead; a note in progress is
+  // aborted (and retried later) when it falls behind or a word card opens. Timings: "[SubDat AI]" logs.
+  // ponytail: the "healthy" thresholds are guesses until benchmarked (popup "Test AI on this machine"
+  // measures the real slowdown): lookahead lead >= 70 % of its delay, buffer >= 30 s transcribed past the
+  // playhead, live chunks >= 2x real time; replaying a cache needs no transcription. Upgrade: SW speedStats trend.
+  const AI_MIN_LOOKAHEAD_LEAD = 0.7;
+  const AI_MIN_BUFFER_LEAD_SEC = 30;
+  const AI_MIN_LIVE_SPEED = 2; // SLOW_CHUNK_SPEED in the service worker
+  let bgNote = null; // AbortController of the note being written
+  let bgNotesIdleUntil = 0; // nothing to do: look again after this, or when the saved words change
+  const bgNotesFailed = new Set();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.savedWords) bgNotesIdleUntil = 0;
+  });
+
+  function transcriptionHealthy() {
+    const t = boundVideo?.currentTime;
+    if (!Number.isFinite(t)) return false;
+    if (state.lookaheadViewer) {
+      return !state.lookaheadBuffering && state.lookaheadLeadTime - t >= AI_MIN_LOOKAHEAD_LEAD * (state.lookaheadDelaySec || 10);
+    }
+    if (state.msePreload) return state.coveredRanges.some(([a, b]) => t >= a - RANGE_TOLERANCE_SEC && b - t >= AI_MIN_BUFFER_LEAD_SEC);
+    if (state.cacheOnly || state.usingCache) return true;
+    return state.chunkSpeed >= AI_MIN_LIVE_SPEED;
+  }
+
+  async function backgroundNotesTick() {
+    const ok = aiOn() && state.settings.wordAiBackgroundNotes && state.visible && !state.wordCard && transcriptionHealthy();
+    if (bgNote) {
+      if (!ok) bgNote.abort();
+      return;
+    }
+    if (!ok || Date.now() < bgNotesIdleUntil) return;
+    bgNote = new AbortController(); // claims the slot during the storage read
+    const ctrl = bgNote;
+    let list = [];
+    try {
+      list = (await chrome.storage.local.get('savedWords')).savedWords || [];
+    } catch {
+      // Extension reloaded
+    }
+    const here = (e) => (e.contexts || [e]).filter((c) => c.filmKey && c.filmKey === state.mediaKey);
+    const w = list.find((e) => e.ai?.status !== 'ready' && !bgNotesFailed.has(e.id) && here(e).length);
+    if (!w || ctrl.signal.aborted) {
+      if (!w) bgNotesIdleUntil = Date.now() + 60000;
+      bgNote = null;
+      return;
+    }
+    const c = here(w).at(-1);
+    const t0 = performance.now();
+    const ai = await wordAi.explain({
+      word: c.word || w.lemma, lemma: w.lemmaSource === 'none' ? '' : w.lemma, sentence: c.sentence,
+      lang: w.lang, target: w.target, signal: ctrl.signal
     });
+    bgNote = null;
+    wordAi.log('background note', w.lemma, Math.round(performance.now() - t0), 'ms', ctrl.signal.aborted ? 'paused (retried later)' : ai?.status ?? 'model unavailable');
+    if (ctrl.signal.aborted) return;
+    if (ai?.status === 'ready') sendRuntimeMessage({ type: 'WORD_AI_NOTES', id: w.id, ai, sentence: c.sentence });
+    else bgNotesFailed.add(w.id);
+    if (!ai) bgNotesIdleUntil = Date.now() + 600000; // model not usable here
   }
 
   async function openWordCard(word, sentence) {
     if (!state.settings.wordLookupEnabled || typeof word !== 'string' || !word) return;
     stopWordAi();
+    wordAiAbort = new AbortController();
     const seq = ++wordCardSeq;
     const video = boundVideo || findActiveVideo();
     if (!pausedForWordCard && video && !video.paused) {
@@ -1854,8 +1966,12 @@
       pausedForWordCard = video;
     }
     const time = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
-    state.wordCard = { word, sentence: sentence || '', time, status: 'loading', error: null, result: null, saveState: 'idle', ai: null };
+    state.wordCard = {
+      word, sentence: sentence || '', time, status: 'loading', error: null, result: null, saveState: 'idle',
+      canExplain: false, picking: '', saved: null, ai: null
+    };
     scheduleRender();
+    markSavedWord(seq, { word });
     let res = null;
     try {
       res = await chrome.runtime.sendMessage({ type: 'WORD_LOOKUP', word, sentence: state.wordCard.sentence });
@@ -1867,7 +1983,12 @@
       ? { ...state.wordCard, status: 'ready', result: res.result }
       : { ...state.wordCard, status: 'error', error: 'Lookup failed' };
     scheduleRender();
-    if (res?.ok) runWordAi(seq);
+    if (!res?.ok) return;
+    markSavedWord(seq, { word, lemma: res.result.entries?.[0]?.lemma, lang: res.result.lang, target: res.result.target });
+    if (!aiOn()) return;
+    const { lang, target } = res.result;
+    wordAi.usable(lang, target).then((ok) => patchWordCard(seq, { canExplain: ok }));
+    if (res.result.entries?.length) pickWordMeaning(seq);
   }
 
   function closeWordCard() {
@@ -1880,32 +2001,32 @@
     if (video?.paused) safePlayVideo(video);
   }
 
-  // Saves the first (primary) entry of the lookup, picked by the AI when it answered in time.
+  // Saves the first (primary) entry of the lookup, picked by the AI when it answered in time (a word
+  // saved before gets this line as a new context). No dictionary entry: the clicked word is the lemma.
   async function saveWordCard() {
     const card = state.wordCard;
     const entry = card?.result?.entries?.[0];
-    if (!entry || card.saveState === 'saving' || card.saveState === 'saved') return;
+    if (card?.status !== 'ready' || card.saveState === 'saving' || card.saveState === 'saved') return;
     const seq = wordCardSeq;
     state.wordCard = { ...card, saveState: 'saving' };
     scheduleRender();
-    const raw = rawFilmTitle();
-    const filmTitle = wordAi ? await Promise.race([wordAi.filmTitle(raw), new Promise((r) => setTimeout(r, 3000, raw))]) : raw;
     savedWord = {
       seq,
       entry: {
         word: card.result.word || card.word,
         lang: card.result.lang,
         target: card.result.target,
-        lemma: entry.lemma,
-        pos: entry.pos,
-        formNote: entry.formNote,
-        translations: (entry.translations || []).map((t) => t.text),
-        definitions: (entry.definitions || []).map((d) => d.text),
+        lemma: entry?.lemma || card.word,
+        ...(entry ? {} : { lemmaSource: 'none' }), // the popup's "Add AI notes" asks the model for the lemma
+        pos: entry?.pos || '',
+        formNote: entry?.formNote || '',
+        translations: (entry?.translations || []).map((t) => t.text),
+        definitions: (entry?.definitions || []).map((d) => d.text),
         sentence: card.sentence,
         time: card.time,
         mediaKey: deriveMediaKey(),
-        filmTitle,
-        ai: state.wordCard?.ai?.status === 'ready' ? state.wordCard.ai : null
+        filmTitle: rawFilmTitle(), // cleaned by the service worker; the popup's "Add AI notes" refines it
+        ai: state.wordCard?.ai?.status === 'ready' && !state.wordCard.ai.fromSaved ? state.wordCard.ai : null
       }
     };
     savedWord.sent = chrome.runtime.sendMessage({ type: 'WORD_SAVE', entry: savedWord.entry }).catch(() => null);
@@ -2186,6 +2307,7 @@
       state.status = 'ready';
       state.statusMessage = '';
       if (sub.latencyMs != null) state.latencyMs = sub.latencyMs;
+      if (sub.latencyMs > 0 && sub.audioSec > 0) state.chunkSpeed = (sub.audioSec * 1000) / sub.latencyMs; // x real time
 
       if (!fullText) {
         if (!seg.isFinal && state.live && state.live.id === seg.id) {

@@ -133,6 +133,11 @@
         <h2 id="words-heading" class="section-title">Saved words (<span id="words-count">0</span>)</h2>
         <ul id="words-list" class="words-list"></ul>
         <p id="words-empty" class="server-meta">No saved words yet. Double-click a subtitle word and press Save.</p>
+        <div id="words-ai-tools" class="words-ai" hidden>
+          <button id="words-ai-btn" type="button" class="secondary-btn">Add AI notes (0)</button>
+          <button id="words-ai-stop" type="button" class="ghost-btn" hidden>Stop</button>
+          <span id="words-ai-progress" class="field-hint" role="status"></span>
+        </div>
       </section>
       <section class="card settings-grid" aria-labelledby="words-export-heading">
         <h2 id="words-export-heading" class="section-title">Export</h2>
@@ -147,6 +152,11 @@
         <div class="field field-full">
           <label for="words-film">Film</label>
           <select id="words-film"><option value="">All films</option></select>
+        </div>
+        <div id="words-export-ai-field" class="field field-full" hidden>
+          <label class="checkbox-field" for="words-export-ai">
+            <input id="words-export-ai" type="checkbox"> Add missing AI notes before exporting
+          </label>
         </div>
         <div class="field field-full">
           <button id="words-export-btn" type="button" class="secondary-btn">Export</button>
@@ -188,9 +198,25 @@
           </label>
         </div>
         <div class="field field-full">
+          <label class="checkbox-field" for="word-ai-toggle">
+            <input id="word-ai-toggle" type="checkbox" checked> Use Chrome's built-in AI (on-device; can be slow on older machines)
+          </label>
+        </div>
+        <div class="field field-full">
           <label class="checkbox-field" for="word-ai-warmup-toggle">
             <input id="word-ai-warmup-toggle" type="checkbox"> Pre-load the AI model when subtitles start (faster first answer, uses extra RAM)
           </label>
+        </div>
+        <div class="field field-full">
+          <label class="checkbox-field" for="word-ai-background-toggle">
+            <input id="word-ai-background-toggle" type="checkbox"> Generate AI notes in the background while watching (experimental; may slow transcription)
+          </label>
+        </div>
+        <div class="field field-full">
+          <button id="ai-bench-btn" type="button" class="secondary-btn" hidden>Test AI on this machine</button>
+          <span id="ai-bench-missing" class="field-hint" hidden>Chrome's built-in AI isn't available in this browser.</span>
+          <span id="ai-bench-progress" class="field-hint" role="status"></span>
+          <div id="ai-bench-result"></div>
         </div>
         <div class="field field-full">
           <label for="word-target-select">Translate words into</label>
@@ -286,6 +312,7 @@
     </section>
   </main>
 
+  <script src="../content/word-ai.js"></script>
   <script src="popup.js" type="module"></script>
 </body>
 </html>
