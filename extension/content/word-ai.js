@@ -3,7 +3,7 @@
  * built-in model (Prompt API, `LanguageModel`, on Window in the isolated world too, so no messaging), or
  * a local server / Gemini that the service worker calls (LLM_ASK, background/llm.js). Runs in the
  * content script (injected after overlay-renderer.js, before overlay.js) for the live card's
- * headword choice and meaning pick and "Explain with AI", and in the popup page for the deferred "Add AI notes".
+ * headword choice and meaning pick and "Explain with AI", and in the Words page (words/words.html) for the deferred "Add AI notes".
  * Nothing here runs unless a caller asks (setting wordAiEnabled). The prompts are the plain
  * templates at the top: tweak freely.
  */
@@ -406,7 +406,7 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
       const ai = normalizeExplain(reply, sentence);
       return ai ? { ...ai, experimental } : { status: 'unavailable', experimental };
     } catch (err) {
-      return { status: 'unavailable', experimental, error: String(err?.message || err) }; // shown by the popup's "Add AI notes"
+      return { status: 'unavailable', experimental, error: String(err?.message || err) }; // shown by the Words page's "Add AI notes"
     }
   }
 
