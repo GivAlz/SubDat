@@ -135,6 +135,9 @@
   let mseProbeSeq = 0;
   const mseProbePending = new Map();
   const mseProcessedKeys = new Set();
+  let mediaGen = 0; // bumped when the page swaps its media in place (MSE_MEDIA_CHANGED)
+  let syncedMediaGen = 0; // the last ones MEDIA_SYNC told the service worker about
+  let syncedMediaKey = null;
   let audioLangProbeSeq = 0;
   const audioLangProbePending = new Map();
 
@@ -468,6 +471,7 @@
     if (!state.msePreload || !state.visible) return;
     const rawBuffer = msg.initAndMediaBuffer;
     const startSec = Number(msg.startSec);
+    const gen = mediaGen;
     if (!(rawBuffer instanceof ArrayBuffer) || rawBuffer.byteLength < 16 || !Number.isFinite(startSec)) {
       return;
     }
@@ -483,7 +487,7 @@
       }
 
       const decoded = await mseDecodeCtx.decodeAudioData(rawBuffer.slice(0));
-      if (!state.msePreload || !state.visible) return;
+      if (!state.msePreload || !state.visible || gen !== mediaGen) return; // gen: the previous media's
 
       const durationSec = Number.isFinite(decoded.duration) ? decoded.duration : 0;
       if (durationSec < 0.05) return;
@@ -585,14 +589,26 @@
       return;
     }
 
+    if (msg.type === 'MSE_MEDIA_CHANGED') {
+      // A new media in the same page (a pre-roll ad ended, the video starts from 0): like a
+      // navigation, on the same mediaKey (checkVideoAttachment; MEDIA_SYNC says mediaChanged).
+      if (state.visible && !state.lookaheadViewer) {
+        mediaGen += 1;
+        state.mediaKey = null;
+        checkVideoAttachment();
+      }
+      return;
+    }
+
     if (msg.type === 'MSE_SEGMENT') {
       if (state.msePreload && state.visible) {
         // Decoded in parallel, forwarded in append order: decodes of a replayed ring finish out
         // of order, and every out-of-order segment cuts the server window (flush + seek).
+        const gen = mediaGen;
         const decoded = decodeMseSegment(msg);
         mseForwardChain = mseForwardChain
           .then(() => decoded)
-          .then((m) => m && state.msePreload && state.visible && sendRuntimeMessage(m))
+          .then((m) => m && gen === mediaGen && state.msePreload && state.visible && sendRuntimeMessage(m))
           .catch(() => {});
       }
     }
@@ -726,7 +742,14 @@
     return bestPlaying || bestVisible || (remoteVideo.isConnected ? remoteVideo : null);
   }
 
+  // YouTube plays its ads in the video's own <video>, under the video's URL, and marks them with
+  // #movie_player.ad-showing: an ad gets its own key (session-only cache, never under the video).
   function deriveMediaKey(urlString = window.location.href, hasVideo = Boolean(boundVideo || findActiveVideo())) {
+    const key = deriveUrlMediaKey(urlString, hasVideo);
+    return key && document.querySelector('#movie_player.ad-showing') ? `${key}#ad` : key;
+  }
+
+  function deriveUrlMediaKey(urlString, hasVideo) {
     if (!hasVideo) return null;
     let url;
     try {
@@ -908,10 +931,15 @@
     const mediaKey = deriveMediaKey(window.location.href, true);
     state.mediaKey = mediaKey;
     const duration = Number.isFinite(video.duration) ? video.duration : null;
+    const mediaChanged = mediaGen !== syncedMediaGen;
+    const newMedia = mediaChanged || mediaKey !== syncedMediaKey;
+    syncedMediaGen = mediaGen;
+    syncedMediaKey = mediaKey;
 
-    sendRuntimeMessage({
+    const synced = sendRuntimeMessage({
       type: 'MEDIA_SYNC',
       mediaKey,
+      mediaChanged,
       currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
       paused: Boolean(video.paused),
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
@@ -920,6 +948,8 @@
       audioLanguage: state.audioLanguage || null,
       audioLanguageLabel: state.audioLanguageLabel || ''
     });
+    // A new media resets the transcriber (OFFSCREEN_RESET): forward its audio only after that.
+    if (newMedia) mseForwardChain = mseForwardChain.then(() => synced);
   }
 
   function sendViewerSync(video, { force = false, seeked = false } = {}) {

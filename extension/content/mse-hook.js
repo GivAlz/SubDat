@@ -749,7 +749,7 @@
     meta.open = null;
     clearTimeout(open.timer);
     checkUrlChange();
-    if (open.url !== state.lastUrl) return; // the previous video's audio
+    if (open.url !== state.lastUrl || meta.mediaSource !== state.mediaSource) return; // the previous video's audio
     recordMediaSegment(meta, open.bytes, open.startSec ?? open.fallback);
   }
 
@@ -781,6 +781,16 @@
         const trackable = isTrackableMime(mimeType);
         if (trackable) {
           checkUrlChange();
+          // A new MediaSource on the same page is a new media with its own timeline from 0
+          // (YouTube plays a pre-roll ad, then the video, in the same <video>): drop the
+          // previous one's audio and tell the overlay, which handles it like a navigation.
+          if (this !== state.mediaSource) {
+            if (state.mediaSource) {
+              resetRingState();
+              overlayWindow.postMessage({ source: 'subdat-mse', type: 'MSE_MEDIA_CHANGED' }, '*');
+            }
+            state.mediaSource = this;
+          }
           const lower = mimeType.toLowerCase();
           trackedBuffers.set(sb, {
             mimeType,

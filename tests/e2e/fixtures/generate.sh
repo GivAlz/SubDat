@@ -24,6 +24,15 @@ ffmpeg -loglevel error -f lavfi -i "aevalsrc='0.5*sin(2*PI*t*($B))':s=44100:d=22
   -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_type fmp4 \
   -hls_fmp4_init_filename init.mp4 -hls_segment_filename "beeps/seg%d.m4s" beeps/index.m3u8
 du -sh beeps
+# Pre-roll ad (preroll.test.mjs): 8 s, tones at 1.5 / 4.5 s of pitches the beeps don't use
+# (2100 / 2500 Hz), so the fake ASR tells the ad ("ad 1", "ad 2") from the video.
+rm -rf preroll && mkdir preroll
+A='between(t,1.5,1.9)*2100+between(t,4.5,4.9)*2500'
+ffmpeg -loglevel error -f lavfi -i "aevalsrc='0.5*sin(2*PI*t*($A))':s=44100:d=8" \
+  -c:a aac -b:a 48k -ac 1 -ar 44100 -vn \
+  -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_type fmp4 \
+  -hls_fmp4_init_filename init.mp4 -hls_segment_filename "preroll/seg%d.m4s" preroll/index.m3u8
+du -sh preroll
 # YouTube-like audio (itag 251): WebM/Opus with ~10 s Clusters, split into init.webm (EBML
 # header + Segment head up to the first Cluster) + one seg<N>.webm per Cluster.
 # mse-chunked.test.mjs appends each Cluster in 16 KiB pieces, as YouTube does.

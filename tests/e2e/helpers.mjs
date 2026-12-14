@@ -154,6 +154,19 @@ const chunkedSetup = (url) =>
   `window.__playerChunk = ${Number(url.searchParams.get('chunk')) || 16384};` +
   `window.__playerFirstChunk = ${Number(url.searchParams.get('first')) || 16384};`;
 
+// YouTube with a pre-roll ad: the ad (fixtures/preroll, 8 s, its own MediaSource and timeline
+// from 0) plays in the page's <video> under #movie_player.ad-showing; when it ends the player
+// drops the class and plays the video (beeps, 22 s) in the same <video>, new MediaSource, from 0.
+const prerollSetup = () =>
+  `document.body.insertAdjacentHTML('afterbegin', '<div id="movie_player" class="ad-showing"></div>');` +
+  `window.__playerTracks = [{ dir: 'preroll', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 5 }];` +
+  `document.querySelector('video').addEventListener('ended', () => {
+    document.getElementById('movie_player').classList.remove('ad-showing');
+    window.__playerTracks = [{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 12 }];
+    window.__main = true;
+    __startPlayer();
+  }, { once: true });`;
+
 // Live stream like ardmediathek.de/live and its live sport events (checked 2026-12-13):
 // hls.js-style fMP4, playhead ~2 h into a DVR window from 0, 1-3 s buffered ahead at the edge,
 // segments arriving in real time. Seeked back 5 min, ARD's player buffered 40-80 s ahead.
@@ -195,6 +208,7 @@ export async function startMockServer() {
     if (url.pathname === '/page' || url.pathname === '/player') return send(200, 'text/html', playerPage('Mock Mediathek video'));
     if (url.pathname === '/beeps') return send(200, 'text/html', playerPage('Mock beeps video', beepsSetup(url)));
     if (url.pathname === '/chunked') return send(200, 'text/html', playerPage('Mock chunked video', chunkedSetup(url)));
+    if (url.pathname === '/preroll') return send(200, 'text/html', playerPage('Mock video with a pre-roll ad', prerollSetup()));
     if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
@@ -300,6 +314,11 @@ export const BEEPS = [
   { n: 3, sec: 12.5, hz: 1300 },
   { n: 4, sec: 18.5, hz: 1700 }
 ];
+// The pre-roll ad's tones (fixtures/preroll), heard as "ad 1" / "ad 2".
+export const AD_TONES = [
+  { n: 1, sec: 1.5, hz: 2100 },
+  { n: 2, sec: 4.5, hz: 2500 }
+];
 // The overlay shows ASR cues CUE_LEAD_IN_SEC (0.30 s) before speech on purpose; the
 // sampler polls every ~50 ms. Anything earlier than this is a timing bug.
 export const EARLIEST = -0.4;
@@ -325,16 +344,16 @@ export function attachFakeAsr(httpServer) {
       s.tone = null;
       if (!t || t.n < RATE * 0.1) return;
       const hz = t.zc / 2 / (t.n / RATE);
-      const beep = BEEPS.reduce((a, b) => (Math.abs(b.hz - hz) < Math.abs(a.hz - hz) ? b : a));
+      const beep = [...BEEPS, ...AD_TONES].reduce((a, b) => (Math.abs(b.hz - hz) < Math.abs(a.hz - hz) ? b : a));
       const startSec = Math.round(t.startSec * 1000) / 1000;
       const endSec = Math.round(toSec(t.endSample) * 1000) / 1000;
-      const text = `beep ${beep.n}`;
+      const text = `${AD_TONES.includes(beep) ? 'ad' : 'beep'} ${beep.n}`;
       log.push({ heard: text, hz: Math.round(hz), startSec, endSec });
       send({
         type: 'subtitle', id: ++s.id, text, confirmedText: text, liveText: '', tier: 'studio', modelTier: 'mock',
         isFinal: true, startSec, endSec, speakerId: 0, latencyMs: 1, audioSec: t.n / RATE,
         words: [
-          { text: 'beep', start: startSec, end: startSec + 0.2, speakerId: 0 },
+          { text: text.split(' ')[0], start: startSec, end: startSec + 0.2, speakerId: 0 },
           { text: String(beep.n), start: startSec + 0.2, end: endSec, speakerId: 0 }
         ]
       });
@@ -425,6 +444,7 @@ export async function clickPopup(ctx, label, mode) {
 // Plays from where the video is and records, for each beep, the video time at which its
 // cue first shows in any overlay caption box (closed shadow roots, read through CDP pierce).
 // period (s): the beeps repeat (looping live fixture); keys are then "<beep>@<loop>".
+// A pre-roll ad's cue ("ad <n>") is recorded as "ad<n>".
 export async function measure(page, untilSec, { period = 0 } = {}) {
   const cdp = await page.createCDPSession();
   const firstSeen = {};
@@ -472,8 +492,9 @@ export async function measure(page, untilSec, { period = 0 } = {}) {
         }
       }
       if (t === null) t = await page.evaluate(() => document.querySelector('video').currentTime);
-      for (const m of texts.join(' ').matchAll(/beep (\d)/g)) {
-        const key = period ? `${m[1]}@${Math.round((t - BEEPS[m[1] - 1].sec) / period)}` : m[1];
+      for (const m of texts.join(' ').matchAll(/\b(beep|ad) (\d)/g)) {
+        const n = m[2];
+        const key = m[1] === 'ad' ? `ad${n}` : period ? `${n}@${Math.round((t - BEEPS[n - 1].sec) / period)}` : n;
         if (!(key in firstSeen)) firstSeen[key] = +t.toFixed(2);
       }
       if (t >= untilSec) break;

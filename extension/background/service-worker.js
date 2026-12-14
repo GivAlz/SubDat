@@ -2918,8 +2918,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           });
           const settings = await getSettings();
 
-          if (mediaKey !== session.activeMediaKey) {
+          // mediaChanged: the page swapped its media in place (a pre-roll ad ended), same key.
+          if (mediaKey !== session.activeMediaKey || message.mediaChanged) {
             const prevEff = getSessionEffectiveLanguages(settings, session);
+            if (session.activeMediaKey?.endsWith('#ad')) await clearCaches(session.activeMediaKey);
             if (mediaKey) {
               const initialLangState = buildInitialAudioLanguageState(
                 settings,

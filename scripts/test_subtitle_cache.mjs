@@ -2,7 +2,7 @@
 // not wipe out a longer cue that already covers it; clearing a film clears all its languages.
 // Run: node scripts/test_subtitle_cache.mjs
 import assert from 'node:assert/strict';
-import { upsertCueIntoList, clearCaches } from '../extension/background/subtitle-cache.js';
+import { upsertCueIntoList, clearCaches, isSessionOnlyCache } from '../extension/background/subtitle-cache.js';
 
 const cue = (startSec, endSec, text) => ({ startSec, endSec, text });
 const texts = (r) => r.cues.map((c) => c.text);
@@ -68,5 +68,9 @@ assert.deepEqual(texts(r), ['before', 'twenty seconds of words', 'next']);
   await clearCaches();
   assert.deepEqual([Object.keys(session).length, idb.size], [0, 0], 'clear all');
 }
+
+// An ad played under the video's URL (overlay.js deriveMediaKey) never reaches IndexedDB.
+assert.equal(isSessionOnlyCache('youtube:abc#ad'), true, 'ad key is session-only');
+assert.equal(isSessionOnlyCache('youtube:abc'), false, 'video key is persisted');
 
 console.log('SUBTITLE-CACHE-OK');
