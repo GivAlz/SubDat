@@ -29,7 +29,8 @@
     "https://*.amazon.es/*",
     "https://huggingface.co/*",
     "https://*.huggingface.co/*",
-    "https://*.hf.co/*"
+    "https://*.hf.co/*",
+    "https://kaikki.org/*"
   ],
   "optional_host_permissions": [
     "https://*/*",
