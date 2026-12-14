@@ -77,22 +77,29 @@ assert.equal(cols[2], 'Other_film it-de');
 const front = S.toAnkiTsv([{ ...all[0], contexts: all[0].contexts.slice(0, 1) }]).split('\n')[3].split('\t')[0];
 assert.equal(front, 'parlare<br>Ti <b>parlavo</b> &lt;proprio&gt; di questo.');
 
-// Markdown: under every film with that film's contexts.
+// Markdown: a title, then one card per word (most recent context), sections only when filled.
 const md = S.toMarkdown(all);
-assert.ok(md.startsWith('# La grande bellezza\n\n## parlare\n- clicked: parlavo, parlo\n- form: imperfect of parlare\n- pos: verb\n- languages: it → de\n'
-  + '- translations: reden; sprechen\n- definition: pronunciare parole\n- better wording: Ti stavo parlando di questo.\n'
-  + '- explanation: Imperfect: ongoing action.\n- usage: Common meaning.\n- examples: Parlavo con lui. — I was talking to him.; Ne parlavo ieri.\n'
-  + '- related: chiacchierare — to chat; dire\n- pitfalls: not "parlato"\n'
-  + '- context: "Ti parlavo <proprio>\tdi questo." — I was talking about this. (00:42:13)\n- context: "Ne parlo spesso." (00:00:10)\n- saved: '), md);
-assert.ok(md.includes('# Other film\n\n## parlare\n'));
-assert.ok(md.includes('- context: "Parlavamo ieri." — We talked yesterday. (00:00:05)\n'));
-assert.ok(md.includes('# Other\n\n## ciao\n') && !/## ciao\n- clicked/.test(md));
-assert.ok(!md.includes('common meaning examples'));
+assert.ok(md.startsWith('# Saved words\n\n## parlare\n*verb* · *from* **parlavo**, **parlo** *(imperfect)*\n\n'
+  + '> "Parlavamo ieri."\n\n*We talked yesterday.*\n*Più naturale:* Ti stavo parlando di questo.\n`00:00:05` · Other film · saved '), md);
+assert.ok(md.includes('### Meaning here\n**reden, sprechen**\nImperfect: ongoing action.\nCommon meaning.\n\n'
+  + '### Examples\n- **Parlavo** con lui. → *I was talking to him.*\n- Ne **parlavo** ieri.\n\n'
+  + '### Watch out\nnot "parlato"\n\n### Related\n*chiacchierare* (to chat) · *dire*\n\n'
+  + '### Also seen\n- "Ne parlo spesso." `00:00:10` · La grande bellezza\n'
+  + '- "Ti **parlavo** <proprio> di questo." → *I was talking about this.* `00:42:13` · La grande bellezza\n'), md);
+assert.ok(md.includes('\n---\n\n## ciao\n') && md.includes('> "**Ciao**!"'), md);
+assert.ok(!md.includes('### Other meanings') && !md.split('## ciao')[0].includes('pronunciare'), 'empty sections omitted; definition only without AI notes');
 const mdOne = S.toMarkdown(all, { film: 'Other film' });
-assert.ok(mdOne.startsWith('# Other film\n') && !mdOne.includes('# La grande'));
-assert.ok(S.toMarkdown([{ ...all[0], ai: { related: ['old', 'strings'] } }]).includes('- related: old; strings\n'));
-assert.ok(!md.includes('- kind:'), 'kind only when set');
-assert.ok(S.toMarkdown([{ ...all[0], lemma: 'anrufen', kind: 'separable' }]).includes('- pos: verb\n- kind: separable verb\n'));
+assert.ok(mdOne.startsWith('# Other film\n\n## parlare\n') && !mdOne.includes('ciao') && !mdOne.includes('Also seen') && !mdOne.includes('· Other film'), mdOne);
+const plain = S.toMarkdown([{ ...all[0], ai: null, definitions: ['definizione mancante', 'pronunciare parole'] }], { film: 'Other film' });
+assert.ok(plain.includes('### Meaning here\n**reden, sprechen**\npronunciare parole\n'), plain);
+const noted = S.toMarkdown([{ ...all[0], ai: { ...ai, meaning: 'to talk', frequency: 'common',
+  otherMeanings: [{ translation: 'to speak', note: 'formal.', example: 'parlare in pubblico' }, { translation: 'to tell', note: '', example: '' }],
+  examples: [{ text: 'Ne **parlavamo** già.', translation: 'x' }, { text: 'Parlarono.', translation: 'y' }] } }], { film: 'Other film' });
+assert.ok(noted.includes('### Meaning here\n**to talk** (common usage)\n'), noted);
+assert.ok(noted.includes('### Other meanings\n- **to speak**, formal. *parlare in pubblico*\n- **to tell**.\n'), noted);
+assert.ok(noted.includes('- Ne **parlavamo** già. → *x*\n- **Parlarono**. → *y*\n'), 'model bold kept; stem fallback');
+assert.ok(S.toMarkdown([{ ...all[0], lemma: 'anrufen', kind: 'separable' }]).includes('## anrufen\n*separable verb* · *from*'));
+assert.ok(S.toMarkdown([{ ...all[0], pos: 'adj' }]).includes('*adjective*'));
 
 // Dictionary had no entry: the model's lemma re-keys it, merged into the existing entry.
 const lone = await S.saveWord({ word: 'parlavamo', lemmaSource: 'none', lang: 'it', target: 'de', sentence: 'Ne parlavamo.', filmKey: 'nf:9', filmTitle: 'La grande bellezza' });
