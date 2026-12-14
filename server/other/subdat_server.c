@@ -1175,6 +1175,14 @@ typedef struct {
     float rms_ring[VAD_RING_SIZE];
     size_t rms_count;
     size_t rms_idx;
+    float hp_prev_x;
+    float hp_prev_y;
+    float smoothed_noise_floor;
+    bool has_noise_floor;
+    float last_effective_thresh;
+    int consecutive_speech_frames;
+    float pre_roll[4800];
+    size_t pre_roll_len;
 
     /* Long-context audio buffer & counters */
     float *audio;
@@ -1236,6 +1244,7 @@ static void session_init(ws_session *s, int fd) {
     s->slide_trigger_sec = 16.0;
     s->max_window_sec = 22.0;
     s->silence_threshold = 0.008f;
+    s->last_effective_thresh = s->silence_threshold;
     s->media_playback_rate = 1.0;
 
     s->audio_cap = SAMPLE_RATE * 24;
@@ -1254,6 +1263,8 @@ static void session_init(ws_session *s, int fd) {
 static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline) {
     s->audio_len = 0;
     s->trailing_silent = 0;
+    s->consecutive_speech_frames = 0;
+    s->pre_roll_len = 0;
     s->samples_since_fast = 0;
     s->samples_since_long = 0;
     wl_clear(&s->prev_long_words);
@@ -1273,6 +1284,11 @@ static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline
         s->asr_muted = false;
         s->rms_count = 0;
         s->rms_idx = 0;
+        s->hp_prev_x = 0.0f;
+        s->hp_prev_y = 0.0f;
+        s->smoothed_noise_floor = 0.0f;
+        s->has_noise_floor = false;
+        s->last_effective_thresh = s->silence_threshold;
         session_clear_committed_tail(s);
         subdat_diarizer_session_reset(s->diarizer_session);
         s->last_speaker_id = 0;
@@ -1313,18 +1329,26 @@ static float session_update_vad_threshold(ws_session *s, float rms) {
     s->rms_idx = (s->rms_idx + 1) % VAD_RING_SIZE;
     if (s->rms_count < VAD_RING_SIZE) s->rms_count++;
 
-    if (s->rms_count < 10) {
-        return s->silence_threshold;
+    float noise_floor = 0.0f;
+    if (s->rms_count >= 8) {
+        float sorted[VAD_RING_SIZE];
+        memcpy(sorted, s->rms_ring, s->rms_count * sizeof(float));
+        qsort(sorted, s->rms_count, sizeof(float), cmp_float_asc);
+        size_t p20_idx = (size_t)((float)(s->rms_count - 1) * 0.20f);
+        if (p20_idx >= s->rms_count) p20_idx = s->rms_count - 1;
+        float p20 = sorted[p20_idx];
+        if (s->has_noise_floor) {
+            float alpha = (p20 < s->smoothed_noise_floor) ? 0.35f : 0.15f;
+            s->smoothed_noise_floor += alpha * (p20 - s->smoothed_noise_floor);
+        } else {
+            s->smoothed_noise_floor = p20;
+            s->has_noise_floor = true;
+        }
+        noise_floor = s->smoothed_noise_floor;
     }
 
-    float sorted[VAD_RING_SIZE];
-    memcpy(sorted, s->rms_ring, s->rms_count * sizeof(float));
-    qsort(sorted, s->rms_count, sizeof(float), cmp_float_asc);
-    size_t p20_idx = (s->rms_count * 20) / 100;
-    if (p20_idx >= s->rms_count) p20_idx = s->rms_count - 1;
-    float floor_val = sorted[p20_idx];
-    float adaptive = floor_val * 2.2f + 0.003f;
-    if (adaptive > 0.06f) adaptive = 0.06f;
+    float adaptive = noise_floor * 1.6f + 0.002f;
+    if (adaptive > 0.025f) adaptive = 0.025f;
     return adaptive > s->silence_threshold ? adaptive : s->silence_threshold;
 }
 
@@ -2934,7 +2958,9 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
     size_t slice_len = s->audio_len;
 
     if (trim_trailing_silence) {
-        size_t keep_pad = SAMPLE_RATE / 6;
+        size_t keep_pad = (!s->studio_mode && s->last_effective_thresh > s->silence_threshold)
+                              ? (SAMPLE_RATE / 2)
+                              : (SAMPLE_RATE / 6);
         size_t trim = s->trailing_silent > keep_pad ? s->trailing_silent - keep_pad : 0;
         slice_len = s->audio_len > trim ? s->audio_len - trim : min_utt;
         if (slice_len < min_utt) slice_len = min_utt;
@@ -3122,6 +3148,13 @@ static void session_handle_text(ws_session *s, const char *text) {
         session_clear_committed_tail(s);
         s->rms_count = 0;
         s->rms_idx = 0;
+        s->hp_prev_x = 0.0f;
+        s->hp_prev_y = 0.0f;
+        s->smoothed_noise_floor = 0.0f;
+        s->has_noise_floor = false;
+        s->last_effective_thresh = s->silence_threshold;
+        s->consecutive_speech_frames = 0;
+        s->pre_roll_len = 0;
         if (json_get_double(text, "currentTime", &cur_time) && cur_time >= 0.0) {
             s->has_media_time = true;
             s->media_anchor_time = cur_time;
@@ -3173,23 +3206,69 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     if (!chunk) return;
 
     double sum_sq = 0.0;
+    double hp_sum_sq = 0.0;
+    const float rc = 1.0f / (2.0f * 3.14159265f * 300.0f);
+    const float dt = 1.0f / (float)SAMPLE_RATE;
+    const float hp_alpha = rc / (rc + dt);
     for (size_t i = 0; i < count; i++) {
         int16_t v = (int16_t)((uint16_t)data[i * 2] | ((uint16_t)data[i * 2 + 1] << 8));
         float f = (float)v / 32768.0f;
         chunk[i] = f;
         sum_sq += (double)f * (double)f;
+        float y = hp_alpha * (s->hp_prev_y + f - s->hp_prev_x);
+        s->hp_prev_x = f;
+        s->hp_prev_y = y;
+        hp_sum_sq += (double)y * (double)y;
     }
     float rms = (float)sqrt(sum_sq / (double)count);
-    float effective_thresh = session_update_vad_threshold(s, rms);
-    bool is_silent = rms < effective_thresh;
+    float vad_rms = (float)sqrt(hp_sum_sq / (double)count);
+
+    float effective_thresh;
+    bool is_silent;
+    if (s->studio_mode) {
+        effective_thresh = s->silence_threshold;
+        is_silent = (rms < effective_thresh);
+    } else {
+        effective_thresh = session_update_vad_threshold(s, vad_rms);
+        is_silent = (vad_rms < effective_thresh);
+    }
+    s->last_effective_thresh = effective_thresh;
 
     if (s->audio_len == 0 && is_silent) {
+        s->consecutive_speech_frames = 0;
+        if (!s->studio_mode) {
+            const size_t cap = sizeof(s->pre_roll) / sizeof(s->pre_roll[0]);
+            if (count >= cap) {
+                memcpy(s->pre_roll, chunk + (count - cap), cap * sizeof(float));
+                s->pre_roll_len = cap;
+            } else {
+                if (s->pre_roll_len + count > cap) {
+                    size_t drop = s->pre_roll_len + count - cap;
+                    memmove(s->pre_roll, s->pre_roll + drop, (s->pre_roll_len - drop) * sizeof(float));
+                    s->pre_roll_len -= drop;
+                }
+                memcpy(s->pre_roll + s->pre_roll_len, chunk, count * sizeof(float));
+                s->pre_roll_len += count;
+            }
+        }
         free(chunk);
         return;
     }
 
     if (s->audio_len == 0) {
-        s->window_start_sec = session_sample_to_sec(s, frame_start_sample);
+        if (!s->studio_mode && s->pre_roll_len > 0) {
+            int64_t start_sample = frame_start_sample - (int64_t)s->pre_roll_len;
+            if (start_sample < 0) start_sample = 0;
+            s->window_start_sec = session_sample_to_sec(s, start_sample);
+            if (!session_append_audio(s, s->pre_roll, s->pre_roll_len)) {
+                s->pre_roll_len = 0;
+                free(chunk);
+                return;
+            }
+            s->pre_roll_len = 0;
+        } else {
+            s->window_start_sec = session_sample_to_sec(s, frame_start_sample);
+        }
     }
 
     if (!session_append_audio(s, chunk, count)) {
@@ -3202,9 +3281,16 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     s->samples_since_long += count;
 
     if (is_silent) {
+        s->consecutive_speech_frames = 0;
         s->trailing_silent += count;
     } else {
-        s->trailing_silent = 0;
+        s->consecutive_speech_frames++;
+        if (s->studio_mode) {
+            s->trailing_silent = 0;
+        } else if (s->trailing_silent == 0 || vad_rms >= effective_thresh * 1.15f ||
+                   s->consecutive_speech_frames >= 2) {
+            s->trailing_silent = 0;
+        }
     }
 
     size_t commit_samples = (size_t)((s->silence_commit_ms * (long long)SAMPLE_RATE) / 1000LL);
