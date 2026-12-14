@@ -55,20 +55,21 @@ const box = (type, ...payload) => {
 };
 const full = (version, ...fields) => Uint8Array.from([version, 0, 0, 0, ...fields.flat()]);
 
-// ftyp + moov with one audio trak (track 1, timescale 48000).
-const mp4Init = () => cat(
+// ftyp + moov with one audio trak (track `id`, timescale 48000); mvex/trex when `trex`.
+const mp4Init = (id = 1, trex = false) => cat(
   box('ftyp', ascii('iso6'), Uint8Array.from(u32(0)), ascii('iso6')),
   box('moov', box('trak',
-    box('tkhd', full(0, u32(0), u32(0), u32(1), new Array(68).fill(0))),
+    box('tkhd', full(0, u32(0), u32(0), u32(id), new Array(68).fill(0))),
     box('mdia',
       box('mdhd', full(0, u32(0), u32(0), u32(48000), u32(0), [0x55, 0xc4], [0, 0])),
-      box('hdlr', full(0, u32(0), [...ascii('soun')], new Array(13).fill(0))))))
+      box('hdlr', full(0, u32(0), [...ascii('soun')], new Array(13).fill(0))))),
+    ...(trex ? [box('mvex', box('trex', full(0, u32(id), u32(1), u32(0), u32(0), u32(0))))] : []))
 );
-// moof (mfhd, traf: tfhd track 1, tfdt v1) + a 100 KB mdat.
-const mp4Fragment = (seq, decodeTime) => cat(
+// moof (mfhd, traf: tfhd track `id`, tfdt v1) + a 100 KB mdat.
+const mp4Fragment = (seq, decodeTime, id = 1) => cat(
   box('moof',
     box('mfhd', full(0, u32(seq))),
-    box('traf', box('tfhd', full(0, u32(1))), box('tfdt', full(1, u32(0), u32(decodeTime))))),
+    box('traf', box('tfhd', full(0, u32(id))), box('tfdt', full(1, u32(0), u32(decodeTime))))),
   box('mdat', noise(100000))
 );
 
@@ -372,6 +373,25 @@ const WEBM = 'audio/webm; codecs="opus"';
   assert.equal(replay.length, 1, '(h) replay holds only the new media');
   assertSegment(replay[0], init, v0, 0, '(h) new media');
   console.log('ok (h) new media = new MediaSource, not a live duration change');
+}
+
+{
+  // (i) RaiPlay Sound: the only track is numbered 0 (tkhd, trex, tfhd). decodeAudioData rejects
+  // that, so the posted copy carries track 1 everywhere; the timing and the audio bytes are kept.
+  const t = setup();
+  const sb = t.ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  const f0 = mp4Fragment(1, 0, 0);
+  const f1 = mp4Fragment(2, 480000, 0);
+  t.send('MSE_START', { fromTime: 0 });
+  await t.append(sb, cat(mp4Init(0, true), f0), [0, 10]);
+  await t.append(sb, f1, [10, 20]);
+  assert.equal(t.segments().length, 2, '(i) two fragments');
+  // Expected: the headers of the same fragment built as track 1, the original 100 KB mdat payload.
+  const renumbered = (frag, seq, decodeTime) =>
+    cat(mp4Fragment(seq, decodeTime, 1).subarray(0, -100000), frag.subarray(-100000));
+  assertSegment(t.segments()[0], mp4Init(1, true), renumbered(f0, 1, 0), 0, '(i) fragment 0 (init + moof in one append)');
+  assertSegment(t.segments()[1], mp4Init(1, true), renumbered(f1, 2, 480000), 10, '(i) fragment 1');
+  console.log('ok (i) track 0 renumbered to 1 for decodeAudioData');
 }
 
 console.log('test_mse_chunked: all ok');
