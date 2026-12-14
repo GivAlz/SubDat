@@ -22,6 +22,7 @@
   <nav class="tab-bar" role="tablist" aria-label="Popup sections">
     <button id="tab-main" class="tab-btn" type="button" role="tab" aria-controls="panel-main" aria-selected="true" tabindex="0">Transcribe</button>
     <button id="tab-session" class="tab-btn" type="button" role="tab" aria-controls="panel-session" aria-selected="false" tabindex="-1">Transcript</button>
+    <button id="tab-words" class="tab-btn" type="button" role="tab" aria-controls="panel-words" aria-selected="false" tabindex="-1">Words</button>
     <button id="tab-settings" class="tab-btn" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button>
     <button id="tab-stats" class="tab-btn" type="button" role="tab" aria-controls="panel-stats" aria-selected="false" tabindex="-1">Stats</button>
   </nav>
@@ -127,6 +128,33 @@
       </section>
     </section>
 
+    <section id="panel-words" class="tab-panel" role="tabpanel" aria-labelledby="tab-words" hidden>
+      <section class="card" aria-labelledby="words-heading">
+        <h2 id="words-heading" class="section-title">Saved words (<span id="words-count">0</span>)</h2>
+        <ul id="words-list" class="words-list"></ul>
+        <p id="words-empty" class="server-meta">No saved words yet. Double-click a subtitle word and press Save.</p>
+      </section>
+      <section class="card settings-grid" aria-labelledby="words-export-heading">
+        <h2 id="words-export-heading" class="section-title">Export</h2>
+        <div class="field">
+          <label for="words-which">Words</label>
+          <select id="words-which"><option value="all">All</option><option value="new">Not exported yet</option></select>
+        </div>
+        <div class="field">
+          <label for="words-format">Format</label>
+          <select id="words-format"><option value="anki">Anki (TSV)</option><option value="md">Markdown</option></select>
+        </div>
+        <div class="field field-full">
+          <label for="words-film">Film</label>
+          <select id="words-film"><option value="">All films</option></select>
+        </div>
+        <div class="field field-full">
+          <button id="words-export-btn" type="button" class="secondary-btn">Export</button>
+          <span id="words-export-hint" class="field-hint" role="status"></span>
+        </div>
+      </section>
+    </section>
+
     <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
       <section class="card settings-grid" aria-labelledby="subtitles-heading">
         <h2 id="subtitles-heading" class="section-title">Subtitle appearance</h2>
@@ -149,6 +177,34 @@
         <div class="field field-full">
           <button id="clear-all-cache-btn" type="button" class="ghost-btn">Clear all cached subtitles</button>
           <span class="field-hint">Every film, every language. The Transcript tab's <em>Clear film cache</em> clears only the current film.</span>
+        </div>
+      </section>
+
+      <section class="card settings-grid" aria-labelledby="word-lookup-heading">
+        <h2 id="word-lookup-heading" class="section-title">Word lookup</h2>
+        <div class="field field-full">
+          <label class="checkbox-field" for="word-lookup-toggle">
+            <input id="word-lookup-toggle" type="checkbox" checked> Double-click a subtitle word to look it up
+          </label>
+        </div>
+        <div class="field field-full">
+          <label for="word-target-select">Translate words into</label>
+          <select id="word-target-select">
+            <option value="en">English (en)</option>
+            <option value="it">Italian (it)</option>
+            <option value="es">Spanish (es)</option>
+            <option value="fr">French (fr)</option>
+            <option value="de">German (de)</option>
+            <option value="pt">Portuguese (pt)</option>
+            <option value="nl">Dutch (nl)</option>
+            <option value="pl">Polish (pl)</option>
+            <option value="el">Greek (el)</option>
+            <option value="ar">Arabic (ar)</option>
+            <option value="zh">Chinese (zh)</option>
+            <option value="ja">Japanese (ja)</option>
+            <option value="ko">Korean (ko)</option>
+            <option value="vi">Vietnamese (vi)</option>
+          </select>
         </div>
       </section>
 

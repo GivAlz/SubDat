@@ -657,3 +657,7 @@
     }
   }
 }
+
+.words-list { list-style: none; margin: 0; padding: 0; }
+.words-list li { display: flex; gap: 6px; align-items: baseline; padding: 4px 0; }
+.words-list .word-del { margin-left: auto; padding: 0 6px; }
