@@ -96,8 +96,9 @@ export function isDrmMediaKey(mediaKey) {
   return false;
 }
 
+// "<key>#ad": an ad played under the video's URL (overlay.js deriveMediaKey), never persisted.
 export function isSessionOnlyCache(mediaKey, options = {}) {
-  return Boolean(options?.ephemeral) || isDrmMediaKey(mediaKey);
+  return Boolean(options?.ephemeral) || isDrmMediaKey(mediaKey) || String(mediaKey).endsWith('#ad');
 }
 
 let sessionCacheTail = Promise.resolve();

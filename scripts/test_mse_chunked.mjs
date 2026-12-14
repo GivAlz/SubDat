@@ -175,7 +175,7 @@ function setup() {
     }
   };
   const segments = () => posts.filter((m) => m.type === 'MSE_SEGMENT');
-  return { win, ms: new FakeMediaSource(), videos, tick, send, append, appendUnit, segments };
+  return { win, ms: new FakeMediaSource(), videos, posts, tick, send, append, appendUnit, segments };
 }
 
 // Posted media bytes (after the init) equal `expected`.
@@ -337,6 +337,41 @@ const WEBM = 'audio/webm; codecs="opus"';
   await t.appendUnit(sb, c5, 50);
   assertSegment(t.segments()[1], init, c5, 50, '(g) cluster after the seek');
   console.log('ok (g) abort mid-cluster');
+}
+
+{
+  // (h) A new media is a new MediaSource (YouTube: pre-roll ad, then the video in the same
+  // <video>), never a duration change: a live stream's duration grows or is Infinity on one
+  // MediaSource. The new one drops the previous media's audio and tells the overlay once.
+  const t = setup();
+  const sb = t.ms.addSourceBuffer(WEBM);
+  const init = webmInit();
+  t.send('MSE_START', { fromTime: 0 });
+  await t.append(sb, init);
+  for (let i = 0; i < 3; i += 1) {
+    t.ms.duration = 10 * (i + 1); // live edge, growing
+    await t.append(sb, cluster(10000 * i, { blocks: 20 }), [10 * i, 10 * (i + 1)]);
+  }
+  t.ms.duration = Infinity;
+  await t.append(sb, cluster(30000, { blocks: 20 }), [30, 40]);
+  const changed = () => t.posts.filter((m) => m.type === 'MSE_MEDIA_CHANGED').length;
+  assert.equal(changed(), 0, '(h) growing / Infinity duration on one MediaSource: same media');
+  assert.equal(t.segments().length, 4, '(h) live clusters posted');
+
+  const ms2 = new t.win.MediaSource();
+  const sb2 = ms2.addSourceBuffer(WEBM);
+  assert.equal(changed(), 1, '(h) new MediaSource: MSE_MEDIA_CHANGED');
+  ms2.addSourceBuffer(WEBM);
+  assert.equal(changed(), 1, '(h) a second SourceBuffer on it: still the same media');
+  await t.append(sb2, init);
+  const v0 = cluster(0, { blocks: 20 });
+  await t.append(sb2, v0, [0, 10]);
+  t.send('MSE_STOP');
+  t.send('MSE_START', { fromTime: 0 });
+  const replay = t.segments().slice(5);
+  assert.equal(replay.length, 1, '(h) replay holds only the new media');
+  assertSegment(replay[0], init, v0, 0, '(h) new media');
+  console.log('ok (h) new media = new MediaSource, not a live duration change');
 }
 
 console.log('test_mse_chunked: all ok');
