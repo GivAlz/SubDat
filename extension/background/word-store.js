@@ -150,6 +150,57 @@ export function setFilmTitle(filmKey, title) {
 const filmOf = (c) => c.filmTitle || c.filmKey || 'Unknown film';
 export const filmsOf = (e) => [...new Set(e.contexts.map(filmOf))];
 
+// One record per title (Words page), keyed by filmIdOf(context):
+//   { addedAt, reviewed, frames: [jpeg data URLs], pageImage: url, image?: chosen ('' = generated),
+//     collection?: user-set name ('' = a single video; absent = guessCollection(title)) }
+// Absent for titles saved before records existed: those count as reviewed.
+const FILMS_KEY = 'savedFilms';
+export const filmIdOf = (c) => c.filmKey || c.filmTitle || '';
+export const listFilms = async () => (await chrome.storage.local.get(FILMS_KEY))[FILMS_KEY] || {};
+
+// "Dark S1E3" / "Dark S1:E3" / "Dark 1x03" / "Dark - Episode 3" / "Montalbano, Puntata 2" -> the show name;
+// '' when the title carries no episode marker (a single video).
+const EPISODE = /[\s\-–—|:·,(]*\b(?:S\d{1,2}\s*[:.]?\s*E\d{1,3}|\d{1,2}x\d{1,3}|(?:Season|Stagione|Staffel|Temporada|Saison|Episode|Ep\.?|Episodio|Puntata|Folge|Cap[ií]tulo|[ÉE]pisode)\s*\d{1,3})\b.*$/i;
+export function guessCollection(title) {
+  const t = String(title || '').trim();
+  const m = EPISODE.exec(t);
+  return m ? t.slice(0, m.index).replace(/[\s\-–—|:·,(]+$/, '').trim() : '';
+}
+
+// A save's frame candidates (overlay.js, random picks while watching) and the page's preview image.
+// Until the title is reviewed, candidates from earlier visits are kept: the union, cut to `cap` at random.
+export function noteFilm(id, { frames = [], pageImage = '', cap = 3 } = {}) {
+  return locked(async () => {
+    if (!id) return;
+    const films = await listFilms();
+    const f = (films[id] ??= { addedAt: new Date().toISOString(), reviewed: false, frames: [], pageImage: '' });
+    if (pageImage) f.pageImage = pageImage;
+    if (!f.reviewed) {
+      const all = [...new Set([...f.frames, ...frames.filter((x) => typeof x === 'string' && x.startsWith('data:image/'))])];
+      while (all.length > cap) all.splice(Math.floor(Math.random() * all.length), 1);
+      f.frames = all;
+    }
+    await chrome.storage.local.set({ [FILMS_KEY]: films });
+  });
+}
+
+// The Words page's edits: image, collection, reviewed (the other candidates are dropped once reviewed).
+export function updateFilm(id, patch = {}) {
+  return locked(async () => {
+    if (!id) return;
+    const films = await listFilms();
+    const f = (films[id] ??= { addedAt: new Date().toISOString(), reviewed: true, frames: [], pageImage: '' });
+    for (const k of ['image', 'collection']) if (typeof patch[k] === 'string') f[k] = patch[k].trim();
+    if (patch.collection === null) delete f.collection; // back to the guess
+    if (patch.reviewed) {
+      f.reviewed = true;
+      f.image ??= f.frames[0] ?? f.pageImage ?? '';
+      f.frames = [];
+    }
+    await chrome.storage.local.set({ [FILMS_KEY]: films });
+  });
+}
+
 export function deleteWord(id) {
   return locked(async () => store((await load()).filter((e) => e.id !== id)));
 }
@@ -165,7 +216,7 @@ export function markExported(ids, format) {
 }
 
 // Service worker WORDS_UPDATE { op, args }: the writes the popup asks for.
-export const WORDS_UPDATE_OPS = { deleteWord, markExported, applyAiNotes, setContextTranslation, setFilmTitle };
+export const WORDS_UPDATE_OPS = { deleteWord, markExported, applyAiNotes, setContextTranslation, setFilmTitle, updateFilm };
 
 // format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: a context's film or '' for all;
 // lang: the word's language or '' for all.
@@ -240,16 +291,19 @@ export function boldWord(text, forms, stem = '') {
 }
 
 // One card per word (its most recent context in `film`, or in any film), under one title.
-export function toMarkdown(entries, { film = '' } = {}) {
+// film: a title, or a test on a context (the Words page: a video's or a collection's ids, which survive
+// renames); title: the heading, else the film's.
+export function toMarkdown(entries, { film = '', title: heading = '' } = {}) {
   const cards = [];
   const films = new Set();
+  const inFilm = (c) => !film || (typeof film === 'function' ? film(c) : filmOf(c) === film);
   for (const e of entries) {
-    const ctx = e.contexts.filter((c) => !film || filmOf(c) === film);
+    const ctx = e.contexts.filter(inFilm);
     if (!ctx.length) continue;
     ctx.forEach((c) => films.add(filmOf(c)));
     cards.push([e, ctx]);
   }
-  const title = film || (films.size === 1 ? [...films][0] : 'Saved words');
+  const title = heading || (typeof film === 'string' && film) || (films.size === 1 ? [...films][0] : 'Saved words');
   return [`# ${title}`, '', cards.map(([e, ctx]) => wordCard(e, ctx, films.size > 1)).join('\n---\n\n')].join('\n');
 }
 

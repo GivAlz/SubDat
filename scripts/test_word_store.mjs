@@ -150,4 +150,49 @@ assert.equal(all.find((e) => e.id === n).ai.explanation, 'concurrent', 'notes ke
 assert.equal(all.length, 3);
 await assert.rejects(S.saveWord(null)); // a failing write doesn't block the chain
 assert.equal(await S.saveWord({ ...base, word: 'tre', lemma: 'tre', sentence: 'Tre.' }) != null, true);
+
+// Titles: collection guess, image candidates, review.
+const g = S.guessCollection;
+assert.equal(g('Dark S1E3'), 'Dark');
+assert.equal(g('Dark S1:E3 Secrets'), 'Dark');
+assert.equal(g('Il commissario Montalbano - Episodio 4'), 'Il commissario Montalbano');
+assert.equal(g('Montalbano, Puntata 2'), 'Montalbano');
+assert.equal(g('Friends 2x05'), 'Friends');
+assert.equal(g('Babylon Berlin – Folge 7'), 'Babylon Berlin');
+assert.equal(g('La casa de papel: Temporada 1'), 'La casa de papel');
+assert.equal(g('La grande bellezza'), '', 'a film');
+assert.equal(g('Easy Italian 112 · Roman street food'), '', 'a numbered video is no episode');
+assert.equal(g('Episode 3'), '', 'nothing before the marker');
+assert.equal(S.filmIdOf({ filmKey: 'nf:1', filmTitle: 'X' }), 'nf:1');
+assert.equal(S.filmIdOf({ filmKey: '', filmTitle: 'X' }), 'X');
+
+const jpg = (n) => `data:image/jpeg;base64,${n}`;
+await S.noteFilm('nf:7', { frames: [jpg(1), jpg(2), 'javascript:alert(1)'], pageImage: 'https://img/x.jpg', cap: 5 });
+let films = await S.listFilms();
+assert.deepEqual(films['nf:7'].frames, [jpg(1), jpg(2)], 'only image data URLs');
+assert.equal(films['nf:7'].reviewed, false);
+await S.noteFilm('nf:7', { frames: [jpg(2), jpg(3), jpg(4), jpg(5), jpg(6)], cap: 5 }); // a later save: union, cut to cap
+films = await S.listFilms();
+assert.equal(films['nf:7'].frames.length, 5);
+assert.equal(new Set(films['nf:7'].frames).size, 5);
+assert.equal(films['nf:7'].pageImage, 'https://img/x.jpg', 'kept when a save has none');
+const kept = films['nf:7'].frames;
+await S.updateFilm('nf:7', { reviewed: true });
+films = await S.listFilms();
+assert.equal(films['nf:7'].image, kept[0], 'default image: the first candidate');
+assert.deepEqual(films['nf:7'].frames, [], 'other candidates dropped');
+await S.noteFilm('nf:7', { frames: [jpg(9)] });
+assert.deepEqual((await S.listFilms())['nf:7'].frames, [], 'no new candidates once reviewed');
+await S.updateFilm('nf:8', { collection: ' Dark ', image: '' });
+films = await S.listFilms();
+assert.equal(films['nf:8'].collection, 'Dark');
+assert.equal(films['nf:8'].image, '', 'generated');
+await S.updateFilm('nf:8', { collection: null });
+assert.equal('collection' in (await S.listFilms())['nf:8'], false, 'back to the guess');
+
+// Markdown of a collection: contexts picked by a test, heading given.
+const two = { ...all[0], contexts: [{ ...all[0].contexts[0], filmKey: 'a', filmTitle: 'Dark S1E1', sentence: 'Uno.' },
+  { ...all[0].contexts[0], filmKey: 'b', filmTitle: 'Other', sentence: 'Due.' }] };
+const mdColl = S.toMarkdown([two], { film: (c) => c.filmKey === 'a', title: 'Dark' });
+assert.ok(mdColl.startsWith('# Dark\n') && mdColl.includes('Uno.') && !mdColl.includes('Due.'), mdColl);
 console.log('word-store ok');

@@ -104,7 +104,8 @@
     tokenizeText,
     segmentFullText,
     cuePageAt,
-    sentenceInCues
+    sentenceInCues,
+    frameLooksOk
   } = globalThis.__subdatOverlayLayout;
   const renderer = globalThis.__subdatCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
   const wordAi = globalThis.__subdatWordAi; // on-device "AI in context" (word-ai.js, injected before this file)
@@ -1397,6 +1398,7 @@
         checkVideoAttachment();
         readPlayerTitle();
         backgroundNotesTick();
+        sampleFrame();
       }, VIDEO_WATCHDOG_MS);
     }
 
@@ -1866,6 +1868,71 @@
     return (playerTitle.key === state.mediaKey && playerTitle.text) || document.title;
   }
 
+  // Image candidates for the title on the Words page: frames taken at random moments while it plays
+  // (about every tenth of its length, 30 s..5 min apart) and at each save, kept by reservoir sampling:
+  // up to 5 for videos over 20 min, else 3. Frames that fail frameLooksOk (black, flat, DRM) never count.
+  // They stay in this page and travel with WORD_SAVE, so titles without saved words leave nothing behind.
+  const FRAME_W = 320;
+  const framePools = new Map(); // mediaKey -> { list, seen, lastT } (an ad has its own key)
+  const frameCap = (video) => (Number.isFinite(video?.duration) && video.duration < 1200 ? 3 : 5);
+  function grabFrame(video) {
+    try {
+      if (!video?.videoWidth || video.readyState < 2) return null;
+      const probe = document.createElement('canvas');
+      probe.width = 32;
+      probe.height = 18;
+      const pctx = probe.getContext('2d', { willReadFrequently: true });
+      pctx.drawImage(video, 0, 0, 32, 18);
+      if (!frameLooksOk(pctx.getImageData(0, 0, 32, 18).data)) return null; // throws on a cross-origin video
+      const c = document.createElement('canvas');
+      c.width = FRAME_W;
+      c.height = Math.round((FRAME_W * video.videoHeight) / video.videoWidth);
+      c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+      return c.toDataURL('image/jpeg', 0.7);
+    } catch {
+      return null;
+    }
+  }
+  function sampleFrame(force = false) {
+    const video = boundVideo;
+    const key = state.mediaKey;
+    if (!video || !key) return null;
+    let pool = framePools.get(key);
+    if (!pool) {
+      if (framePools.size >= 4) framePools.delete(framePools.keys().next().value);
+      framePools.set(key, (pool = { list: [], seen: 0, lastT: -Infinity }));
+    }
+    const d = video.duration;
+    const gap = Number.isFinite(d) ? Math.min(300, Math.max(30, d / 10)) : 180;
+    if (!force && (video.paused || Math.abs(video.currentTime - pool.lastT) < gap)) return pool;
+    pool.lastT = video.currentTime; // a rejected frame: tried again one gap later
+    const frame = grabFrame(video);
+    if (!frame) return pool;
+    const cap = frameCap(video);
+    pool.seen += 1;
+    if (pool.list.length < cap) pool.list.push(frame);
+    else {
+      const j = Math.floor(Math.random() * pool.seen);
+      if (j < cap) pool.list[j] = frame;
+    }
+    return pool;
+  }
+  // The page's own preview image: YouTube's thumbnail, else og:image / twitter:image (may be absent).
+  function pageImage(mediaKey) {
+    const yt = /^youtube:([\w-]{6,})/.exec(mediaKey || '');
+    if (yt) return `https://i.ytimg.com/vi/${yt[1]}/mqdefault.jpg`;
+    const url = document.querySelector('meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"]')?.content;
+    try {
+      return url ? new URL(url, location.href).href : '';
+    } catch {
+      return '';
+    }
+  }
+  function filmImages(mediaKey) {
+    const pool = sampleFrame(true);
+    return { frames: pool?.list.slice() || [], frameCap: frameCap(boundVideo), pageImage: pageImage(mediaKey) };
+  }
+
   function stopWordAi() {
     wordAiAbort?.abort();
     wordAiAbort = null;
@@ -2092,7 +2159,7 @@
         lang: card.result.lang,
         target: card.result.target,
         lemma: entry?.lemma || card.word,
-        ...(entry ? {} : { lemmaSource: 'none' }), // the popup's "Add AI notes" asks the model for the lemma
+        ...(entry ? {} : { lemmaSource: 'none' }), // the Words page's "Add AI notes" asks the model for the lemma
         pos: entry?.pos || '',
         formNote: entry?.formNote || '',
         ...(card.result.unit?.kind ? { kind: card.result.unit.kind } : {}), // separable / phrasal / pronominal
@@ -2101,11 +2168,12 @@
         sentence: card.sentence,
         time: card.time,
         mediaKey: deriveMediaKey(),
-        filmTitle: rawFilmTitle(), // cleaned by the service worker; the popup's "Add AI notes" refines it
+        filmTitle: rawFilmTitle(), // cleaned by the service worker; the Words page's "Add AI notes" refines it
         ai: state.wordCard?.ai?.status === 'ready' && !state.wordCard.ai.fromSaved ? state.wordCard.ai : null
       }
     };
-    savedWord.sent = chrome.runtime.sendMessage({ type: 'WORD_SAVE', entry: savedWord.entry }).catch(() => null);
+    const images = filmImages(savedWord.entry.mediaKey); // not kept in savedWord (re-sent on its own)
+    savedWord.sent = chrome.runtime.sendMessage({ type: 'WORD_SAVE', entry: { ...savedWord.entry, ...images } }).catch(() => null);
     const res = await savedWord.sent;
     if (seq !== wordCardSeq || !state.wordCard) return;
     state.wordCard = { ...state.wordCard, saveState: res?.ok ? 'saved' : 'error' };

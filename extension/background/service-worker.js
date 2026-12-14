@@ -10,7 +10,7 @@ import {
   detectTextLanguage
 } from './lang-detect.js';
 import { mediaPageChanged } from './media-nav.js';
-import { saveWord, applyAiNotes, cleanFilmTitle, WORDS_UPDATE_OPS } from './word-store.js';
+import { saveWord, applyAiNotes, cleanFilmTitle, noteFilm, filmIdOf, WORDS_UPDATE_OPS } from './word-store.js';
 import { lookupInContext } from './dictionary.js';
 import { askLLM, listModels, GEMINI_MODEL } from './llm.js';
 
@@ -2215,9 +2215,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const session = await getSession();
           // The overlay sends the player title (Netflix) or the page title; the tab title otherwise.
           const filmTitle = cleanFilmTitle(String(e.filmTitle || '').trim() || sender.tab?.title || session.activeTabTitle, e.mediaKey);
-          const { mediaKey, ai, ...rest } = e;
+          const { mediaKey, ai, frames, frameCap, pageImage, ...rest } = e;
           let id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '' });
           if (ai?.status === 'ready') id = await applyAiNotes(id, ai, e.sentence); // "Explain with AI" on this line
+          // The title's record for the Words page (image candidates, to review there).
+          const pageImg = typeof pageImage === 'string' && /^https?:\/\//.test(pageImage) ? pageImage : '';
+          await noteFilm(filmIdOf({ filmKey: mediaKey, filmTitle }), { frames: Array.isArray(frames) ? frames : [], pageImage: pageImg, cap: frameCap === 5 ? 5 : 3 });
           sendResponse({ ok: true, id });
           break;
         }
