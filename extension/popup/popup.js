@@ -7,7 +7,7 @@
 
 import { isDrmMediaKey, isDrmUrl } from '../background/subtitle-cache.js';
 import { findPlayerFrameOrigins } from '../background/media-frame.js';
-import { listWords, listFilms, filmIdOf } from '../background/word-store.js';
+import { listWords, listFilms, filmIdOf, filmImage, genericPageImages } from '../background/word-store.js';
 
 const SPEAKER_COLORS = [
   '#FFFFFF',
@@ -216,6 +216,7 @@ async function renderWordsBar() {
   }
   const ids = [...latest.keys()].sort((a, b) => latest.get(b).localeCompare(latest.get(a)));
   const toReview = ids.filter((id) => films[id] && !films[id].reviewed).length;
+  const generic = genericPageImages(films);
   const isNew = words.filter((w) => !w.exported?.anki && !w.exported?.md).length;
   wordsEl('words-bar-text').textContent = words.length
     ? ` · ${words.length} saved${isNew ? ` · ${isNew} not exported` : ''}`
@@ -225,8 +226,7 @@ async function renderWordsBar() {
   const stack = wordsEl('words-bar-stack');
   stack.textContent = '';
   for (const id of ids.slice(0, 3)) {
-    const f = films[id];
-    const src = f ? (f.image ?? f.frames?.[0] ?? f.pageImage) : '';
+    const src = filmImage(films[id], generic);
     const i = document.createElement('i');
     i.style.setProperty('--h', String([...id].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 7)));
     if (src) i.style.backgroundImage = `url("${src.replace(/"/g, '%22')}")`;

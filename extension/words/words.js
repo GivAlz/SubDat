@@ -3,7 +3,7 @@
 // title (word-store.js guessCollection) until the user sets it. Titles saved since the last visit wait
 // in "New additions" to have their image and collection checked. Also AI notes and export.
 // Reads storage directly; writes go through the service worker (WORDS_UPDATE), the only writer.
-import { listWords, listFilms, filmIdOf, guessCollection, filterWords, toAnkiTsv, toMarkdown } from '../background/word-store.js';
+import { listWords, listFilms, filmIdOf, filmImage, genericPageImages, guessCollection, filterWords, toAnkiTsv, toMarkdown } from '../background/word-store.js';
 
 const wordAi = globalThis.__subdatWordAi;
 const update = async (op, ...args) => (await chrome.runtime.sendMessage({ type: 'WORDS_UPDATE', op, args }))?.result;
@@ -24,7 +24,7 @@ function h(tag, props = {}, ...kids) {
 }
 
 const view = { lang: '', kind: '', list: '', open: '', ep: '', q: '' };
-let data = { words: [], films: {} };
+let data = { words: [], films: {}, generic: new Set() }; // generic: page images shared by titles
 let settings = {};
 let scope = { words: [], label: '', film: '', title: '' }; // what the export bar acts on
 const picks = new Map(); // review strip: film id -> chosen candidate
@@ -33,7 +33,6 @@ const hue = (s) => [...String(s)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 
 const langName = (l) => wordAi?.langName(l) || l;
 const isExported = (w) => Boolean(w.exported?.anki || w.exported?.md);
 const needsNotes = (w) => w.ai?.status !== 'ready' || w.contexts.some((c) => c.sentence && !c.lineTranslation);
-const imageOf = (rec) => (rec ? (rec.image ?? rec.frames?.[0] ?? rec.pageImage ?? '') : '');
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 function fmtTime(s) {
   if (!Number.isFinite(s)) return '';
@@ -64,7 +63,7 @@ function buildTitles(words, films) {
   }
   for (const t of by.values()) {
     t.collection = typeof t.rec?.collection === 'string' ? t.rec.collection : guessCollection(t.title);
-    t.image = imageOf(t.rec);
+    t.image = filmImage(t.rec, data.generic);
   }
   return [...by.values()];
 }
@@ -158,7 +157,7 @@ function wordsTable(words, inScope = null) {
 function reviewCard(t) {
   const rec = t.rec;
   const choices = [...(rec.frames || []).map((src) => ({ src, lbl: 'frame' })),
-    ...(rec.pageImage ? [{ src: rec.pageImage, lbl: 'page image' }] : []), { src: '', lbl: 'generated' }];
+    ...(rec.pageImage && !data.generic.has(rec.pageImage) ? [{ src: rec.pageImage, lbl: 'page image' }] : []), { src: '', lbl: 'generated' }];
   let pick = Math.min(picks.get(t.id) ?? 0, choices.length - 1);
   const guess = guessCollection(t.title);
   const buttons = choices.map((ch, i) => h('button', {
@@ -355,6 +354,7 @@ function go(patch) {
 
 async function load() {
   [data.words, data.films] = await Promise.all([listWords(), listFilms()]);
+  data.generic = genericPageImages(data.films);
   render();
 }
 

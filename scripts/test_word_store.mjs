@@ -190,6 +190,22 @@ assert.equal(films['nf:8'].image, '', 'generated');
 await S.updateFilm('nf:8', { collection: null });
 assert.equal('collection' in (await S.listFilms())['nf:8'], false, 'back to the guess');
 
+// A page image on two titles is generic: not a fallback; an image already picked stays.
+const fl = {
+  a: { frames: [], pageImage: 'https://site/logo.png' },
+  b: { frames: [], pageImage: 'https://site/logo.png' },
+  c: { frames: [], pageImage: 'https://site/show.jpg' },
+  d: { frames: [jpg(1)], pageImage: 'https://site/other.jpg' },
+  e: { frames: [], pageImage: 'https://site/logo.png', image: 'https://site/logo.png' }
+};
+const gen = S.genericPageImages(fl);
+assert.deepEqual([...gen], ['https://site/logo.png']);
+assert.equal(S.filmImage(fl.a, gen), '', 'generic: the generated poster');
+assert.equal(S.filmImage(fl.c, gen), 'https://site/show.jpg', 'its own page image');
+assert.equal(S.filmImage(fl.d, gen), jpg(1), 'frames first');
+assert.equal(S.filmImage(fl.e, gen), 'https://site/logo.png', 'picked by the user');
+assert.equal(S.filmImage(undefined), '');
+
 // Markdown of a collection: contexts picked by a test, heading given.
 const two = { ...all[0], contexts: [{ ...all[0].contexts[0], filmKey: 'a', filmTitle: 'Dark S1E1', sentence: 'Uno.' },
   { ...all[0].contexts[0], filmKey: 'b', filmTitle: 'Other', sentence: 'Due.' }] };
