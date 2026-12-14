@@ -7,6 +7,7 @@
 
 import { isDrmMediaKey, isDrmUrl } from '../background/subtitle-cache.js';
 import { findPlayerFrameOrigins } from '../background/media-frame.js';
+import { listWords, deleteWord, markExported, filterWords, toAnkiTsv, toMarkdown } from '../background/word-store.js';
 
 const SPEAKER_COLORS = [
   '#FFFFFF',
@@ -59,6 +60,8 @@ const els = {
   opacityRange: document.getElementById('opacity-range'),
   opacityValue: document.getElementById('opacity-value'),
   scriptFilterToggle: document.getElementById('script-filter-toggle'),
+  wordLookupToggle: document.getElementById('word-lookup-toggle'),
+  wordTargetSelect: document.getElementById('word-target-select'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
   drmExportNote: document.getElementById('drm-export-note'),
@@ -188,6 +191,73 @@ function initTabs() {
       }
     });
   }
+}
+
+// Words tab: saved words list + export (Anki TSV / Markdown).
+const wordsEl = (id) => document.getElementById(id);
+
+async function renderWords() {
+  const all = await listWords();
+  wordsEl('words-count').textContent = String(all.length);
+  wordsEl('words-empty').hidden = all.length > 0;
+  const ul = wordsEl('words-list');
+  ul.textContent = '';
+  for (const w of all.slice().reverse()) {
+    const li = document.createElement('li');
+    const b = document.createElement('strong');
+    b.textContent = w.lemma || w.word;
+    const tr = document.createElement('span');
+    tr.textContent = ` ${(w.translations || []).join('; ')}`;
+    const film = document.createElement('span');
+    film.className = 'server-meta';
+    film.textContent = ` ${w.filmTitle || ''}`;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'ghost-btn word-del';
+    del.textContent = '\u2715';
+    del.setAttribute('aria-label', `Delete ${w.lemma || w.word}`);
+    del.addEventListener('click', async () => {
+      await deleteWord(w.id);
+      renderWords();
+    });
+    li.append(b, tr, film, del);
+    ul.append(li);
+  }
+  const sel = wordsEl('words-film');
+  const keep = sel.value;
+  sel.length = 1;
+  for (const f of new Set(all.map((w) => w.filmTitle).filter(Boolean))) sel.add(new Option(f, f));
+  sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
+}
+
+function initWords() {
+  renderWords();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.savedWords) renderWords();
+  });
+  wordsEl('words-export-btn').addEventListener('click', async () => {
+    const format = wordsEl('words-format').value;
+    const rows = filterWords(await listWords(), {
+      film: wordsEl('words-film').value,
+      onlyNew: wordsEl('words-which').value === 'new',
+      format
+    });
+    const hint = wordsEl('words-export-hint');
+    if (!rows.length) {
+      hint.textContent = 'Nothing to export.';
+      return;
+    }
+    const isAnki = format === 'anki';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(
+      new Blob([isAnki ? toAnkiTsv(rows) : toMarkdown(rows)], { type: 'text/plain;charset=utf-8' })
+    );
+    a.download = `subdat-words-${new Date().toISOString().slice(0, 10)}.${isAnki ? 'tsv' : 'md'}`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    await markExported(rows.map((r) => r.id), format);
+    hint.textContent = `Exported ${rows.length} word${rows.length === 1 ? '' : 's'}.`;
+  });
 }
 
 function isCurrentContextDrm() {
@@ -1187,6 +1257,8 @@ function applySettingsToForm(settings) {
   els.opacityRange.value = String(opacityPct);
   els.opacityValue.textContent = `${opacityPct}%`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
+  els.wordLookupToggle.checked = settings.wordLookupEnabled !== false;
+  els.wordTargetSelect.value = settings.wordTargetLang || 'en';
   els.engineSelect.value = settings.engine || 'auto';
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
 }
@@ -2024,6 +2096,7 @@ function buildSrtFilename(mediaKey, language) {
 
 function wireEvents() {
   initTabs();
+  initWords();
 
   els.toggleBtn.addEventListener('click', () => {
     handleToggleCapture();
@@ -2093,6 +2166,13 @@ function wireEvents() {
 
   els.scriptFilterToggle.addEventListener('change', () => {
     saveSetting({ scriptFilter: els.scriptFilterToggle.checked });
+  });
+
+  els.wordLookupToggle.addEventListener('change', () => {
+    saveSetting({ wordLookupEnabled: els.wordLookupToggle.checked });
+  });
+  els.wordTargetSelect.addEventListener('change', () => {
+    saveSetting({ wordTargetLang: els.wordTargetSelect.value });
   });
 
   els.serverUrl.addEventListener('change', async () => {

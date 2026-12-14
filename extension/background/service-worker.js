@@ -10,6 +10,7 @@ import {
   detectTextLanguage
 } from './lang-detect.js';
 import { mediaPageChanged } from './media-nav.js';
+import { saveWord, cleanFilmTitle } from './word-store.js';
 import { lookupWord } from './dictionary.js';
 
 import {
@@ -65,7 +66,9 @@ const DEFAULT_SETTINGS = {
   overlayOpacity: 0.82,
   // Fullscreen sizes, kept apart from the windowed ones (null: auto / use fontSize).
   fullscreenFontSize: null,
-  fullscreenCaptionWidth: null
+  fullscreenCaptionWidth: null,
+  wordLookupEnabled: true,
+  wordTargetLang: 'en'
 };
 
 // A live stream watched at least this far behind its edge gets Buffer Transcribe (popup.js has the same).
@@ -2187,6 +2190,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const result = await startCacheOnly(message);
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse(result);
+          break;
+        }
+
+        case 'WORD_SAVE': {
+          // Saved words keep sentence/film/time even on DRM sites (explicit user choice): no DRM blanking here.
+          const e = message.entry || {};
+          const session = await getSession();
+          const filmTitle = cleanFilmTitle(sender.tab?.title || session.activeTabTitle, e.mediaKey);
+          const { mediaKey, ...rest } = e;
+          const id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '' });
+          sendResponse({ ok: true, id });
           break;
         }
 
