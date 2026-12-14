@@ -20,7 +20,14 @@
  *     announcements: [string],     // aria-live text, each delivered once
  *     speakerEpoch: number,        // bumped by the engine to reset dialogue-dash speaker memory
  *     settings: { fontSize, maxLines, maxCharsPerLine, overlayOpacity, captionWidth,
- *                 balanced }        // balanced: cached cues, laid out in even, centered lines
+ *                 balanced },       // balanced: cached cues, laid out in even, centered lines
+ *     wordLookup: boolean,         // double-clicking a caption word asks for a lookup
+ *     wordCard: null | { word, sentence, status: 'loading' | 'ready' | 'error', error,
+ *                        result: null | { lang, target, fallbackNote,
+ *                                         entries: [{ lemma, pos, formNote, translations: [{ text, sense }], definitions: [{ text }] }] },
+ *                        saveState: 'idle' | 'saving' | 'saved' | 'error',
+ *                        ai: null | { status: 'loading' | 'ready' | 'unavailable', lineTranslation,
+ *                                     lineVariations: [], explanation, related: [], pitfalls: [] } }
  *   }
  *
  * onAction(action), action is one of:
@@ -28,6 +35,9 @@
  *   { type: 'setCaptionWidth', value, persist }    // value px | null; persist=false while dragging
  *   { type: 'setMaxLines', value, persist }        // value 2-5 lines (box's top/bottom edge)
  *   { type: 'stop' }
+ *   { type: 'wordLookup', word, sentence }         // a caption word was double-clicked
+ *   { type: 'wordCardClose' }                      // ✕, Esc or a click outside the overlay
+ *   { type: 'wordSave' }
  *
  * Pure layout helpers are also exposed as globalThis.__subdatOverlayLayout.
  */
@@ -510,7 +520,28 @@
     return { ...cue, text, confirmedText: text, words: words.slice(from, to) };
   }
 
+  // French/Italian/Catalan elisions ("l'homme", "dell'anno", "qu'il"): Intl.Segmenter keeps
+  // them as one word, but the lookup wants the half that was clicked.
+  // ponytail: prefix list, not a per-language rule; extend it when a language needs more.
+  const ELISION_PREFIX = /^(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu|quoiqu|un|dell|nell|all|dall|sull|coll|quell|bell|sant|tutt|gl)['’]/i;
+
+  // The word at a character offset of a caption text, and the sentence it is in.
+  // Null when the offset is on a space or punctuation.
+  function pickWord(text, offset) {
+    const str = String(text || '');
+    const hit = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(str).containing(offset);
+    if (!hit || !hit.isWordLike) return null;
+    let word = hit.segment;
+    const elided = ELISION_PREFIX.exec(word);
+    if (elided && elided[0].length < word.length) {
+      word = offset - hit.index < elided[0].length ? elided[0] : word.slice(elided[0].length);
+    }
+    const sentence = new Intl.Segmenter(undefined, { granularity: 'sentence' }).segment(str).containing(offset);
+    return { word, sentence: sentence.segment.trim().replace(/^[-–—]\s*/, '') };
+  }
+
   globalThis.__subdatOverlayLayout = {
+    pickWord,
     clampMaxLines,
     clampMaxCharsPerLine,
     clampFontSize,
@@ -546,6 +577,8 @@
     let liveRegionEl = null;
     let statusBadgeEl = null;
     let latencyEl = null;
+    let cardEl = null;
+    let cardKey = ''; // JSON of the word card last drawn ('' = closed)
     let model = { visible: false }; // last model rendered (a hidden one keeps the last settings)
     let position = null; // { x, y } once user drags; renderer-local, not persisted
     let lastRenderedSpeakerId = null;
@@ -820,6 +853,105 @@
               color: #fca5a5;
             }
 
+            /* Word card: double-clicked caption word, sits above the caption box. */
+            .word-card {
+              position: absolute;
+              inset-block-end: calc(100% + 8px);
+              inset-inline-start: 50%;
+              transform: translateX(-50%);
+              z-index: 2;
+              inline-size: max(260px, min(100%, 28em));
+              max-block-size: 50vh;
+              overflow-y: auto;
+              box-sizing: border-box;
+              padding-block: 10px;
+              padding-inline: 14px;
+              border-radius: 12px;
+              background: rgba(8, 12, 20, max(var(--subdat-bg-alpha), 0.9));
+              box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+              border: 1px solid rgba(255, 255, 255, 0.12);
+              color: #ffffff;
+              font-size: max(13px, calc(var(--subdat-font-size) * 0.68));
+              line-height: 1.4;
+              text-align: start;
+              user-select: text;
+              -webkit-user-select: text;
+              outline: none;
+            }
+
+            .word-card[hidden],
+            .word-card [hidden] {
+              display: none;
+            }
+
+            .word-card.is-below {
+              inset-block-end: auto;
+              inset-block-start: calc(100% + 8px);
+            }
+
+            .word-card p,
+            .word-card ul,
+            .word-card ol {
+              margin-block: 4px;
+            }
+
+            .word-card ul,
+            .word-card ol {
+              padding-inline-start: 1.3em;
+            }
+
+            .wc-head {
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              gap: 8px;
+            }
+
+            .wc-word {
+              font-size: 1.2em;
+              font-weight: 700;
+            }
+
+            .wc-entry + .wc-entry {
+              margin-block-start: 8px;
+              padding-block-start: 8px;
+              border-block-start: 1px solid rgba(255, 255, 255, 0.12);
+            }
+
+            .wc-tr {
+              font-size: 1.08em;
+              font-weight: 600;
+            }
+
+            .wc-muted,
+            .wc-label,
+            .wc-defs {
+              color: #94a3b8;
+              font-weight: 400;
+            }
+
+            .wc-label {
+              margin-block-start: 6px;
+              font-size: 0.85em;
+              text-transform: uppercase;
+              letter-spacing: 0.04em;
+            }
+
+            .wc-error {
+              color: #fca5a5;
+            }
+
+            .word-ai {
+              margin-block-start: 8px;
+              padding-block-start: 6px;
+              border-block-start: 1px solid rgba(255, 255, 255, 0.12);
+            }
+
+            .wc-save {
+              margin-block-start: 8px;
+              font-size: 0.95em;
+            }
+
             .sr-only {
               position: absolute;
               width: 1px;
@@ -857,6 +989,7 @@
             <div class="resize-handle corner" data-edge="top-right" title="Drag to resize subtitles (double-click to reset)"></div>
             <div class="resize-handle corner" data-edge="bottom-left" title="Drag to resize subtitles (double-click to reset)"></div>
             <div class="resize-handle corner" data-edge="bottom-right" title="Drag to resize subtitles (double-click to reset)"></div>
+            <div class="word-card" role="dialog" tabindex="-1" hidden></div>
           </div>
           <div class="sr-only" aria-live="polite" aria-atomic="false"></div>
         </div>
@@ -870,8 +1003,11 @@
       liveRegionEl = shadowRoot.querySelector('.sr-only');
       statusBadgeEl = shadowRoot.querySelector('.status-text');
       latencyEl = shadowRoot.querySelector('.latency');
+      cardEl = shadowRoot.querySelector('.word-card');
+      cardKey = '';
 
       wireToolbarEvents();
+      wireWordLookup();
       promoteToTopLayer();
     }
 
@@ -1039,6 +1175,167 @@
       }
     }
 
+    // Double-click a caption word → { type: 'wordLookup' }. The word comes from the text
+    // geometry under the pointer, not the selection, so DRM (non-selectable) captions work too.
+    function wireWordLookup() {
+      linesEl.addEventListener('dblclick', (e) => {
+        if (!model.wordLookup || !e.target.closest('.caption-line')) return;
+        // The player must not see it (most toggle fullscreen on dblclick).
+        e.preventDefault();
+        e.stopPropagation();
+        const hit = captionTextAt(e.clientX, e.clientY);
+        const picked = hit && pickWord(hit.text, hit.offset);
+        if (picked) onAction({ type: 'wordLookup', word: picked.word, sentence: picked.sentence });
+      });
+
+      // Clicks, keys and wheel inside the card stay out of the player (play/pause, shortcuts).
+      for (const type of ['pointerdown', 'mousedown', 'mouseup', 'dblclick', 'keyup', 'keypress', 'wheel']) {
+        cardEl.addEventListener(type, (e) => e.stopPropagation());
+      }
+      cardEl.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          onAction({ type: 'wordCardClose' });
+        }
+      });
+      cardEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const action = e.target.closest('button[data-action]')?.dataset.action;
+        if (action === 'close') onAction({ type: 'wordCardClose' });
+        else if (action === 'save') onAction({ type: 'wordSave' });
+      });
+    }
+
+    // All caption lines as one text and the offset of the character under (x, y), or null.
+    // Lines are joined by a space; a new speaker's line (dialogue dash) by a newline, so
+    // each turn is its own sentence.
+    function captionTextAt(x, y) {
+      let text = '';
+      let offset = -1;
+      const range = document.createRange();
+      for (const line of linesEl.querySelectorAll('.caption-line')) {
+        if (text) text += line.querySelector('.dialogue-dash') ? '\n' : ' ';
+        const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          for (let i = 0; offset < 0 && i < node.data.length; i++) {
+            range.setStart(node, i);
+            range.setEnd(node, i + 1);
+            const r = range.getBoundingClientRect();
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) offset = text.length + i;
+          }
+          text += node.data;
+        }
+      }
+      return offset < 0 ? null : { text, offset };
+    }
+
+    function addEl(parent, tag, className, text) {
+      const el = document.createElement(tag);
+      if (className) el.className = className;
+      if (text != null) el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    }
+
+    // Draws model.wordCard; redrawn only when it changed. Data goes in via textContent only.
+    function renderWordCard(card) {
+      const key = card ? JSON.stringify(card) : '';
+      if (key === cardKey) return;
+      const takeFocus = !cardKey || cardEl.contains(shadowRoot.activeElement);
+      cardKey = key;
+      cardEl.textContent = '';
+      cardEl.hidden = !card;
+      if (!card) return;
+
+      cardEl.setAttribute('aria-label', `Word lookup: ${card.word}`);
+      const head = addEl(cardEl, 'div', 'wc-head');
+      addEl(head, 'span', 'wc-word', card.word);
+      const closeBtn = addEl(head, 'button', 'tool-btn', '✕');
+      closeBtn.type = 'button';
+      closeBtn.dataset.action = 'close';
+      closeBtn.setAttribute('aria-label', 'Close');
+
+      const result = card.result;
+      const entries = result?.entries || [];
+      if (card.status === 'loading') {
+        addEl(cardEl, 'p', 'wc-muted', 'Looking up…');
+      } else if (card.status === 'error') {
+        addEl(cardEl, 'p', 'wc-error', card.error || 'Lookup failed');
+      } else if (entries.length === 0) {
+        addEl(cardEl, 'p', 'wc-muted', 'No entry found');
+      }
+      for (const entry of entries) {
+        const box = addEl(cardEl, 'div', 'wc-entry');
+        const lemma = addEl(box, 'div');
+        addEl(lemma, 'b', '', entry.lemma || card.word);
+        if (entry.pos) addEl(lemma, 'span', 'wc-muted', ` ${entry.pos}`);
+        if (entry.formNote) addEl(box, 'div', 'wc-muted', entry.formNote);
+        if (entry.translations?.length) {
+          const list = addEl(box, 'ul', 'wc-tr');
+          for (const t of entry.translations) {
+            const li = addEl(list, 'li', '', t.text);
+            if (t.sense) addEl(li, 'span', 'wc-muted', ` — ${t.sense}`);
+          }
+        }
+        if (entry.definitions?.length) {
+          addEl(box, 'div', 'wc-label', `Definition (${result.lang || '?'})`);
+          const list = addEl(box, 'ol', 'wc-defs');
+          for (const d of entry.definitions) addEl(list, 'li', '', d.text);
+        }
+      }
+      if (result?.fallbackNote) addEl(cardEl, 'p', 'wc-muted', result.fallbackNote);
+
+      const aiEl = addEl(cardEl, 'section', 'word-ai');
+      aiEl.hidden = !card.ai;
+      if (card.ai) renderWordAi(aiEl, card.ai);
+
+      if (entries.length) {
+        const saveBtn = addEl(cardEl, 'button', 'tool-btn wc-save', {
+          saving: 'Saving…', saved: 'Saved ✓', error: 'Save failed, retry'
+        }[card.saveState] || 'Save');
+        saveBtn.type = 'button';
+        saveBtn.dataset.action = 'save';
+        saveBtn.disabled = card.saveState === 'saving' || card.saveState === 'saved';
+      }
+
+      // Above the caption box; below it when the box sits too close to the top.
+      cardEl.classList.remove('is-below');
+      if (cardEl.getBoundingClientRect().top < 0) cardEl.classList.add('is-below');
+      if (takeFocus) cardEl.focus({ preventScroll: true });
+    }
+
+    // "AI in context" section of the word card (on-device model).
+    function renderWordAi(section, ai) {
+      addEl(section, 'div', 'wc-label', 'AI in context');
+      if (ai.status === 'loading') {
+        addEl(section, 'p', 'wc-muted', 'Thinking…');
+        return;
+      }
+      if (ai.status !== 'ready') {
+        addEl(section, 'p', 'wc-muted', 'On-device AI unavailable');
+        return;
+      }
+      if (ai.lineTranslation) addEl(section, 'p', '', ai.lineTranslation);
+      if (ai.explanation) addEl(section, 'p', '', ai.explanation);
+      for (const [label, items] of [['Variations', ai.lineVariations], ['Related', ai.related], ['Pitfalls', ai.pitfalls]]) {
+        if (!items?.length) continue;
+        addEl(section, 'div', 'wc-label', label);
+        const list = addEl(section, 'ul');
+        for (const item of items) addEl(list, 'li', '', typeof item === 'string' ? item : item?.text ?? '');
+      }
+    }
+
+    // A click outside the overlay closes the card, and is swallowed so it doesn't also
+    // play/pause the player. (Inside a closed shadow root, window sees the host as target.)
+    function onOutsideClick(e) {
+      if (!cardEl || cardEl.hidden || e.target === hostEl) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onAction({ type: 'wordCardClose' });
+    }
+    window.addEventListener('click', onOutsideClick, true);
+
     function flushAnnouncements(announcements) {
       if (!liveRegionEl || !announcements || announcements.length === 0) return;
       liveRegionEl.textContent = announcements.join(' ');
@@ -1053,6 +1350,7 @@
       }
 
       if (!model.visible) {
+        if (cardEl) renderWordCard(null);
         if (containerEl) containerEl.classList.add('is-hidden');
         if (hostEl && typeof hostEl.hidePopover === 'function') {
           try {
@@ -1090,6 +1388,7 @@
 
       statusBadgeEl.textContent = model.statusLabel;
       latencyEl.textContent = model.latencyText;
+      renderWordCard(model.wordCard || null);
 
       flushAnnouncements(model.announcements);
 
@@ -1173,8 +1472,9 @@
 
     function destroy() {
       document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('click', onOutsideClick, true);
       if (hostEl) hostEl.remove();
-      hostEl = shadowRoot = containerEl = linesEl = liveRegionEl = statusBadgeEl = latencyEl = null;
+      hostEl = shadowRoot = containerEl = linesEl = liveRegionEl = statusBadgeEl = latencyEl = cardEl = null;
     }
 
     return { render, destroy };

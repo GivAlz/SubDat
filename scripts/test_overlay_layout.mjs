@@ -210,6 +210,27 @@ const checks = {
       assert.equal(never.length, 0, `${maxLines} lines, width ${captionWidth}: never shown: ${never.join(' ')}`);
     }
   },
+  'word lookup: word under the offset, its sentence, elisions and CJK'() {
+    const at = (text, needle, k = 0) => L.pickWord(text, text.indexOf(needle) + k);
+    const en = 'Hello there. I don\'t know, my friend! Next one.';
+    assert.deepEqual({ ...at(en, 'know', 2) }, { word: 'know', sentence: 'I don\'t know, my friend!' });
+    assert.equal(at(en, 'don\'t').word, 'don\'t', 'English contractions stay whole');
+    assert.equal(at(en, ' know'), null, 'a space is no word');
+    assert.equal(at(en, ','), null, 'punctuation is no word');
+    assert.equal(at('- Bonjour.\n- Salut', 'Salut').sentence, 'Salut', 'speaker turns split, dash dropped');
+    const fr = 'C’est l\'homme qu\'il aime aujourd\'hui.';
+    assert.equal(at(fr, 'homme').word, 'homme');
+    assert.equal(at(fr, 'l\'homme').word, 'l\'', 'the elided article itself');
+    assert.equal(at(fr, 'est').word, 'est', 'typographic apostrophe');
+    assert.equal(at(fr, 'il ').word, 'il');
+    assert.equal(at(fr, 'hui').word, 'aujourd\'hui', 'not an elision');
+    assert.equal(at('Era dell\'anno scorso.', 'anno').word, 'anno');
+    const ja = '東京に住んでいます。明日行きます。';
+    const tokyo = at(ja, '京');
+    assert.ok(tokyo.word.includes('京') && !tokyo.word.includes('に'), `got ${tokyo.word}`);
+    assert.equal(at(ja, '明').sentence, '明日行きます。');
+    assert.equal(at(ja, '。'), null);
+  },
 };
 
 let failed = 0;
