@@ -66,7 +66,9 @@ export function filterWords(list, { film = '', onlyNew = false, format = 'anki' 
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const flat = (s) => esc(s).replace(/[\t\r\n]+/g, ' ');
-const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).filter(Boolean).join('; ');
+// AI items are strings (older entries) or { text, translation | gloss } objects.
+const item = (x) => (typeof x === 'string' ? x : [x?.text, x?.translation ?? x?.gloss].filter(Boolean).join(' — '));
+const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(item).filter(Boolean).join('; ');
 
 export function toAnkiTsv(entries) {
   const rows = entries.map((e) => {
@@ -79,7 +81,9 @@ export function toAnkiTsv(entries) {
       e.formNote ? flat(e.formNote) : '',
       flat((e.translations || []).join('; ')),
       e.definitions?.[0] ? `<i>${flat(e.definitions[0])}</i>` : '',
-      e.ai?.lineTranslation ? flat(e.ai.lineTranslation) : ''
+      e.ai?.lineTranslation ? flat(e.ai.lineTranslation) : '',
+      e.ai?.usageNote ? flat(e.ai.usageNote) : '',
+      ...(e.ai?.examples || []).map((x) => flat(item(x)))
     ].filter(Boolean).join('<br>');
     const tag = `${String(e.filmTitle || '').trim().replace(/\s+/g, '_')} ${e.lang}-${e.target}`.trim();
     return [front, back, tag].join('\t');
@@ -113,8 +117,11 @@ export function toMarkdown(entries) {
         ['translations', list(e.translations)],
         ['definition', list(e.definitions)],
         ['line translation', a.lineTranslation],
+        ['better wording', list(a.lineVariations)],
         ['explanation', a.explanation],
-        ['variations', list(a.lineVariations)],
+        ['usage', a.usageNote],
+        ['examples', list(a.examples)],
+        ['common meaning examples', list(a.commonExamples)],
         ['related', list(a.related)],
         ['pitfalls', list(a.pitfalls)],
         ['context', e.sentence ? `"${e.sentence}"` : ''],

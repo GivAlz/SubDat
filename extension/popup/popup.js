@@ -61,6 +61,7 @@ const els = {
   opacityValue: document.getElementById('opacity-value'),
   scriptFilterToggle: document.getElementById('script-filter-toggle'),
   wordLookupToggle: document.getElementById('word-lookup-toggle'),
+  wordAiWarmUpToggle: document.getElementById('word-ai-warmup-toggle'),
   wordTargetSelect: document.getElementById('word-target-select'),
   serverUrl: document.getElementById('server-url'),
   recheckBtn: document.getElementById('recheck-btn'),
@@ -546,7 +547,7 @@ async function probeActiveTabCache() {
         await injectAudioLangProbe(tab.id);
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['content/overlay-renderer.js', 'content/overlay.js']
+          files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
         });
         mediaInfo = await probeTabMediaInfo(tab.id);
       } catch {
@@ -1258,6 +1259,7 @@ function applySettingsToForm(settings) {
   els.opacityValue.textContent = `${opacityPct}%`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
   els.wordLookupToggle.checked = settings.wordLookupEnabled !== false;
+  els.wordAiWarmUpToggle.checked = settings.wordAiWarmUp === true;
   els.wordTargetSelect.value = settings.wordTargetLang || 'en';
   els.engineSelect.value = settings.engine || 'auto';
   els.serverUrl.value = settings.serverUrl || 'http://127.0.0.1:8765';
@@ -1345,7 +1347,7 @@ async function handleToggleCapture() {
           await injectAudioLangProbe(tab.id);
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
-            files: ['content/overlay-renderer.js', 'content/overlay.js']
+            files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
           });
           mediaInfo = await probeTabMediaInfo(tab.id);
         } catch {
@@ -1387,7 +1389,7 @@ async function handleToggleCapture() {
     await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['content/overlay-renderer.js', 'content/overlay.js']
+      files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
     });
 
     const isAutoSetting = (currentState.settings?.language || 'auto').toLowerCase() === 'auto';
@@ -1473,7 +1475,7 @@ async function handleStartLookahead() {
         await injectAudioLangProbe(tab.id);
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['content/overlay-renderer.js', 'content/overlay.js']
+          files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
         });
         mediaInfo = await probeTabMediaInfo(tab.id);
       } catch {
@@ -1619,7 +1621,7 @@ async function handleStartCacheOnly() {
     await injectAudioLangProbe(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['content/overlay-renderer.js', 'content/overlay.js']
+      files: ['content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js']
     });
 
     const language = currentState.settings?.language || 'auto';
@@ -2170,6 +2172,9 @@ function wireEvents() {
 
   els.wordLookupToggle.addEventListener('change', () => {
     saveSetting({ wordLookupEnabled: els.wordLookupToggle.checked });
+  });
+  els.wordAiWarmUpToggle.addEventListener('change', () => {
+    saveSetting({ wordAiWarmUp: els.wordAiWarmUpToggle.checked });
   });
   els.wordTargetSelect.addEventListener('change', () => {
     saveSetting({ wordTargetLang: els.wordTargetSelect.value });

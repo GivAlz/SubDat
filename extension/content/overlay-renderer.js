@@ -24,10 +24,12 @@
  *     wordLookup: boolean,         // double-clicking a caption word asks for a lookup
  *     wordCard: null | { word, sentence, status: 'loading' | 'ready' | 'error', error,
  *                        result: null | { lang, target, fallbackNote,
- *                                         entries: [{ lemma, pos, formNote, translations: [{ text, sense }], definitions: [{ text }] }] },
+ *                                         entries: [{ lemma, pos, formNote, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }] },
  *                        saveState: 'idle' | 'saving' | 'saved' | 'error',
- *                        ai: null | { status: 'loading' | 'ready' | 'unavailable', lineTranslation,
- *                                     lineVariations: [], explanation, related: [], pitfalls: [] } }
+ *                        ai: null | { status: 'loading' | 'ready' | 'unavailable', experimental, note,  // from word-ai.js
+ *                                     lineTranslation, lineVariations: [string], explanation, usageNote,
+ *                                     examples: [{ text, translation }], commonExamples: [{ text, translation }],
+ *                                     related: [{ text, gloss }], pitfalls: [string] } }
  *   }
  *
  * onAction(action), action is one of:
@@ -941,6 +943,10 @@
               color: #fca5a5;
             }
 
+            .wc-picked {
+              color: #fde68a;
+            }
+
             .word-ai {
               margin-block-start: 8px;
               padding-block-start: 6px;
@@ -1274,14 +1280,14 @@
         if (entry.translations?.length) {
           const list = addEl(box, 'ul', 'wc-tr');
           for (const t of entry.translations) {
-            const li = addEl(list, 'li', '', t.text);
+            const li = addEl(list, 'li', t.picked ? 'wc-picked' : '', t.text);
             if (t.sense) addEl(li, 'span', 'wc-muted', ` — ${t.sense}`);
           }
         }
         if (entry.definitions?.length) {
           addEl(box, 'div', 'wc-label', `Definition (${result.lang || '?'})`);
           const list = addEl(box, 'ol', 'wc-defs');
-          for (const d of entry.definitions) addEl(list, 'li', '', d.text);
+          for (const d of entry.definitions) addEl(list, 'li', d.picked ? 'wc-picked' : '', d.text);
         }
       }
       if (result?.fallbackNote) addEl(cardEl, 'p', 'wc-muted', result.fallbackNote);
@@ -1305,25 +1311,32 @@
       if (takeFocus) cardEl.focus({ preventScroll: true });
     }
 
-    // "AI in context" section of the word card (on-device model).
+    // "AI in context" section of the word card (on-device model, word-ai.js).
     function renderWordAi(section, ai) {
-      addEl(section, 'div', 'wc-label', 'AI in context');
+      addEl(section, 'div', 'wc-label', `AI · may be wrong${ai.experimental ? ' · experimental' : ''}`);
       if (ai.status === 'loading') {
-        addEl(section, 'p', 'wc-muted', 'Thinking…');
+        addEl(section, 'p', 'wc-muted', ai.note || 'Thinking…');
         return;
       }
       if (ai.status !== 'ready') {
-        addEl(section, 'p', 'wc-muted', 'On-device AI unavailable');
+        addEl(section, 'p', 'wc-muted', 'AI unavailable');
         return;
       }
-      if (ai.lineTranslation) addEl(section, 'p', '', ai.lineTranslation);
-      if (ai.explanation) addEl(section, 'p', '', ai.explanation);
-      for (const [label, items] of [['Variations', ai.lineVariations], ['Related', ai.related], ['Pitfalls', ai.pitfalls]]) {
-        if (!items?.length) continue;
+      const pair = (x, b) => (typeof x === 'string' ? x : [x?.text, x?.[b]].filter(Boolean).join(' — '));
+      const list = (label, items, b) => {
+        if (!items?.length) return;
         addEl(section, 'div', 'wc-label', label);
-        const list = addEl(section, 'ul');
-        for (const item of items) addEl(list, 'li', '', typeof item === 'string' ? item : item?.text ?? '');
-      }
+        const ul = addEl(section, 'ul');
+        for (const item of items) addEl(ul, 'li', '', pair(item, b));
+      };
+      if (ai.lineTranslation) addEl(section, 'p', '', ai.lineTranslation);
+      list('Better wording', ai.lineVariations);
+      if (ai.explanation) addEl(section, 'p', '', ai.explanation);
+      if (ai.usageNote) addEl(section, 'p', 'wc-muted', ai.usageNote);
+      list('Examples', ai.examples, 'translation');
+      list('Common meaning', ai.commonExamples, 'translation');
+      list('Related', ai.related, 'gloss');
+      list('Pitfalls', ai.pitfalls);
     }
 
     // A click outside the overlay closes the card, and is swallowed so it doesn't also
