@@ -2223,8 +2223,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const session = await getSession();
           // The overlay sends the player title (Netflix) or the page title; the tab title otherwise.
           const filmTitle = cleanFilmTitle(String(e.filmTitle || '').trim() || sender.tab?.title || session.activeTabTitle, e.mediaKey);
-          const { mediaKey, ai, frames, frameCap, pageImage, ...rest } = e;
-          let id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '' });
+          const { mediaKey, ai, frames, frameCap, pageImage, wordFrames, ...rest } = e;
+          let id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '', frames: wordFrames });
           if (ai?.status === 'ready') id = await applyAiNotes(id, ai, e.sentence); // "Explain with AI" on this line
           // The title's record for the Words page (image candidates, to review there).
           const pageImg = typeof pageImage === 'string' && /^https?:\/\//.test(pageImage) ? pageImage : '';

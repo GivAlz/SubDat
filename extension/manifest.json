@@ -11,6 +11,7 @@
     "offscreen",
     "scripting",
     "storage",
+    "unlimitedStorage",
     "alarms",
     "activeTab",
     "tabs",

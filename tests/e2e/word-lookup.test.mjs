@@ -116,6 +116,7 @@ test('double-click a caption word: lookup, save, close, Words page, exports', { 
   const { browser, worker, page, popup, dir } = await setup({ wordLookupEnabled: true });
   try {
     assert.equal(await paused(page), false, 'video should be playing before lookup');
+    await waitFor(() => page.evaluate(() => document.querySelector('video').currentTime > 5), 'played 5 s (frames to pick from)', 15000);
     const { x, y } = await wordRect(page, 'parlavo');
     await page.mouse.click(x, y, { count: 2 });
 
@@ -140,6 +141,10 @@ test('double-click a caption word: lookup, save, close, Words page, exports', { 
     assert.deepEqual(saved[0].forms, ['parlavo']);
     assert.match(saved[0].contexts[0].sentence, /parlavo/);
     assert.ok(saved[0].contexts[0].filmTitle, 'filmTitle set');
+    const fk = saved[0].contexts[0].frameKey;
+    const shots = fk ? await worker.evaluate(async (k) => (await chrome.storage.local.get(k))[k], fk) : [];
+    assert.ok(shots.length === 3 && shots.every((u) => u.startsWith('data:image/jpeg')), `word frames: ${shots.length}`);
+    console.log(`word frames: ${shots.length}, ${shots.map((u) => Math.round(u.length / 1024) + ' KB').join(', ')}`);
 
     // 5. Esc closes and resumes
     await page.keyboard.press('Escape');
@@ -172,6 +177,8 @@ test('double-click a caption word: lookup, save, close, Words page, exports', { 
     assert.equal(Object.values(await worker.evaluate(async () => (await chrome.storage.local.get('savedFilms')).savedFilms))[0].reviewed, true);
     await clickNav(words, 'All words');
     await waitFor(async () => (await contentText(words)).includes('parlare'), 'word listed');
+    await (await waitFor(() => words.$('.shots .shot img'), 'word frame picker')).click();
+    await waitFor(async () => (await storedWords(worker))[0].contexts[0].frame === 0, 'frame picked');
     const exportAs = async (format, ext) => {
       await words.$eval('#only-new', (c) => { c.checked = false; }); // the Markdown run must not skip the already-exported word
       await words.click(format === 'md' ? '#export-md' : '#export-anki');
@@ -184,6 +191,7 @@ test('double-click a caption word: lookup, save, close, Words page, exports', { 
     assert.match(md, /^# .+/m);
     assert.match(md, /^## parlare/m);
     assert.match(md, /\*from\* \*\*parlavo\*\*/);
+    assert.match(md, /^!\[\]\(data:image\/jpeg;base64,/m, 'the picked frame');
     const tsv = await exportAs('anki', 'tsv');
     console.log('--- TSV ---\n' + tsv);
     assert.match(tsv, /^#separator:tab/m);

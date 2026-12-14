@@ -141,7 +141,8 @@ function wordsTable(words, inScope = null) {
         w.ai?.status === 'ready' && w.ai.explanation ? h('div', { class: 'small muted' }, '✦ ', w.ai.explanation) : null),
       h('td', { class: 'ctx' }, h('q', {}, c.sentence || ''),
         c.lineTranslation ? h('div', { class: 'small muted' }, c.lineTranslation) : null,
-        h('div', { class: 'small muted' }, c.filmTitle || '', w.contexts.length > 1 ? ` · ${t('words_seen_times', w.contexts.length)}` : '')),
+        h('div', { class: 'small muted' }, c.filmTitle || '', w.contexts.length > 1 ? ` · ${t('words_seen_times', w.contexts.length)}` : ''),
+        shotPicker(c)),
       h('td', { class: 'tm' }, fmtTime(c.time)),
       h('td', { class: 'st' }, isExported(w) ? t('words_exported') : h('span', { class: 'new' }, t('words_new'))),
       h('td', {}, h('button', {
@@ -152,6 +153,20 @@ function wordsTable(words, inScope = null) {
   return h('table', { class: 'words' },
     h('thead', {}, h('tr', {}, [t('words_col_word'), t('words_col_meaning'), t('words_col_context'), t('words_col_time'), '', ''].map((x) => h('th', {}, x)))),
     h('tbody', {}, rows));
+}
+
+// The frames taken when the word was looked up (own storage key, read when shown): pick one or none.
+function shotPicker(c) {
+  if (!c.frameKey) return null;
+  const el = h('div', { class: 'shots', role: 'group', 'aria-label': t('words_shots_label') });
+  const btn = (i, kid, label) => h('button', {
+    class: `shot${c.frame === i ? ' on' : ''}`, type: 'button', 'aria-pressed': String(c.frame === i), 'aria-label': label,
+    onclick: () => update('pickWordFrame', c.frameKey, c.frame === i ? -1 : i)
+  }, kid);
+  chrome.storage.local.get(c.frameKey).then((r) => el.append(
+    ...(r[c.frameKey] || []).map((src, i) => btn(i, h('img', { src, alt: '' }), t('words_use_shot', i + 1))),
+    btn(-1, t('words_shot_none'), t('words_shot_none'))));
+  return el;
 }
 
 // ------------------------------------------------------------------ review strip
@@ -470,9 +485,11 @@ async function exportAs(format) {
     rows = (await listWords()).filter((w) => ids.has(w.id)); // with the new notes (merged entries drop out)
   }
   const isAnki = format === 'anki';
+  const keys = rows.flatMap((w) => w.contexts.filter((c) => c.frame >= 0).map((c) => c.frameKey));
+  const frames = !isAnki && $('export-pics').checked && keys.length ? await chrome.storage.local.get(keys) : null;
   const a = document.createElement('a');
   a.href = URL.createObjectURL(
-    new Blob([isAnki ? toAnkiTsv(rows) : toMarkdown(rows, { film, title })], { type: 'text/plain;charset=utf-8' })
+    new Blob([isAnki ? toAnkiTsv(rows) : toMarkdown(rows, { film, title, frames })], { type: 'text/plain;charset=utf-8' })
   );
   a.download = `subdat-words-${new Date().toISOString().slice(0, 10)}.${isAnki ? 'tsv' : 'md'}`;
   a.click();

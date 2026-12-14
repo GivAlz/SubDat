@@ -1400,6 +1400,7 @@
         readPlayerTitle();
         backgroundNotesTick();
         sampleFrame();
+        ringFrame();
       }, VIDEO_WATCHDOG_MS);
     }
 
@@ -1876,24 +1877,60 @@
   const FRAME_W = 320;
   const framePools = new Map(); // mediaKey -> { list, seen, lastT } (an ad has its own key)
   const frameCap = (video) => (Number.isFinite(video?.duration) && video.duration < 1200 ? 3 : 5);
-  function grabFrame(video) {
+  // src: a video or a canvas, sw x sh its size. A JPEG data URL width px wide, or null (see frameLooksOk).
+  function encodeFrame(src, sw, sh, width, quality) {
     try {
-      if (!video?.videoWidth || video.readyState < 2) return null;
+      if (!sw || !sh) return null;
       const probe = document.createElement('canvas');
       probe.width = 32;
       probe.height = 18;
       const pctx = probe.getContext('2d', { willReadFrequently: true });
-      pctx.drawImage(video, 0, 0, 32, 18);
+      pctx.drawImage(src, 0, 0, 32, 18);
       if (!frameLooksOk(pctx.getImageData(0, 0, 32, 18).data)) return null; // throws on a cross-origin video
       const c = document.createElement('canvas');
-      c.width = FRAME_W;
-      c.height = Math.round((FRAME_W * video.videoHeight) / video.videoWidth);
-      c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
-      return c.toDataURL('image/jpeg', 0.7);
+      c.width = width;
+      c.height = Math.round((width * sh) / sw);
+      c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+      return c.toDataURL('image/jpeg', quality);
     } catch {
       return null;
     }
   }
+  function grabFrame(video) {
+    if (!video?.videoWidth || video.readyState < 2) return null;
+    return encodeFrame(video, video.videoWidth, video.videoHeight, FRAME_W, 0.7);
+  }
+
+  // Frames of a looked-up word, a memory aid the Words page offers to pick from: every watchdog tick
+  // (1 s) the playing video is drawn into a ring of small canvases (no encoding); at lookup, up to 3
+  // from the last seconds before the pause are encoded, the paused frame last.
+  // ponytail: "around the word" = the SHOT_SPAN s before the pause, not the cue's own timing; use the
+  // cue's start if lookups from older lines (not on screen) come.
+  const SHOT_W = 480; // medium: readable on the page and in notes, ~30 KB as JPEG 0.6
+  const SHOT_SPAN = 4;
+  const shotRing = []; // { t, canvas }, oldest first
+  function ringFrame(force = false) {
+    const v = boundVideo;
+    if (!state.settings.wordLookupEnabled || !v || (v.paused && !force) || !v.videoWidth || v.readyState < 2) return;
+    const slot = shotRing.length >= SHOT_SPAN + 2 ? shotRing.shift() : { canvas: document.createElement('canvas') };
+    slot.canvas.width = SHOT_W;
+    slot.canvas.height = Math.round((SHOT_W * v.videoHeight) / v.videoWidth);
+    try {
+      slot.canvas.getContext('2d').drawImage(v, 0, 0, slot.canvas.width, slot.canvas.height);
+    } catch {
+      return;
+    }
+    slot.t = v.currentTime;
+    shotRing.push(slot);
+  }
+  function wordShots(time) {
+    if (!Number.isFinite(time)) return [];
+    ringFrame(true);
+    const near = shotRing.filter((s) => s.t <= time + 0.5 && s.t >= time - SHOT_SPAN - 0.5).sort((a, b) => a.t - b.t);
+    const pick = near.length <= 3 ? near : [near[0], near[Math.floor(near.length / 2)], near.at(-1)];
+    return pick.map((s) => encodeFrame(s.canvas, s.canvas.width, s.canvas.height, SHOT_W, 0.6)).filter(Boolean);
+  }
+  let lookupShots = { seq: 0, list: [] }; // the open card's frames, sent with WORD_SAVE (not kept in state: rendered)
   function sampleFrame(force = false) {
     const video = boundVideo;
     const key = state.mediaKey;
@@ -2114,6 +2151,7 @@
       pausedForWordCard = video;
     }
     const time = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
+    lookupShots = { seq, list: video === boundVideo ? wordShots(time) : [] };
     state.wordCard = {
       word, sentence: wordSentence(word, sentence || ''), time, status: 'loading', error: null, result: null, saveState: 'idle',
       canExplain: false, picking: '', saved: null, ai: null
@@ -2174,6 +2212,7 @@
       }
     };
     const images = filmImages(savedWord.entry.mediaKey); // not kept in savedWord (re-sent on its own)
+    images.wordFrames = lookupShots.seq === seq ? lookupShots.list : [];
     savedWord.sent = chrome.runtime.sendMessage({ type: 'WORD_SAVE', entry: { ...savedWord.entry, ...images } }).catch(() => null);
     const res = await savedWord.sent;
     if (seq !== wordCardSeq || !state.wordCard) return;
