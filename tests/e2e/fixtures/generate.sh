@@ -24,3 +24,31 @@ ffmpeg -loglevel error -f lavfi -i "aevalsrc='0.5*sin(2*PI*t*($B))':s=44100:d=22
   -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_type fmp4 \
   -hls_fmp4_init_filename init.mp4 -hls_segment_filename "beeps/seg%d.m4s" beeps/index.m3u8
 du -sh beeps
+# YouTube-like audio (itag 251): WebM/Opus with ~10 s Clusters, split into init.webm (EBML
+# header + Segment head up to the first Cluster) + one seg<N>.webm per Cluster.
+# mse-chunked.test.mjs appends each Cluster in 16 KiB pieces, as YouTube does.
+rm -rf webm && mkdir webm
+ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=25" -c:a libopus -b:a 32k -ac 1 -vn \
+  -f webm -cluster_time_limit 10000 -cluster_size_limit 10000000 webm/full.webm
+node -e '
+const fs = require("fs");
+const b = fs.readFileSync("webm/full.webm");
+const vint = (p, keepMarker) => {
+  let len = 1;
+  while (!(b[p] & (0x80 >> (len - 1)))) len += 1;
+  let v = keepMarker ? b[p] : b[p] & (0xff >> len);
+  for (let i = 1; i < len; i += 1) v = v * 256 + b[p + i];
+  return { v, end: p + len };
+};
+const el = (p) => { const id = vint(p, true); const size = vint(id.end, false); return { id: id.v, data: size.end, end: size.end + size.v }; };
+let p = el(el(0).end).data; // first child of the Segment
+let n = 0;
+for (; p < b.length; p = el(p).end) {
+  const e = el(p);
+  if (e.id !== 0x1f43b675) continue;
+  if (n === 0) fs.writeFileSync("webm/init.webm", b.subarray(0, p));
+  fs.writeFileSync(`webm/seg${n++}.webm`, b.subarray(p, e.end));
+}
+'
+rm webm/full.webm
+du -sh webm

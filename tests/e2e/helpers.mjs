@@ -25,6 +25,9 @@ export const PLAYER_HOST = 'mock-player.test';
 // maxBufferLength (segments keep arriving during playback). window.__playerLive: a live
 // stream ('growing' or 'infinity', see liveSetup and playLive); otherwise a VOD whose MediaSource
 // duration is known upfront from the playlist/manifest, as hls.js, dash.js and YouTube set it.
+// A track's segSec (default 2) is its segment length; a webm track fetches init.webm/seg<N>.webm.
+// window.__playerChunk: append each media segment in pieces like YouTube (captured live: a
+// 16-128 KiB first piece, window.__playerFirstChunk, then 16 KiB pieces, then the rest).
 const PLAYER_SCRIPT = `
 window.__startPlayer = async () => {
   const video = document.querySelector('video') || document.body.appendChild(Object.assign(document.createElement('video'), { width: 960, height: 540 }));
@@ -41,7 +44,7 @@ window.__startPlayer = async () => {
     const ahead = window.__playerAhead || 0;
     const live = window.__playerLive;
     if (live === 'infinity') ms.duration = Infinity;
-    else if (!live) ms.duration = offset + 2 * Math.max(...tracks.map((t) => t.segs));
+    else if (!live) ms.duration = offset + Math.max(...tracks.map((t) => (t.segSec || 2) * t.segs));
     const room = (sb) => new Promise((resolve) => {
       const check = () => {
         const b = sb.buffered;
@@ -55,6 +58,13 @@ window.__startPlayer = async () => {
       sb.addEventListener('error', reject, { once: true });
       sb.appendBuffer(buf);
     });
+    const appendMedia = async (sb, buf) => {
+      const n = window.__playerChunk;
+      if (!n) return append(sb, buf);
+      for (let o = 0, end = window.__playerFirstChunk || n; o < buf.byteLength; o = end, end += n) {
+        await append(sb, buf.slice(o, end));
+      }
+    };
     const get = async (url) => (await fetch(url)).arrayBuffer();
     // Live with a DVR window from 0 (ardmediathek.de): one 2 s segment published every 2 s
     // (live edge = 2 s x published, starting at the offset), the fixture looping every
@@ -103,10 +113,11 @@ window.__startPlayer = async () => {
     await Promise.all(tracks.map(async (t) => {
       const sb = ms.addSourceBuffer(t.mime);
       sb.timestampOffset = offset;
-      await append(sb, await get('/fixtures/' + t.dir + '/init.mp4'));
+      const webm = t.mime.includes('webm');
+      await append(sb, await get('/fixtures/' + t.dir + (webm ? '/init.webm' : '/init.mp4')));
       for (let i = 0; i < t.segs; i += 1) {
         if (ahead) await room(sb);
-        await append(sb, await get('/fixtures/' + t.dir + '/seg' + i + '.m4s'));
+        await appendMedia(sb, await get('/fixtures/' + t.dir + '/seg' + i + (webm ? '.webm' : '.m4s')));
         state.appended += 1;
         if (ahead && i === 0) {
           if (offset) video.currentTime = offset;
@@ -133,6 +144,15 @@ const beepsSetup = (url) =>
   `window.__playerTracks = [{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 12 }];` +
   'window.__playerAhead = 10;' +
   `window.__playerOffset = ${Number(url.searchParams.get('offset')) || 0};`;
+
+// Media segments appended in pieces, like YouTube (mse-chunked.test.mjs): ?fixture=webm (YouTube's
+// WebM/Opus, 10 s Clusters) or beeps (fMP4), ?first=<bytes>&chunk=<bytes>.
+const chunkedSetup = (url) =>
+  `window.__playerTracks = [${url.searchParams.get('fixture') === 'webm'
+    ? `{ dir: 'webm', mime: 'audio/webm; codecs="opus"', segs: 3, segSec: 10 }`
+    : `{ dir: 'beeps', mime: 'audio/mp4; codecs="mp4a.40.2"', segs: 12 }`}];` +
+  `window.__playerChunk = ${Number(url.searchParams.get('chunk')) || 16384};` +
+  `window.__playerFirstChunk = ${Number(url.searchParams.get('first')) || 16384};`;
 
 // Live stream like ardmediathek.de/live and its live sport events (checked 2026-12-13):
 // hls.js-style fMP4, playhead ~2 h into a DVR window from 0, 1-3 s buffered ahead at the edge,
@@ -174,6 +194,7 @@ export async function startMockServer() {
     }
     if (url.pathname === '/page' || url.pathname === '/player') return send(200, 'text/html', playerPage('Mock Mediathek video'));
     if (url.pathname === '/beeps') return send(200, 'text/html', playerPage('Mock beeps video', beepsSetup(url)));
+    if (url.pathname === '/chunked') return send(200, 'text/html', playerPage('Mock chunked video', chunkedSetup(url)));
     if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
@@ -291,6 +312,7 @@ const RATE = 16000;
 
 export function attachFakeAsr(httpServer) {
   const log = [];
+  const heard = new Set(); // 100 ms bins of media time the received audio covers
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
   wss.on('connection', (ws) => {
     const s = { total: 0, base: null, baseSample: 0, rate: 1, paused: false, tone: null, quiet: 0, frame: [], id: 0 };
@@ -318,6 +340,7 @@ export function attachFakeAsr(httpServer) {
       });
     };
     const onFrame = (samples, startSample) => {
+      heard.add(Math.floor(toSec(startSample) * 10));
       let sq = 0;
       for (const v of samples) sq += v * v;
       const loud = Math.sqrt(sq / samples.length) > 0.05;
@@ -374,7 +397,7 @@ export function attachFakeAsr(httpServer) {
       }
     });
   });
-  return { log, close: () => wss.close() };
+  return { log, heard, close: () => wss.close() };
 }
 
 export const session = (worker) =>
