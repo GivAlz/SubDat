@@ -480,15 +480,15 @@
     "description": "Empty Transcript tab"
   },
   "popup_drm_cues_active_one": {
-    "message": "$1 línea de subtítulo almacenada y activa para la reproducción. La vista y la exportación de la transcripción están desactivadas en sitios con protección DRM (cifrada en RAM; se borra 5 min después de cerrar la pestaña).",
+    "message": "$1 línea de subtítulo almacenada y activa para la reproducción. La vista y la exportación de la transcripción están desactivadas en sitios con protección DRM (almacenada cifrada localmente; se borra automáticamente tras 10 días).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_cues_active_other": {
-    "message": "$1 líneas de subtítulos almacenadas y activas para la reproducción. La vista y la exportación de la transcripción están desactivadas en sitios con protección DRM (cifradas en RAM; se borran 5 min después de cerrar la pestaña).",
+    "message": "$1 líneas de subtítulos almacenadas y activas para la reproducción. La vista y la exportación de la transcripción están desactivadas en sitios con protección DRM (almacenadas cifradas localmente; se borran automáticamente tras 10 días).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_transcript_disabled": {
-    "message": "La vista y la exportación de la transcripción están desactivadas en sitios con protección DRM. Los subtítulos se almacenan cifrados en RAM y se borran 5 min después de cerrar la pestaña.",
+    "message": "La vista y la exportación de la transcripción están desactivadas en sitios con protección DRM. Los subtítulos se almacenan cifrados localmente hasta 10 días, salvo que los borres manualmente.",
     "description": "Transcript tab on copy-protected sites"
   },
   "popup_subtitles_heading": {

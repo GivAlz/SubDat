@@ -3,9 +3,20 @@
 // Run: node scripts/test_subtitle_cache.mjs
 import assert from 'node:assert/strict';
 import {
+  DRM_CACHE_TTL_MS,
+  DRM_GRACE_TTL_MS,
+  MAX_DRM_CACHE_TITLES,
+  DRM_STORE_NAME,
+  DRM_KEY_STORE_NAME,
+  STORE_NAME,
   upsertCueIntoList,
+  upsertCue,
+  getTitleCache,
+  purgeExpiredSessionCaches,
+  scheduleSessionGraceExpiry,
   clearCaches,
   isSessionOnlyCache,
+  isEncryptedDrmCache,
   buildTranscriptMarkdown,
   buildTranscriptFilename
 } from '../extension/background/subtitle-cache.js';
@@ -51,7 +62,7 @@ assert.deepEqual(texts(r), ['before', 'twenty seconds of words', 'next']);
     open() {
       const req = {};
       const db = {
-        objectStoreNames: { contains: () => true },
+        objectStoreNames: { contains: (name) => name === STORE_NAME },
         close() {},
         transaction() {
           const tx = {
@@ -78,6 +89,128 @@ assert.deepEqual(texts(r), ['before', 'twenty seconds of words', 'next']);
 // An ad played under the video's URL (overlay.js deriveMediaKey) never reaches IndexedDB.
 assert.equal(isSessionOnlyCache('youtube:abc#ad'), true, 'ad key is session-only');
 assert.equal(isSessionOnlyCache('youtube:abc'), false, 'video key is persisted');
+assert.equal(isEncryptedDrmCache('youtube:abc#ad'), false, 'ad key is not in DRM store');
+assert.equal(isEncryptedDrmCache('netflix:81234567'), true, 'Netflix key uses encrypted DRM store');
+assert.equal(isEncryptedDrmCache('web:example.com/v1', { ephemeral: true }), true, 'EME-flagged key uses encrypted DRM store');
+assert.equal(isEncryptedDrmCache('youtube:abc'), false, 'regular video uses plain store');
+assert.equal(DRM_CACHE_TTL_MS, 10 * 24 * 60 * 60 * 1000, 'DRM TTL is 10 days');
+assert.equal(DRM_GRACE_TTL_MS, DRM_CACHE_TTL_MS, 'DRM grace alias matches 10-day TTL');
+
+// Encrypted DRM persistence in IndexedDB: AES-GCM ciphertext, non-extractable key, 10-day TTL, manual clear.
+{
+  const stores = {
+    [STORE_NAME]: new Map(),
+    [DRM_STORE_NAME]: new Map(),
+    [DRM_KEY_STORE_NAME]: new Map()
+  };
+  const makeReq = (val) => {
+    const req = {};
+    setTimeout(() => { req.result = val; req.onsuccess?.(); }, 0);
+    return req;
+  };
+  globalThis.IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) };
+  globalThis.indexedDB = {
+    open() {
+      const req = {};
+      const db = {
+        objectStoreNames: { contains: (name) => Object.prototype.hasOwnProperty.call(stores, name) },
+        close() {},
+        transaction(_names) {
+          const tx = {
+            objectStore: (name) => {
+              const map = stores[name];
+              return {
+                get: (k) => makeReq(map.get(k)),
+                getAll: () => makeReq([...map.values()]),
+                count: () => makeReq(map.size),
+                put: (v) => { map.set(v.cacheKey ?? v.id, v); },
+                delete: (k) => {
+                  if (k && typeof k === 'object' && 'lower' in k) {
+                    for (const key of [...map.keys()]) {
+                      if (key >= k.lower && key <= k.upper) map.delete(key);
+                    }
+                  } else {
+                    map.delete(k);
+                  }
+                },
+                clear: () => map.clear()
+              };
+            }
+          };
+          setTimeout(() => tx.oncomplete?.(), 0);
+          return tx;
+        }
+      };
+      setTimeout(() => { req.result = db; req.onsuccess?.(); }, 0);
+      return req;
+    }
+  };
+
+  const before = Date.now();
+  await upsertCue('netflix:999', 'en', 'Secret Show', { startSec: 10, endSec: 13, text: 'Confidential line' });
+
+  // Plain store stays empty; DRM store has encrypted envelope; key is non-extractable.
+  assert.equal(stores[STORE_NAME].size, 0, 'DRM title must not be stored in plaintext store');
+  assert.equal(stores[DRM_STORE_NAME].size, 1, 'DRM title stored in encrypted store');
+  const envelope = stores[DRM_STORE_NAME].get('netflix:999::en');
+  assert.equal(envelope.alg, 'AES-GCM');
+  assert.equal(JSON.stringify(envelope).includes('Confidential line'), false, 'ciphertext hides subtitle text');
+  assert.equal(JSON.stringify(envelope).includes('Secret Show'), false, 'ciphertext hides title');
+  assert.ok(envelope.expiresAt >= before + DRM_CACHE_TTL_MS - 1000, 'expiresAt is ~10 days out');
+
+  const storedKey = stores[DRM_KEY_STORE_NAME].get('primary')?.key;
+  assert.ok(storedKey, 'DRM CryptoKey is persisted in IndexedDB');
+  assert.equal(storedKey.extractable, false, 'DRM CryptoKey is non-extractable');
+
+  // Round-trip read decrypts cues cleanly.
+  const loaded = await getTitleCache('netflix:999', 'en');
+  assert.equal(loaded.cues.length, 1);
+  assert.equal(loaded.cues[0].text, 'Confidential line');
+
+  // Survives 9 days, expires after 10 days.
+  const atNineDays = await purgeExpiredSessionCaches(before + 9 * 24 * 60 * 60 * 1000);
+  assert.equal(atNineDays.removed, 0, 'kept at 9 days');
+  assert.equal(atNineDays.remaining, 1);
+  assert.ok(Number.isFinite(atNineDays.nextExpiresAt));
+
+  // Manual hand removal clears the DRM title and shreds the key when empty.
+  await clearCaches('netflix:999');
+  assert.equal(stores[DRM_STORE_NAME].size, 0, 'manual clear removes DRM title');
+  assert.equal(stores[DRM_KEY_STORE_NAME].size, 0, 'key removed when no DRM titles remain');
+
+  // Re-insert and verify 10-day expiry purge removes it and clears the key.
+  await upsertCue('netflix:888', 'en', 'Another Show', { startSec: 1, endSec: 3, text: 'Line two' });
+  const sched = await scheduleSessionGraceExpiry('netflix:888', 'en');
+  assert.equal(sched.scheduled, true);
+  assert.ok(sched.expiresAt >= Date.now() + DRM_CACHE_TTL_MS - 1000);
+  const afterTenDays = await purgeExpiredSessionCaches(sched.expiresAt + 1000);
+  assert.equal(afterTenDays.removed, 1, 'purged after 10 days');
+  assert.equal(afterTenDays.remaining, 0);
+  assert.equal(afterTenDays.nextExpiresAt, null);
+  assert.equal(stores[DRM_STORE_NAME].size, 0);
+  assert.equal(stores[DRM_KEY_STORE_NAME].size, 0);
+
+  // Max 50 DRM titles: adding a 51st evicts the oldest title (and multiple languages of one title count as 1).
+  assert.equal(MAX_DRM_CACHE_TITLES, 50);
+  await upsertCue('netflix:title-0', 'auto', 'Oldest', { startSec: 1, endSec: 2, text: 'auto' });
+  await upsertCue('netflix:title-0', 'en', 'Oldest', { startSec: 1, endSec: 2, text: 'en' });
+  // Give title-0 an explicitly older updatedAt so ordering is deterministic regardless of same-ms writes.
+  for (const k of ['netflix:title-0::auto', 'netflix:title-0::en']) {
+    const e = stores[DRM_STORE_NAME].get(k);
+    stores[DRM_STORE_NAME].set(k, { ...e, updatedAt: 1000 });
+  }
+  for (let i = 1; i <= MAX_DRM_CACHE_TITLES; i += 1) {
+    await upsertCue(`netflix:title-${i}`, 'en', `Show ${i}`, { startSec: 1, endSec: 2, text: `Cue ${i}` });
+    const e = stores[DRM_STORE_NAME].get(`netflix:title-${i}::en`);
+    stores[DRM_STORE_NAME].set(`netflix:title-${i}::en`, { ...e, updatedAt: 2000 + i });
+  }
+  // Both languages of the oldest title (title-0) were evicted; the 50 newest remain.
+  assert.equal(stores[DRM_STORE_NAME].has('netflix:title-0::auto'), false, 'oldest title auto evicted');
+  assert.equal(stores[DRM_STORE_NAME].has('netflix:title-0::en'), false, 'oldest title en evicted');
+  assert.equal(stores[DRM_STORE_NAME].size, MAX_DRM_CACHE_TITLES, 'capped at 50 titles');
+  assert.equal(stores[DRM_STORE_NAME].has('netflix:title-1::en'), true, 'second oldest kept');
+  assert.equal(stores[DRM_STORE_NAME].has(`netflix:title-${MAX_DRM_CACHE_TITLES}::en`), true, 'newest kept');
+}
 
 // Markdown transcript export: title heading + chronologically ordered paragraphs.
 assert.equal(buildTranscriptMarkdown('Radio 3', []), '', 'empty cues produce empty markdown');

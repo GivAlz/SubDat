@@ -480,15 +480,15 @@
     "description": "Empty Transcript tab"
   },
   "popup_drm_cues_active_one": {
-    "message": "$1 gepufferter Untertitel für die Wiedergabe aktiv. Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert (im RAM verschlüsselt; 5 Min. nach dem Schließen des Tabs gelöscht).",
+    "message": "$1 gepufferter Untertitel für die Wiedergabe aktiv. Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert (lokal verschlüsselt gespeichert; nach 10 Tagen automatisch gelöscht).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_cues_active_other": {
-    "message": "$1 gepufferte Untertitel für die Wiedergabe aktiv. Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert (im RAM verschlüsselt; 5 Min. nach dem Schließen des Tabs gelöscht).",
+    "message": "$1 gepufferte Untertitel für die Wiedergabe aktiv. Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert (lokal verschlüsselt gespeichert; nach 10 Tagen automatisch gelöscht).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_transcript_disabled": {
-    "message": "Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert. Untertitel werden verschlüsselt im RAM gepuffert und 5 Min. nach dem Schließen des Tabs gelöscht.",
+    "message": "Transkriptansicht und Export sind auf DRM-geschützten Seiten deaktiviert. Untertitel werden lokal verschlüsselt gespeichert und nach 10 Tagen automatisch gelöscht, sofern sie nicht manuell entfernt werden.",
     "description": "Transcript tab on copy-protected sites"
   },
   "popup_subtitles_heading": {

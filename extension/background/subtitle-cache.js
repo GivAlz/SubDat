@@ -5,11 +5,16 @@
  */
 
 export const DB_NAME = 'subdat-cache-v1';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 export const STORE_NAME = 'titles';
+export const DRM_STORE_NAME = 'drm_titles';
+export const DRM_KEY_STORE_NAME = 'drm_keys';
+export const DRM_KEY_RECORD_ID = 'primary';
 export const SESSION_CACHE_STORAGE_KEY = 'subdatSessionCaches';
 export const MAX_SESSION_CACHE_TITLES = 6;
-export const DRM_GRACE_TTL_MS = 5 * 60 * 1000;
+export const MAX_DRM_CACHE_TITLES = 50;
+export const DRM_CACHE_TTL_MS = 10 * 24 * 60 * 60 * 1000;
+export const DRM_GRACE_TTL_MS = DRM_CACHE_TTL_MS;
 export const DRM_WINDOW_RADIUS_SEC = 15;
 export const MAX_CUES_PER_TITLE = 5000;
 export const COVERED_GAP_SEC = 1.2;
@@ -97,11 +102,19 @@ export function isDrmMediaKey(mediaKey) {
 }
 
 // "<key>#ad": an ad played under the video's URL (overlay.js deriveMediaKey), never persisted.
-export function isSessionOnlyCache(mediaKey, options = {}) {
-  return Boolean(options?.ephemeral) || isDrmMediaKey(mediaKey) || String(mediaKey).endsWith('#ad');
+export function isSessionOnlyCache(mediaKey, _options = {}) {
+  return String(mediaKey || '').endsWith('#ad');
+}
+
+// DRM-protected titles are persisted in a dedicated AES-GCM encrypted IndexedDB store for
+// up to DRM_CACHE_TTL_MS (10 days), non-exportable and removable by the user at any time.
+export function isEncryptedDrmCache(mediaKey, options = {}) {
+  if (isSessionOnlyCache(mediaKey, options)) return false;
+  return Boolean(options?.ephemeral) || isDrmMediaKey(mediaKey);
 }
 
 let sessionCacheTail = Promise.resolve();
+let drmCacheTail = Promise.resolve();
 let drmCryptoKey = null;
 
 function bytesToBase64(bytes) {
@@ -122,18 +135,91 @@ function base64ToBytes(base64) {
   return bytes;
 }
 
-async function getOrCreateDrmKey() {
+function runDrmCacheOp(fn) {
+  const prev = drmCacheTail;
+  const run = (async () => {
+    try {
+      await prev;
+    } catch {
+      // Ignore prior operation failure
+    }
+    return await fn();
+  })();
+  drmCacheTail = (async () => {
+    try {
+      await run;
+    } catch {
+      // Keep queue alive
+    }
+  })();
+  return run;
+}
+
+function readDrmKeyFromDb(db) {
+  return new Promise((resolve, reject) => {
+    if (!db.objectStoreNames.contains(DRM_KEY_STORE_NAME)) {
+      resolve(null);
+      return;
+    }
+    const tx = db.transaction(DRM_KEY_STORE_NAME, 'readonly');
+    const store = tx.objectStore(DRM_KEY_STORE_NAME);
+    const req = store.get(DRM_KEY_RECORD_ID);
+    req.onsuccess = () => resolve(req.result?.key || null);
+    req.onerror = () => reject(req.error || new Error('Failed to read DRM cache key.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache key read aborted.'));
+  });
+}
+
+function writeDrmKeyToDb(db, key) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRM_KEY_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(DRM_KEY_STORE_NAME);
+    store.put({ id: DRM_KEY_RECORD_ID, key });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to store DRM cache key.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache key write aborted.'));
+  });
+}
+
+function deleteDrmKeyFromDb(db) {
+  return new Promise((resolve, reject) => {
+    if (!db.objectStoreNames.contains(DRM_KEY_STORE_NAME)) {
+      resolve();
+      return;
+    }
+    const tx = db.transaction(DRM_KEY_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(DRM_KEY_STORE_NAME);
+    store.delete(DRM_KEY_RECORD_ID);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to delete DRM cache key.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache key delete aborted.'));
+  });
+}
+
+async function loadExistingDrmKey(db) {
   if (drmCryptoKey) return drmCryptoKey;
-  drmCryptoKey = await crypto.subtle.generateKey(
+  const stored = await readDrmKeyFromDb(db);
+  if (stored) {
+    drmCryptoKey = stored;
+    return drmCryptoKey;
+  }
+  return null;
+}
+
+async function getOrCreateDrmKey(db) {
+  const existing = await loadExistingDrmKey(db);
+  if (existing) return existing;
+  const key = await crypto.subtle.generateKey(
     { name: 'AES-GCM', length: 256 },
     false,
     ['encrypt', 'decrypt']
   );
+  await writeDrmKeyToDb(db, key);
+  drmCryptoKey = key;
   return drmCryptoKey;
 }
 
-async function encryptRecord(record) {
-  const key = await getOrCreateDrmKey();
+async function encryptRecord(record, key, expiresAt) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = new TextEncoder().encode(JSON.stringify(record));
   const cipherBuf = await crypto.subtle.encrypt(
@@ -142,18 +228,19 @@ async function encryptRecord(record) {
     plaintext
   );
   return {
+    cacheKey: record.cacheKey,
     v: 1,
     alg: 'AES-GCM',
     iv: bytesToBase64(iv),
     ct: bytesToBase64(new Uint8Array(cipherBuf)),
     updatedAt: record.updatedAt || Date.now(),
-    expiresAt: record.expiresAt ?? null
+    expiresAt
   };
 }
 
-async function decryptRecord(envelope) {
+async function decryptRecord(envelope, key) {
   if (
-    !drmCryptoKey ||
+    !key ||
     !envelope ||
     typeof envelope !== 'object' ||
     envelope.alg !== 'AES-GCM' ||
@@ -170,7 +257,7 @@ async function decryptRecord(envelope) {
     const ct = base64ToBytes(envelope.ct);
     const plainBuf = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv },
-      drmCryptoKey,
+      key,
       ct
     );
     const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
@@ -178,6 +265,205 @@ async function decryptRecord(envelope) {
   } catch {
     return null;
   }
+}
+
+function readAllDrmEnvelopes(db) {
+  return new Promise((resolve, reject) => {
+    if (!db.objectStoreNames.contains(DRM_STORE_NAME)) {
+      resolve([]);
+      return;
+    }
+    const tx = db.transaction(DRM_STORE_NAME, 'readonly');
+    const store = tx.objectStore(DRM_STORE_NAME);
+    const req = store.getAll();
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = () => reject(req.error || new Error('Failed to list DRM cache records.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache list aborted.'));
+  });
+}
+
+function readDrmEnvelopeByKey(db, cacheKey) {
+  return new Promise((resolve, reject) => {
+    if (!db.objectStoreNames.contains(DRM_STORE_NAME)) {
+      resolve(null);
+      return;
+    }
+    const tx = db.transaction(DRM_STORE_NAME, 'readonly');
+    const store = tx.objectStore(DRM_STORE_NAME);
+    const req = store.get(cacheKey);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error || new Error('Failed to read DRM cache record.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache read aborted.'));
+  });
+}
+
+function putDrmEnvelope(db, envelope) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRM_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(DRM_STORE_NAME);
+    store.put(envelope);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to write DRM cache record.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache write aborted.'));
+  });
+}
+
+function deleteDrmEnvelopesByKeys(db, keys) {
+  if (!Array.isArray(keys) || keys.length === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (!db.objectStoreNames.contains(DRM_STORE_NAME)) {
+      resolve();
+      return;
+    }
+    const tx = db.transaction(DRM_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(DRM_STORE_NAME);
+    for (const k of keys) store.delete(k);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to delete DRM cache records.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache delete aborted.'));
+  });
+}
+
+function countDrmEnvelopes(db) {
+  return new Promise((resolve, reject) => {
+    if (!db.objectStoreNames.contains(DRM_STORE_NAME)) {
+      resolve(0);
+      return;
+    }
+    const tx = db.transaction(DRM_STORE_NAME, 'readonly');
+    const store = tx.objectStore(DRM_STORE_NAME);
+    const req = store.count();
+    req.onsuccess = () => resolve(Number(req.result) || 0);
+    req.onerror = () => reject(req.error || new Error('Failed to count DRM cache records.'));
+    tx.onabort = () => reject(tx.error || new Error('DRM cache count aborted.'));
+  });
+}
+
+function mediaKeyFromCacheKey(cacheKey) {
+  const str = String(cacheKey || '');
+  const sep = str.lastIndexOf('::');
+  return sep >= 0 ? str.slice(0, sep) : str;
+}
+
+async function trimExcessDrmEnvelopes(db, now = Date.now()) {
+  const all = await readAllDrmEnvelopes(db);
+  const toRemove = [];
+  const byTitle = new Map();
+
+  for (const entry of all) {
+    if (!entry || typeof entry !== 'object' || !entry.cacheKey) continue;
+    if (entry.expiresAt != null && entry.expiresAt <= now) {
+      toRemove.push(entry.cacheKey);
+      continue;
+    }
+    const mk = mediaKeyFromCacheKey(entry.cacheKey);
+    const updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+    const group = byTitle.get(mk);
+    if (group) {
+      group.keys.push(entry.cacheKey);
+      if (updatedAt > group.updatedAt) group.updatedAt = updatedAt;
+    } else {
+      byTitle.set(mk, { updatedAt, keys: [entry.cacheKey] });
+    }
+  }
+
+  if (byTitle.size > MAX_DRM_CACHE_TITLES) {
+    const sorted = [...byTitle.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    for (let i = MAX_DRM_CACHE_TITLES; i < sorted.length; i += 1) {
+      toRemove.push(...sorted[i].keys);
+    }
+  }
+
+  if (toRemove.length > 0) {
+    await deleteDrmEnvelopesByKeys(db, toRemove);
+  }
+}
+
+function computeNextDrmExpiry(envelopes) {
+  let earliest = null;
+  for (const entry of envelopes) {
+    if (entry && Number.isFinite(entry.expiresAt)) {
+      if (earliest === null || entry.expiresAt < earliest) {
+        earliest = entry.expiresAt;
+      }
+    }
+  }
+  return earliest;
+}
+
+function readDrmRecord(cacheKey, mediaKey, normLang) {
+  return runDrmCacheOp(async () => {
+    if (typeof indexedDB === 'undefined') {
+      return createEmptyRecord(mediaKey, normLang);
+    }
+    const db = await openCacheDb();
+    try {
+      const envelope = await readDrmEnvelopeByKey(db, cacheKey);
+      if (!envelope) {
+        return createEmptyRecord(mediaKey, normLang);
+      }
+      const key = await loadExistingDrmKey(db);
+      const record = await decryptRecord(envelope, key);
+      if (!record) {
+        await deleteDrmEnvelopesByKeys(db, [cacheKey]);
+        if ((await countDrmEnvelopes(db)) === 0) {
+          await deleteDrmKeyFromDb(db);
+          drmCryptoKey = null;
+        }
+        return createEmptyRecord(mediaKey, normLang);
+      }
+      return {
+        cacheKey,
+        mediaKey: record.mediaKey || mediaKey,
+        language: normalizeLanguage(record.language || normLang),
+        title: typeof record.title === 'string' ? record.title : '',
+        updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
+        cues: Array.isArray(record.cues) ? record.cues : [],
+        coveredRanges: Array.isArray(record.coveredRanges) ? record.coveredRanges : []
+      };
+    } finally {
+      db.close();
+    }
+  });
+}
+
+function mutateDrmRecord(cacheKey, mutator) {
+  return runDrmCacheOp(async () => {
+    if (typeof indexedDB === 'undefined') {
+      return mutator(null).record;
+    }
+    const db = await openCacheDb();
+    try {
+      const envelope = await readDrmEnvelopeByKey(db, cacheKey);
+      let existing = null;
+      let staleDeleted = false;
+
+      if (envelope) {
+        const key = await loadExistingDrmKey(db);
+        existing = await decryptRecord(envelope, key);
+        if (!existing) {
+          await deleteDrmEnvelopesByKeys(db, [cacheKey]);
+          staleDeleted = true;
+        }
+      }
+
+      const result = mutator(existing);
+      if (result.dirty) {
+        const key = await getOrCreateDrmKey(db);
+        const { expiresAt: _ignored, ...cleanRecord } = result.record;
+        const expiresAt = Date.now() + DRM_CACHE_TTL_MS;
+        const nextEnvelope = await encryptRecord(cleanRecord, key, expiresAt);
+        await putDrmEnvelope(db, nextEnvelope);
+        await trimExcessDrmEnvelopes(db);
+      } else if (staleDeleted && (await countDrmEnvelopes(db)) === 0) {
+        await deleteDrmKeyFromDb(db);
+        drmCryptoKey = null;
+      }
+      return result.record;
+    } finally {
+      db.close();
+    }
+  });
 }
 
 function runSessionCacheOp(fn) {
@@ -223,22 +509,9 @@ async function writeSessionCacheMap(map) {
 function readSessionRecord(cacheKey, mediaKey, normLang) {
   return runSessionCacheOp(async () => {
     const map = await readSessionCacheMap();
-    if (!Object.prototype.hasOwnProperty.call(map, cacheKey)) {
+    const record = map[cacheKey];
+    if (!record || typeof record !== 'object' || record.alg === 'AES-GCM') {
       return createEmptyRecord(mediaKey, normLang);
-    }
-    const envelope = map[cacheKey];
-    const record = await decryptRecord(envelope);
-    if (!record) {
-      delete map[cacheKey];
-      await writeSessionCacheMap(map);
-      if (Object.keys(map).length === 0) {
-        drmCryptoKey = null;
-      }
-      return createEmptyRecord(mediaKey, normLang);
-    }
-    if (envelope.expiresAt != null) {
-      map[cacheKey] = { ...envelope, expiresAt: null };
-      await writeSessionCacheMap(map);
     }
     return {
       cacheKey,
@@ -255,144 +528,135 @@ function readSessionRecord(cacheKey, mediaKey, normLang) {
 function mutateSessionRecord(cacheKey, mutator) {
   return runSessionCacheOp(async () => {
     const map = await readSessionCacheMap();
-    const hasEnvelope = Object.prototype.hasOwnProperty.call(map, cacheKey);
-    const envelope = hasEnvelope ? map[cacheKey] : null;
-    let existing = null;
-    let staleDeleted = false;
-
-    if (hasEnvelope) {
-      existing = await decryptRecord(envelope);
-      if (!existing) {
-        delete map[cacheKey];
-        staleDeleted = true;
-      }
-    }
-
+    const raw = map[cacheKey];
+    const existing = raw && typeof raw === 'object' && raw.alg !== 'AES-GCM' ? raw : null;
     const result = mutator(existing);
     if (result.dirty) {
-      const { expiresAt: _clearedExpiry, ...cleanRecord } = result.record;
-      map[cacheKey] = await encryptRecord(cleanRecord);
+      map[cacheKey] = result.record;
       await writeSessionCacheMap(map);
-    } else if (existing && envelope && envelope.expiresAt != null) {
-      map[cacheKey] = { ...envelope, expiresAt: null };
-      await writeSessionCacheMap(map);
-    } else if (staleDeleted) {
-      await writeSessionCacheMap(map);
-      if (Object.keys(map).length === 0) {
-        drmCryptoKey = null;
-      }
     }
     return result.record;
   });
 }
 
-function deleteSessionRecord(cacheKey) {
-  return runSessionCacheOp(async () => {
-    const map = await readSessionCacheMap();
-    if (Object.prototype.hasOwnProperty.call(map, cacheKey)) {
-      delete map[cacheKey];
-      await writeSessionCacheMap(map);
-    }
-    if (Object.keys(map).length === 0) {
-      drmCryptoKey = null;
-    }
-  });
-}
-
-export async function scheduleSessionGraceExpiry(mediaKey, language, graceMs = DRM_GRACE_TTL_MS) {
-  if (!mediaKey) {
-    return { scheduled: false, expiresAt: null };
+export async function scheduleSessionGraceExpiry(mediaKey, language, graceMs = DRM_CACHE_TTL_MS) {
+  if (!mediaKey || typeof indexedDB === 'undefined') {
+    return { scheduled: false, expiresAt: null, nextExpiresAt: null };
   }
   const cacheKey = makeCacheKey(mediaKey, language);
-  return await runSessionCacheOp(async () => {
-    const map = await readSessionCacheMap();
-    if (!Object.prototype.hasOwnProperty.call(map, cacheKey)) {
-      return { scheduled: false, expiresAt: null };
-    }
-    const envelope = map[cacheKey];
-    const now = Date.now();
-    if (
-      !drmCryptoKey ||
-      !envelope ||
-      typeof envelope !== 'object' ||
-      envelope.alg !== 'AES-GCM' ||
-      (envelope.expiresAt != null && envelope.expiresAt <= now)
-    ) {
-      delete map[cacheKey];
-      await writeSessionCacheMap(map);
-      if (Object.keys(map).length === 0) {
-        drmCryptoKey = null;
+  return await runDrmCacheOp(async () => {
+    const db = await openCacheDb();
+    try {
+      const envelope = await readDrmEnvelopeByKey(db, cacheKey);
+      if (!envelope) {
+        return { scheduled: false, expiresAt: null, nextExpiresAt: null };
       }
-      return { scheduled: false, expiresAt: null };
+      const key = await loadExistingDrmKey(db);
+      const now = Date.now();
+      if (
+        !key ||
+        typeof envelope !== 'object' ||
+        envelope.alg !== 'AES-GCM' ||
+        (envelope.expiresAt != null && envelope.expiresAt <= now)
+      ) {
+        await deleteDrmEnvelopesByKeys(db, [cacheKey]);
+        const remaining = await readAllDrmEnvelopes(db);
+        if (remaining.length === 0) {
+          await deleteDrmKeyFromDb(db);
+          drmCryptoKey = null;
+        }
+        return { scheduled: false, expiresAt: null, nextExpiresAt: computeNextDrmExpiry(remaining) };
+      }
+      const ttl = Math.max(1000, Number(graceMs) || DRM_CACHE_TTL_MS);
+      const expiresAt = now + ttl;
+      await putDrmEnvelope(db, { ...envelope, expiresAt });
+      const all = await readAllDrmEnvelopes(db);
+      return { scheduled: true, expiresAt, nextExpiresAt: computeNextDrmExpiry(all) };
+    } finally {
+      db.close();
     }
-    const ttl = Math.max(1000, Number(graceMs) || DRM_GRACE_TTL_MS);
-    const expiresAt = now + ttl;
-    map[cacheKey] = { ...envelope, expiresAt };
-    await writeSessionCacheMap(map);
-    return { scheduled: true, expiresAt };
   });
 }
 
 export async function cancelSessionGraceExpiry(mediaKey, language) {
-  if (!mediaKey) {
+  if (!mediaKey || typeof indexedDB === 'undefined') {
     return { recovered: false };
   }
   const cacheKey = makeCacheKey(mediaKey, language);
-  return await runSessionCacheOp(async () => {
-    const map = await readSessionCacheMap();
-    if (!Object.prototype.hasOwnProperty.call(map, cacheKey)) {
-      return { recovered: false };
-    }
-    const envelope = map[cacheKey];
-    const now = Date.now();
-    const isInvalidOrExpired =
-      !drmCryptoKey ||
-      !envelope ||
-      typeof envelope !== 'object' ||
-      envelope.alg !== 'AES-GCM' ||
-      (envelope.expiresAt != null && envelope.expiresAt <= now);
-
-    if (isInvalidOrExpired) {
-      delete map[cacheKey];
-      await writeSessionCacheMap(map);
-      if (Object.keys(map).length === 0) {
-        drmCryptoKey = null;
+  return await runDrmCacheOp(async () => {
+    const db = await openCacheDb();
+    try {
+      const envelope = await readDrmEnvelopeByKey(db, cacheKey);
+      if (!envelope) {
+        return { recovered: false };
       }
-      return { recovered: false };
-    }
+      const key = await loadExistingDrmKey(db);
+      const now = Date.now();
+      const isInvalidOrExpired =
+        !key ||
+        typeof envelope !== 'object' ||
+        envelope.alg !== 'AES-GCM' ||
+        (envelope.expiresAt != null && envelope.expiresAt <= now);
 
-    map[cacheKey] = { ...envelope, expiresAt: null };
-    await writeSessionCacheMap(map);
-    return { recovered: true };
+      if (isInvalidOrExpired) {
+        await deleteDrmEnvelopesByKeys(db, [cacheKey]);
+        if ((await countDrmEnvelopes(db)) === 0) {
+          await deleteDrmKeyFromDb(db);
+          drmCryptoKey = null;
+        }
+        return { recovered: false };
+      }
+
+      // Refresh the 10-day TTL and recency on active recovery (always keep a finite expiresAt so
+      // records still expire even if the browser exits without firing tabs.onRemoved).
+      await putDrmEnvelope(db, { ...envelope, updatedAt: now, expiresAt: now + DRM_CACHE_TTL_MS });
+      return { recovered: true };
+    } finally {
+      db.close();
+    }
   });
 }
 
 export async function purgeExpiredSessionCaches(now = Date.now()) {
   const cutoff = Number.isFinite(Number(now)) ? Number(now) : Date.now();
-  return await runSessionCacheOp(async () => {
-    const map = await readSessionCacheMap();
-    let removed = 0;
-    for (const key of Object.keys(map)) {
-      const entry = map[key];
-      const shouldPurge =
-        !drmCryptoKey ||
-        !entry ||
-        typeof entry !== 'object' ||
-        entry.alg !== 'AES-GCM' ||
-        (entry.expiresAt != null && entry.expiresAt <= cutoff);
-      if (shouldPurge) {
-        delete map[key];
-        removed += 1;
+  return await runDrmCacheOp(async () => {
+    if (typeof indexedDB === 'undefined') {
+      return { removed: 0, remaining: 0, nextExpiresAt: null };
+    }
+    const db = await openCacheDb();
+    try {
+      const key = await loadExistingDrmKey(db);
+      const all = await readAllDrmEnvelopes(db);
+      const toRemove = [];
+      const kept = [];
+      for (const entry of all) {
+        const shouldPurge =
+          !key ||
+          !entry ||
+          typeof entry !== 'object' ||
+          entry.alg !== 'AES-GCM' ||
+          (entry.expiresAt != null && entry.expiresAt <= cutoff);
+        if (shouldPurge) {
+          if (entry?.cacheKey) toRemove.push(entry.cacheKey);
+        } else {
+          kept.push(entry);
+        }
       }
+      if (toRemove.length > 0) {
+        await deleteDrmEnvelopesByKeys(db, toRemove);
+      }
+      if (kept.length === 0) {
+        await deleteDrmKeyFromDb(db);
+        drmCryptoKey = null;
+      }
+      return {
+        removed: toRemove.length,
+        remaining: kept.length,
+        nextExpiresAt: computeNextDrmExpiry(kept)
+      };
+    } finally {
+      db.close();
     }
-    const remaining = Object.keys(map).length;
-    if (removed > 0) {
-      await writeSessionCacheMap(map);
-    }
-    if (remaining === 0) {
-      drmCryptoKey = null;
-    }
-    return { removed, remaining };
   });
 }
 
@@ -611,6 +875,12 @@ function openCacheDb() {
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'cacheKey' });
       }
+      if (!db.objectStoreNames.contains(DRM_STORE_NAME)) {
+        db.createObjectStore(DRM_STORE_NAME, { keyPath: 'cacheKey' });
+      }
+      if (!db.objectStoreNames.contains(DRM_KEY_STORE_NAME)) {
+        db.createObjectStore(DRM_KEY_STORE_NAME, { keyPath: 'id' });
+      }
     };
 
     request.onsuccess = () => {
@@ -710,6 +980,9 @@ export async function getTitleCache(mediaKey, language, options = {}) {
   if (isSessionOnlyCache(mediaKey, options)) {
     return await readSessionRecord(cacheKey, mediaKey, normLang);
   }
+  if (isEncryptedDrmCache(mediaKey, options)) {
+    return await readDrmRecord(cacheKey, mediaKey, normLang);
+  }
   const db = await openCacheDb();
   try {
     const record = await readRecordByKey(db, cacheKey);
@@ -767,6 +1040,9 @@ export async function upsertCue(mediaKey, language, title, cue, options = {}) {
   if (isSessionOnlyCache(mediaKey, options)) {
     return await mutateSessionRecord(cacheKey, mutator);
   }
+  if (isEncryptedDrmCache(mediaKey, options)) {
+    return await mutateDrmRecord(cacheKey, mutator);
+  }
 
   const db = await openCacheDb();
   try {
@@ -811,6 +1087,9 @@ export async function markCoveredSpan(mediaKey, language, title, startSec, endSe
 
   if (isSessionOnlyCache(mediaKey, options)) {
     return await mutateSessionRecord(cacheKey, mutator);
+  }
+  if (isEncryptedDrmCache(mediaKey, options)) {
+    return await mutateDrmRecord(cacheKey, mutator);
   }
 
   const db = await openCacheDb();
@@ -994,6 +1273,9 @@ export async function replaceTitleCache(mediaKey, language, title, cues, options
   if (isSessionOnlyCache(mediaKey, options)) {
     return await mutateSessionRecord(cacheKey, mutator);
   }
+  if (isEncryptedDrmCache(mediaKey, options)) {
+    return await mutateDrmRecord(cacheKey, mutator);
+  }
 
   const db = await openCacheDb();
   try {
@@ -1004,8 +1286,8 @@ export async function replaceTitleCache(mediaKey, language, title, cues, options
 }
 
 // Deletes every cached language of one title (mediaKey null: of every title), from IndexedDB
-// and from the DRM session store. A title cached under several languages (Auto: "auto" until
-// the language is detected, then e.g. "de") is cleared whole.
+// (both regular and encrypted DRM stores) and from the ad session store. A title cached under
+// several languages (Auto: "auto" until the language is detected, then e.g. "de") is cleared whole.
 export async function clearCaches(mediaKey = null) {
   const prefix = mediaKey === null ? null : `${mediaKey}::`;
   await runSessionCacheOp(async () => {
@@ -1013,23 +1295,33 @@ export async function clearCaches(mediaKey = null) {
     const keys = Object.keys(map).filter((k) => prefix === null || k.startsWith(prefix));
     for (const k of keys) delete map[k];
     if (keys.length > 0) await writeSessionCacheMap(map);
-    if (Object.keys(map).length === 0) drmCryptoKey = null;
   });
-  if (typeof indexedDB === 'undefined') return;
-  const db = await openCacheDb();
-  try {
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      if (prefix === null) store.clear();
-      else store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || new Error('Failed to clear subtitle cache.'));
-      tx.onabort = () => reject(tx.error || new Error('Subtitle cache clear aborted.'));
-    });
-  } finally {
-    db.close();
-  }
+  await runDrmCacheOp(async () => {
+    if (typeof indexedDB === 'undefined') return;
+    const db = await openCacheDb();
+    try {
+      const storeNames = [STORE_NAME];
+      const hasDrmStore = db.objectStoreNames.contains(DRM_STORE_NAME);
+      if (hasDrmStore) storeNames.push(DRM_STORE_NAME);
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(storeNames, 'readwrite');
+        for (const name of storeNames) {
+          const store = tx.objectStore(name);
+          if (prefix === null) store.clear();
+          else store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('Failed to clear subtitle cache.'));
+        tx.onabort = () => reject(tx.error || new Error('Subtitle cache clear aborted.'));
+      });
+      if (hasDrmStore && (prefix === null || (await countDrmEnvelopes(db)) === 0)) {
+        await deleteDrmKeyFromDb(db);
+        drmCryptoKey = null;
+      }
+    } finally {
+      db.close();
+    }
+  });
 }
 
 // With more than one speaker, consecutive cues of a speaker become one paragraph
