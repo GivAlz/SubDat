@@ -132,13 +132,15 @@ function buildTitles(words, films) {
     }
   }
   for (const t of by.values()) {
-    t.collection = typeof t.rec?.collection === 'string' ? t.rec.collection : guessCollection(t.title);
+    // A web page (filmKey "page:host/path", overlay.js PAGE_WORD_LOOKUP) is grouped under its site.
+    t.site = t.filmKey.startsWith('page:') ? t.filmKey.slice(5).split('/')[0].replace(/^www\./, '') : '';
+    t.collection = t.site || (typeof t.rec?.collection === 'string' ? t.rec.collection : guessCollection(t.title));
     t.image = filmImage(t.rec, data.generic);
   }
   return [...by.values()];
 }
 
-// Library items: a single video, or a collection of titles; most recently saved first.
+// Library items: a single video, a collection of titles, or a website's pages; most recently saved first.
 function buildItems(titles) {
   const items = [];
   const colls = new Map();
@@ -147,9 +149,10 @@ function buildItems(titles) {
       items.push({ id: `v:${t.id}`, kind: 'video', name: t.title, titles: [t] });
       continue;
     }
-    let c = colls.get(t.collection);
+    const id = `${t.site ? 's' : 'c'}:${t.collection}`;
+    let c = colls.get(id);
     if (!c) {
-      colls.set(t.collection, (c = { id: `c:${t.collection}`, kind: 'collection', name: t.collection, titles: [] }));
+      colls.set(id, (c = { id, kind: t.site ? 'website' : 'collection', name: t.collection, titles: [] }));
       items.push(c);
     }
     c.titles.push(t);
@@ -182,17 +185,20 @@ function poster(name, image, fs = '') {
   return el;
 }
 
+// "3 videos" / "3 pages"; nothing for a single video.
+const countOf = (it) => it.kind !== 'video' && tn(it.kind === 'website' ? 'words_n_pages' : 'words_n_videos', it.titles.length);
+
 const exportedShare = (ws) => (ws.length ? (100 * ws.filter(isExported).length) / ws.length : 0);
 
 function tile(it) {
   const fresh = it.words.filter((w) => !isExported(w)).length;
   const toReview = it.titles.some((t) => t.rec && !t.rec.reviewed);
   return h('button', { class: 'tile', type: 'button', onclick: () => go({ open: it.id, ep: '' }) },
-    h('div', { class: it.kind === 'collection' ? 'stack' : '', style: `--h:${hue(it.name)}` }, poster(it.name, it.image)),
+    h('div', { class: it.kind === 'video' ? '' : 'stack', style: `--h:${hue(it.name)}` }, poster(it.name, it.image)),
     h('div', { class: 'cap' },
       h('b', {}, it.name),
       h('span', { class: 'muted' }, h('span', { class: 'lang' }, (it.lang || '?').toUpperCase()), ' ',
-        [it.kind === 'collection' && tn('words_n_videos', it.titles.length), tn('words_n_words', it.words.length),
+        [countOf(it), tn('words_n_words', it.words.length),
           fresh && tn('words_n_not_exported', fresh)].filter(Boolean).join(' · '),
         toReview ? h('span', { class: 'new' }, ` · ${t('words_new')}`) : null),
       h('div', { class: 'prog' }, h('i', { style: `width:${exportedShare(it.words)}%` }))));
@@ -692,7 +698,7 @@ function reviewStrip(titles) {
 // ------------------------------------------------------------------ views
 
 // Message keys of the library views and word lists.
-const KINDS = { '': 'words_all_titles', collection: 'words_collections', video: 'words_videos' };
+const KINDS = { '': 'words_all_titles', collection: 'words_collections', video: 'words_videos', website: 'words_websites' };
 const LISTS = { all: 'words_all_words', new: 'words_not_exported', noai: 'words_no_ai_notes' };
 
 function renderLibrary(content, items, titles) {
@@ -700,7 +706,7 @@ function renderLibrary(content, items, titles) {
   $('view-title').textContent = t(KINDS[view.kind]);
   const strip = view.kind ? null : reviewStrip(titles);
   if (strip) content.append(strip);
-  for (const kind of ['collection', 'video']) {
+  for (const kind of ['collection', 'video', 'website']) {
     const part = shown.filter((i) => i.kind === kind);
     if (part.length) content.append(h('h2', { class: 'section' }, t(KINDS[kind])), h('div', { class: 'grid' }, part.map(tile)));
   }
@@ -724,12 +730,13 @@ function field(label, value, onchange, extra = {}) {
 }
 
 function renderItem(content, it) {
-  const ep = it.kind === 'collection' ? it.titles.find((t) => t.id === view.ep) : null;
+  const grouped = it.kind !== 'video';
+  const ep = grouped ? it.titles.find((t) => t.id === view.ep) : null;
   const ts = ep ? [ep] : it.titles;
   const ids = new Set(ts.map((t) => t.id));
   const inScope = (c) => ids.has(filmIdOf(c));
   const words = it.words.filter((w) => w.contexts.some(inScope));
-  $('view-title').textContent = t(it.kind === 'collection' ? 'words_collection' : 'words_video');
+  $('view-title').textContent = t({ collection: 'words_collection', video: 'words_video', website: 'words_website' }[it.kind]);
 
   const moveTo = async (targets, name) => {
     for (const t of targets) await update('updateFilm', t.id, { collection: name });
@@ -752,9 +759,10 @@ function renderItem(content, it) {
 
   const edit = h('div', { class: 'edit' });
   if (one) {
-    edit.append(field(t('words_field_title'), one.title, rename(one), { disabled: !one.filmKey }),
-      field(t('words_field_collection'), one.collection, (name) => moveTo([one], name), { list: 'collections', placeholder: t('words_single_video_placeholder') }));
-  } else {
+    edit.append(field(t('words_field_title'), one.title, rename(one), { disabled: !one.filmKey }));
+    // A web page stays under its site.
+    if (!one.site) edit.append(field(t('words_field_collection'), one.collection, (name) => moveTo([one], name), { list: 'collections', placeholder: t('words_single_video_placeholder') }));
+  } else if (it.kind === 'collection') {
     edit.append(field(t('words_field_collection_name'), it.name, (name) => moveTo(it.titles, name), { list: 'collections', placeholder: t('words_split_placeholder') }));
   }
 
@@ -763,11 +771,11 @@ function renderItem(content, it) {
     h('div', {},
       h('div', { class: 'crumb' }, h('button', { type: 'button', onclick: () => go({ open: '', ep: '' }) }, t('words_library')), ' / ', langName(it.lang)),
       h('h2', {}, ep ? `${it.name} · ${episodeLabel(ep)}` : it.name),
-      h('div', { class: 'muted' }, [it.kind === 'collection' && tn('words_n_videos', it.titles.length), tn('words_n_words', words.length),
+      h('div', { class: 'muted' }, [countOf(it), tn('words_n_words', words.length),
         tn('words_n_not_exported', words.filter((w) => !isExported(w)).length)].filter(Boolean).join(' · ')),
       edit)));
 
-  if (it.kind === 'collection') {
+  if (grouped) {
     content.append(h('div', { class: 'eprail', role: 'group', 'aria-label': t('words_eprail_label') },
       h('button', { class: 'ep', type: 'button', 'aria-pressed': String(!ep), onclick: () => go({ ep: '' }) },
         h('div', { class: 'all' }, t('words_all')), h('div', { class: 'l' }, tn('words_n_words', it.words.length))),
@@ -794,7 +802,7 @@ function renderSide(langs, inLang, items) {
     langs.map((l) => nav(langName(l), view.lang === l, () => go({ lang: l, open: '' }), count(l), h('span', { class: 'lang' }, l.toUpperCase()))),
     h('h2', { class: 'grp' }, t('words_library')),
     Object.entries(KINDS).map(([k, label]) => nav(t(label), !view.list && !view.open && view.kind === k,
-      () => go({ kind: k, list: '', open: '' }), items.filter((i) => !k || i.kind === k).length, { '': '▦', collection: '❐', video: '▶' }[k])),
+      () => go({ kind: k, list: '', open: '' }), items.filter((i) => !k || i.kind === k).length, { '': '▦', collection: '❐', video: '▶', website: '◍' }[k])),
     h('h2', { class: 'grp' }, t('words_title')),
     Object.entries(LISTS).filter(([k]) => k !== 'noai' || ai).map(([k, label]) => nav(t(label), view.list === k && !view.open,
       () => go({ list: k, open: '' }),
@@ -817,7 +825,7 @@ function render() {
   const inLang = data.words.filter((w) => (!view.lang || w.lang === view.lang) && matches(w, view.q));
   const titles = buildTitles(inLang, data.films);
   const items = buildItems(titles);
-  const colls = [...new Set(buildTitles(data.words, data.films).map((t) => t.collection).filter(Boolean))].sort();
+  const colls = [...new Set(buildTitles(data.words, data.films).filter((t) => !t.site).map((t) => t.collection).filter(Boolean))].sort();
   $('collections').replaceChildren(...colls.map((c) => h('option', { value: c })));
   renderSide(langs, inLang, items);
   $('view-sub').textContent = view.lang ? langName(view.lang) : t('words_all_languages');

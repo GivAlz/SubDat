@@ -2120,5 +2120,29 @@
   },
   "words_image_picker_label": {
     "message": "Bild auswählen"
+  },
+  "menu_look_up": {
+    "message": "„%s“ mit SubDat nachschlagen"
+  },
+  "command_look_up": {
+    "message": "Markiertes Wort nachschlagen"
+  },
+  "popup_page_lookup_hint": {
+    "message": "Auf jeder Webseite: ein Wort markieren, dann $1 drücken oder Rechtsklick → „Nachschlagen“. Gespeicherte Wörter landen unter Websites."
+  },
+  "popup_page_lookup_no_key": {
+    "message": "ein Kürzel aus chrome://extensions/shortcuts"
+  },
+  "words_websites": {
+    "message": "Websites"
+  },
+  "words_website": {
+    "message": "Website"
+  },
+  "words_n_pages_one": {
+    "message": "$1 Seite"
+  },
+  "words_n_pages_other": {
+    "message": "$1 Seiten"
   }
 }

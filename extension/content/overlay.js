@@ -104,6 +104,7 @@
     tokenizeText,
     segmentFullText,
     cuePageAt,
+    pickWord,
     sentenceInCues,
     frameLooksOk
   } = globalThis.__subdatOverlayLayout;
@@ -1731,6 +1732,11 @@
 
   // Everything the renderer needs to draw one frame; see overlay-renderer.js for the shape.
   function buildRenderModel() {
+    if (!state.visible && state.wordCard) {
+      // A web page's word card (PAGE_WORD_LOOKUP) with no captions running: the card alone.
+      const s = state.settings;
+      return { visible: true, cardOnly: true, segments: [], wordCard: state.wordCard, settings: { maxLines: s.maxLines, overlayOpacity: s.overlayOpacity, ...sizeSettings() } };
+    }
     if (!state.visible) return { visible: false, speakerEpoch: state.speakerEpoch };
 
     let dot = 'ok';
@@ -2052,10 +2058,10 @@
 
   // WORD_LOOKUP for the open card (choose: a headword of result.alternatives); null on failure or when the card changed.
   async function requestWordLookup(seq, choose = '', from = '') {
-    const { word, sentence } = state.wordCard;
+    const { word, sentence, page } = state.wordCard;
     let res = null;
     try {
-      res = await chrome.runtime.sendMessage({ type: 'WORD_LOOKUP', word, sentence, choose, from });
+      res = await chrome.runtime.sendMessage({ type: 'WORD_LOOKUP', word, sentence, choose, from, page: Boolean(page), pageLang: page?.lang || '' });
     } catch {
       // Service worker unavailable
     }
@@ -2169,21 +2175,22 @@
     if (!ai) bgNotesIdleUntil = Date.now() + 600000; // model not usable here
   }
 
-  async function openWordCard(word, sentence) {
+  // page: { key, title, lang } for a word of the web page's text (no video, no frames), else null.
+  async function openWordCard(word, sentence, page = null) {
     if (!state.settings.wordLookupEnabled || typeof word !== 'string' || !word) return;
     stopWordAi();
     wordAiAbort = new AbortController();
     const seq = ++wordCardSeq;
-    const video = boundVideo || findActiveVideo();
+    const video = page ? null : boundVideo || findActiveVideo();
     if (!pausedForWordCard && video && !video.paused) {
       video.pause();
       pausedForWordCard = video;
     }
     const time = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
-    lookupShots = { seq, list: video === boundVideo ? wordShots(time) : [] };
+    lookupShots = { seq, list: video && video === boundVideo ? wordShots(time) : [] };
     state.wordCard = {
-      word, sentence: wordSentence(word, sentence || ''), time, status: 'loading', error: null, result: null, saveState: 'idle',
-      canExplain: false, picking: '', saved: null, ai: null
+      word, sentence: page ? sentence : wordSentence(word, sentence || ''), time, status: 'loading', error: null, result: null, saveState: 'idle',
+      canExplain: false, picking: '', saved: null, ai: null, page
     };
     scheduleRender();
     markSavedWord(seq, { word });
@@ -2236,13 +2243,13 @@
         definitions: (entry?.definitions || []).map((d) => d.text),
         sentence: card.sentence,
         time: card.time,
-        mediaKey: deriveMediaKey(),
-        filmTitle: rawFilmTitle(), // cleaned by the service worker; the Words page's "Add AI notes" refines it
+        mediaKey: card.page ? card.page.key : deriveMediaKey(),
+        filmTitle: card.page ? card.page.title : rawFilmTitle(), // cleaned by the service worker; the Words page's "Add AI notes" refines it
         ai: state.wordCard?.ai?.status === 'ready' && !state.wordCard.ai.fromSaved ? state.wordCard.ai : null
       }
     };
-    const images = filmImages(savedWord.entry.mediaKey); // not kept in savedWord (re-sent on its own)
-    images.wordFrames = lookupShots.seq === seq ? lookupShots.list : [];
+    const images = card.page ? {} : filmImages(savedWord.entry.mediaKey); // not kept in savedWord (re-sent on its own)
+    if (!card.page) images.wordFrames = lookupShots.seq === seq ? lookupShots.list : [];
     savedWord.sent = chrome.runtime.sendMessage({ type: 'WORD_SAVE', entry: { ...savedWord.entry, ...images } }).catch(() => null);
     const res = await savedWord.sent;
     if (seq !== wordCardSeq || !state.wordCard) return;
@@ -2251,8 +2258,46 @@
   }
 
 
+  // The selected word (or short phrase) of the page and the sentence it is in, from the text of the
+  // block around it; null without a selection. Long "sentences" (no punctuation) are cut around the word.
+  const SENTENCE_MAX = 300;
+  function selectionLookup() {
+    const sel = window.getSelection();
+    const picked = sel?.toString().replace(/\s+/g, ' ').trim() || '';
+    if (!sel?.rangeCount || !picked || picked.length > 60) return null;
+    const range = sel.getRangeAt(0);
+    let block = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentElement : range.startContainer;
+    while (block?.parentElement && block !== document.body && getComputedStyle(block).display.startsWith('inline')) block = block.parentElement;
+    if (!block) return null;
+    const before = document.createRange();
+    before.setStart(block, 0);
+    before.setEnd(range.startContainer, range.startOffset);
+    const text = block.textContent;
+    let offset = before.toString().length;
+    while (offset < text.length && /\s/.test(text[offset])) offset++; // a double-click may take the space before
+    // "l'amour" selected whole: the lookup wants "amour" (pickWord's elision rule, on its last letter).
+    const word = picked.includes(' ') ? picked : pickWord(picked, picked.length - 1)?.word || picked;
+    const sentence = (pickWord(text, offset)?.sentence || picked).replace(/\s+/g, ' ');
+    if (sentence.length <= SENTENCE_MAX) return { word, sentence };
+    const from = Math.max(0, Math.min(sentence.indexOf(word) - SENTENCE_MAX / 2, sentence.length - SENTENCE_MAX));
+    const end = from + SENTENCE_MAX;
+    let cut = sentence.slice(from, end);
+    if (from) cut = `…${cut.replace(/^\S*\s/, '')}`;
+    if (end < sentence.length) cut = `${cut.replace(/\s\S*$/, '')}…`;
+    return { word, sentence: cut };
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message) return;
+
+    if (message.type === 'PAGE_WORD_LOOKUP') {
+      if (!state.visible) normalizeSettings(message.settings); // captions running: they have the settings
+      const hit = selectionLookup();
+      const page = { key: `page:${location.hostname}${location.pathname}`, title: document.title || location.hostname, lang: (document.documentElement.lang || '').slice(0, 2).toLowerCase() };
+      if (hit) openWordCard(hit.word, hit.sentence, page);
+      sendResponse({ ok: Boolean(hit) });
+      return;
+    }
 
     if (message.type === 'FULLSCREEN_RENDERER_STATE') {
       remoteFullscreen = Boolean(message.active);

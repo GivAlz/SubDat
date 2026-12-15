@@ -1481,6 +1481,11 @@ function applySettingsToForm(settings) {
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
   els.mdSpeakersToggle.checked = settings.mdSpeakers !== false;
   els.wordLookupToggle.checked = settings.wordLookupEnabled !== false;
+  // chrome.commands is missing until Chrome has reloaded the manifest that declares the shortcut.
+  Promise.resolve(chrome.commands?.getAll()).catch(() => null).then((cmds) => {
+    const key = cmds?.find((c) => c.name === 'look-up-word')?.shortcut;
+    document.getElementById('page-lookup-hint').textContent = i18n.t('popup_page_lookup_hint', key || i18n.t('popup_page_lookup_no_key'));
+  });
   els.wordAiToggle.checked = settings.wordAiEnabled !== false;
   els.wordAiWarmUpToggle.checked = settings.wordAiWarmUp === true;
   els.wordAiWarmUpToggle.disabled = !els.wordAiToggle.checked;

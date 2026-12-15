@@ -2134,5 +2134,37 @@
   "words_image_picker_label": {
     "message": "Choose picture",
     "description": "Words page: heading and accessible label of the word picture picker popover"
+  },
+  "menu_look_up": {
+    "message": "Look up “%s” with SubDat",
+    "description": "Right-click menu item on selected text of any web page; %s = the selection (Chrome fills it in, keep it)"
+  },
+  "command_look_up": {
+    "message": "Look up the selected word",
+    "description": "Keyboard shortcut description (chrome://extensions/shortcuts)"
+  },
+  "popup_page_lookup_hint": {
+    "message": "On any web page: select a word, then press $1 or right-click → “Look up”. Saved words go to Websites.",
+    "description": "Hint under the word lookup checkbox; $1 = keyboard shortcut, e.g. Alt+L. Quote the translated menu item and Words page section"
+  },
+  "popup_page_lookup_no_key": {
+    "message": "a shortcut set in chrome://extensions/shortcuts",
+    "description": "Fills $1 of popup_page_lookup_hint when no shortcut is assigned"
+  },
+  "words_websites": {
+    "message": "Websites",
+    "description": "Words page (saved words, opened from the popup's Words bar): sidebar entry and heading: words saved from web pages, grouped by site"
+  },
+  "words_website": {
+    "message": "Website",
+    "description": "Words page (saved words, opened from the popup's Words bar): heading of one website's view"
+  },
+  "words_n_pages_one": {
+    "message": "$1 page",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of pages of a website; $1 = number (singular)"
+  },
+  "words_n_pages_other": {
+    "message": "$1 pages",
+    "description": "Words page (saved words, opened from the popup's Words bar): count of pages of a website; $1 = number (plural)"
   }
 }

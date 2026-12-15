@@ -2120,5 +2120,29 @@
   },
   "words_image_picker_label": {
     "message": "Elegir imagen"
+  },
+  "menu_look_up": {
+    "message": "Buscar «%s» con SubDat"
+  },
+  "command_look_up": {
+    "message": "Buscar la palabra seleccionada"
+  },
+  "popup_page_lookup_hint": {
+    "message": "En cualquier página web: selecciona una palabra y pulsa $1 o clic derecho → «Buscar». Las palabras guardadas van a Sitios web."
+  },
+  "popup_page_lookup_no_key": {
+    "message": "un atajo de chrome://extensions/shortcuts"
+  },
+  "words_websites": {
+    "message": "Sitios web"
+  },
+  "words_website": {
+    "message": "Sitio web"
+  },
+  "words_n_pages_one": {
+    "message": "$1 página"
+  },
+  "words_n_pages_other": {
+    "message": "$1 páginas"
   }
 }
