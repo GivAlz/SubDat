@@ -2066,5 +2066,47 @@
   "words_export_pics": {
     "message": "Incluir imágenes",
     "description": "Words page (saved words, opened from the popup's Words bar): export bar checkbox: put each word's picked video frame in the Markdown file"
+  },
+  "words_upload_image": {
+    "message": "Subir imagen"
+  },
+  "words_choice_uploaded": {
+    "message": "Subida"
+  },
+  "words_change_image": {
+    "message": "Cambiar imagen"
+  },
+  "words_add_image": {
+    "message": "Añadir imagen"
+  },
+  "words_col_image": {
+    "message": "Imagen"
+  },
+  "words_study_mode": {
+    "message": "Ver una por una"
+  },
+  "words_back_to_list": {
+    "message": "Volver a la lista"
+  },
+  "words_prev_word": {
+    "message": "Anterior"
+  },
+  "words_next_word": {
+    "message": "Siguiente"
+  },
+  "words_word_position": {
+    "message": "$1 / $2"
+  },
+  "words_view_word": {
+    "message": "Ver detalles de $1"
+  },
+  "words_generate_ai_note": {
+    "message": "Añadir notas de IA"
+  },
+  "words_no_ai_yet": {
+    "message": "Aún no hay notas de IA."
+  },
+  "words_image_picker_label": {
+    "message": "Elegir imagen"
   }
 }

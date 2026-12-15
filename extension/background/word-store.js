@@ -261,10 +261,43 @@ export function deleteWord(id) {
 // The Words page's pick among a context's frames: an index, or -1 for none.
 export function pickWordFrame(frameKey, index) {
   return locked(async () => {
-    if (!frameKey || !Number.isInteger(index) || index < -1 || index > 2) return;
+    if (!frameKey || !Number.isInteger(index) || index < -1) return;
+    if (index >= 0) {
+      const stored = (await chrome.storage.local.get(frameKey))[frameKey];
+      if (!Array.isArray(stored) || index >= stored.length) return;
+    }
     const list = await load();
     for (const e of list) for (const c of e.contexts) if (c.frameKey === frameKey) c.frame = index;
     await store(list);
+  });
+}
+
+// Appends a user-uploaded image (data URL) to a word context's frames, creating frameKey if absent, and selects it.
+// contextRef: integer index into e.contexts, an existing frameKey string, or omitted for the latest context.
+export function addWordFrame(wordId, contextRef, dataUrl) {
+  return locked(async () => {
+    if (!wordId || typeof dataUrl !== 'string' || !/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(dataUrl)) return null;
+    const list = await load();
+    const e = list.find((x) => x.id === wordId);
+    if (!e || !e.contexts.length) return null;
+    let c = null;
+    if (typeof contextRef === 'number') {
+      if (!Number.isInteger(contextRef) || contextRef < 0 || contextRef >= e.contexts.length) return null;
+      c = e.contexts[contextRef];
+    } else if (typeof contextRef === 'string' && contextRef) {
+      c = e.contexts.find((x) => x.frameKey === contextRef) || null;
+    } else if (contextRef == null) {
+      c = e.contexts.at(-1);
+    }
+    if (!c) return null;
+    if (!c.frameKey) c.frameKey = `wf_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const existing = (await chrome.storage.local.get(c.frameKey))[c.frameKey];
+    const frames = Array.isArray(existing) ? [...existing] : [];
+    frames.push(dataUrl);
+    c.frame = frames.length - 1;
+    await chrome.storage.local.set({ [c.frameKey]: frames });
+    await store(list);
+    return { frameKey: c.frameKey, frame: c.frame };
   });
 }
 
@@ -279,7 +312,7 @@ export function markExported(ids, format) {
 }
 
 // Service worker WORDS_UPDATE { op, args }: the writes the popup asks for.
-export const WORDS_UPDATE_OPS = { deleteWord, markExported, fillGrammar, applyAiNotes, setContextTranslation, setFilmTitle, updateFilm, pickWordFrame };
+export const WORDS_UPDATE_OPS = { deleteWord, markExported, fillGrammar, applyAiNotes, setContextTranslation, setFilmTitle, updateFilm, pickWordFrame, addWordFrame };
 
 // format: 'anki' | 'md'. onlyNew: skip entries already exported in that format. film: a context's film or '' for all;
 // lang: the word's language or '' for all.

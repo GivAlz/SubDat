@@ -267,6 +267,32 @@ assert.ok(S.toMarkdown([pw], { frames: { [fk]: db[fk] } }).includes(`> "Un **pom
 assert.ok(!S.toMarkdown([pw]).includes('!['), 'pictures off');
 await S.pickWordFrame(fk, -1);
 assert.ok(!S.toMarkdown([(await S.listWords()).find((w) => w.id === fid)], { frames: db }).includes('!['), 'none');
+
+// addWordFrame: appends to existing frameKey, selects it, and pickWordFrame can select indices >= 3.
+const up1 = 'data:image/jpeg;base64,UPLOADED1';
+assert.equal(await S.addWordFrame(fid, 0, 'javascript:alert(1)'), null, 'rejects non-image data URLs');
+const res1 = await S.addWordFrame(fid, fk, up1);
+assert.deepEqual(res1, { frameKey: fk, frame: 3 });
+assert.deepEqual(db[fk], [shot(1), shot(2), shot(3), up1]);
+pw = (await S.listWords()).find((w) => w.id === fid);
+assert.equal(pw.contexts[0].frame, 3);
+await S.pickWordFrame(fk, 0);
+await S.pickWordFrame(fk, 3);
+assert.equal((await S.listWords()).find((w) => w.id === fid).contexts[0].frame, 3);
+
+// addWordFrame without an existing frameKey (e.g. radio/audio-only): allocates frameKey and selects index 0.
+const radioId = await S.saveWord({ ...base, word: 'radio', lemma: 'radio', sentence: 'Alla radio.' });
+const up2 = 'data:image/png;base64,UPLOADED2';
+const res2 = await S.addWordFrame(radioId, 0, up2);
+assert.ok(res2 && res2.frameKey.startsWith('wf_') && res2.frame === 0);
+assert.deepEqual(db[res2.frameKey], [up2]);
+const rw = (await S.listWords()).find((w) => w.id === radioId);
+assert.equal(rw.contexts[0].frameKey, res2.frameKey);
+assert.equal(rw.contexts[0].frame, 0);
+assert.ok(S.toMarkdown([rw], { frames: db }).includes(`![](${up2})`));
+await S.deleteWord(radioId);
+assert.equal(db[res2.frameKey], undefined);
+
 await S.deleteWord(fid);
 assert.equal(db[fk], undefined);
 

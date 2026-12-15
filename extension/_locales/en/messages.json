@@ -2066,5 +2066,61 @@
   "words_export_pics": {
     "message": "Include pictures",
     "description": "Words page (saved words, opened from the popup's Words bar): export bar checkbox: put each word's picked video frame in the Markdown file"
+  },
+  "words_upload_image": {
+    "message": "Upload image",
+    "description": "Words page: button to upload a custom picture from the device"
+  },
+  "words_choice_uploaded": {
+    "message": "Uploaded",
+    "description": "Words page review strip: label on a user-uploaded poster candidate"
+  },
+  "words_change_image": {
+    "message": "Change image",
+    "description": "Words page: overlay button label to replace a title poster or word picture"
+  },
+  "words_add_image": {
+    "message": "Add image",
+    "description": "Words page: placeholder hint on a word row with no picture yet"
+  },
+  "words_col_image": {
+    "message": "Image",
+    "description": "Words page table: column header for the word picture"
+  },
+  "words_study_mode": {
+    "message": "Study one by one",
+    "description": "Words page: button to open the one-by-one word view"
+  },
+  "words_back_to_list": {
+    "message": "Back to list",
+    "description": "Words page one-by-one view: button to return to the word list"
+  },
+  "words_prev_word": {
+    "message": "Previous",
+    "description": "Words page one-by-one view: button to go to the previous word"
+  },
+  "words_next_word": {
+    "message": "Next",
+    "description": "Words page one-by-one view: button to go to the next word"
+  },
+  "words_word_position": {
+    "message": "$1 / $2",
+    "description": "Words page one-by-one view: current position counter; $1 = current index, $2 = total words"
+  },
+  "words_view_word": {
+    "message": "View details for $1",
+    "description": "Words page table: accessible label for opening a word in one-by-one view; $1 = word"
+  },
+  "words_generate_ai_note": {
+    "message": "Add AI notes",
+    "description": "Words page one-by-one view: button to generate AI notes for the current word"
+  },
+  "words_no_ai_yet": {
+    "message": "No AI notes yet.",
+    "description": "Words page one-by-one view: muted notice when a word has no AI notes yet"
+  },
+  "words_image_picker_label": {
+    "message": "Choose picture",
+    "description": "Words page: heading and accessible label of the word picture picker popover"
   }
 }

@@ -2066,5 +2066,47 @@
   "words_export_pics": {
     "message": "Includi le immagini",
     "description": "Words page (saved words, opened from the popup's Words bar): export bar checkbox: put each word's picked video frame in the Markdown file"
+  },
+  "words_upload_image": {
+    "message": "Carica immagine"
+  },
+  "words_choice_uploaded": {
+    "message": "Caricata"
+  },
+  "words_change_image": {
+    "message": "Cambia immagine"
+  },
+  "words_add_image": {
+    "message": "Aggiungi immagine"
+  },
+  "words_col_image": {
+    "message": "Immagine"
+  },
+  "words_study_mode": {
+    "message": "Esamina una per una"
+  },
+  "words_back_to_list": {
+    "message": "Torna alla lista"
+  },
+  "words_prev_word": {
+    "message": "Precedente"
+  },
+  "words_next_word": {
+    "message": "Successiva"
+  },
+  "words_word_position": {
+    "message": "$1 / $2"
+  },
+  "words_view_word": {
+    "message": "Visualizza dettagli per $1"
+  },
+  "words_generate_ai_note": {
+    "message": "Aggiungi note IA"
+  },
+  "words_no_ai_yet": {
+    "message": "Nessuna nota IA ancora."
+  },
+  "words_image_picker_label": {
+    "message": "Scegli immagine"
   }
 }
