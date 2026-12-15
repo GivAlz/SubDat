@@ -299,6 +299,10 @@
     "message": "Start the video to enable Buffer Transcribe",
     "description": "Status"
   },
+  "popup_status_plain_file": {
+    "message": "This player streams a plain audio file: Buffer Transcribe is not available here, use Live Transcribe",
+    "description": "Status: the page plays a plain file (no MSE), so Buffer Transcribe cannot work"
+  },
   "popup_status_delayed_live": {
     "message": "Delayed live: $1 behind live; transcribes ahead of you and keeps running.",
     "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"

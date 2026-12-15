@@ -299,6 +299,10 @@
     "message": "Lancez la vidéo pour activer Transcrire avec buffer",
     "description": "Status"
   },
+  "popup_status_plain_file": {
+    "message": "Ce lecteur lit un simple fichier audio : Transcrire avec buffer n'est pas disponible ici, utilisez Transcrire en direct",
+    "description": "Status: the page plays a plain file (no MSE), so Buffer Transcribe cannot work"
+  },
   "popup_status_delayed_live": {
     "message": "Direct différé : $1 de retard sur le direct ; la transcription prend de l’avance et continue.",
     "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"

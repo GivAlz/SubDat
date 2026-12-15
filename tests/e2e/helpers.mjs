@@ -194,6 +194,26 @@ const embedPage = (port) => `<!doctype html><html><head><meta charset="utf-8"><t
 <iframe src="http://${PLAYER_HOST}:${port}/player" width="960" height="540" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
 </body></html>`;
 
+// Like a podcast page embedding a hosted podcast player (cross-origin iframe, checked 2026-12-15):
+// a plain <audio preload="metadata" src="…mp3"> fed straight from a file URL, no MediaSource.
+const podcastPage = (port) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast episode</title></head>
+<body><iframe src="http://${PLAYER_HOST}:${port}/podcast-player" width="700" height="250" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
+</body></html>`;
+const podcastPlayerPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast player</title></head>
+<body><audio controls preload="metadata" src="/episode.wav"></audio></body></html>`;
+
+// 20 s of a 440 Hz tone, 16 kHz mono 16-bit WAV: the plain audio file behind /podcast-player.
+function toneWav(sec = 20, rate = 16000) {
+  const n = sec * rate;
+  const buf = Buffer.alloc(44 + n * 2);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + n * 2, 4); buf.write('WAVEfmt ', 8);
+  buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write('data', 36); buf.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i += 1) buf.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate)), 44 + i * 2);
+  return buf;
+}
+
 // Mock site + fake ASR server /health (README "WebSocket / HTTP protocol").
 export async function startMockServer() {
   const server = http.createServer((req, res) => {
@@ -212,6 +232,9 @@ export async function startMockServer() {
     if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
+    if (url.pathname === '/podcast') return send(200, 'text/html', podcastPage(server.address().port));
+    if (url.pathname === '/podcast-player') return send(200, 'text/html', podcastPlayerPage());
+    if (url.pathname === '/episode.wav') return send(200, 'audio/wav', toneWav());
     if (url.pathname.startsWith('/fixtures/')) {
       const file = path.join(FIXTURES, path.normalize(url.pathname.slice('/fixtures/'.length)));
       if (file.startsWith(FIXTURES) && fs.existsSync(file)) {

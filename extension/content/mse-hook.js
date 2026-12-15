@@ -1135,7 +1135,8 @@
           isAudioOnly: Boolean(
             v.tagName === 'AUDIO' ||
             (v.tagName === 'VIDEO' && v.readyState >= 1 && v.videoWidth === 0 && v.videoHeight === 0)
-          )
+          ),
+          plainFile: !v.srcObject && /^https?:/i.test(v.currentSrc || '')
         },
         '*'
       );
