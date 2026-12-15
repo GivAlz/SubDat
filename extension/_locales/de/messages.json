@@ -2066,5 +2066,47 @@
   "words_export_pics": {
     "message": "Bilder einfügen",
     "description": "Words page (saved words, opened from the popup's Words bar): export bar checkbox: put each word's picked video frame in the Markdown file"
+  },
+  "words_upload_image": {
+    "message": "Bild hochladen"
+  },
+  "words_choice_uploaded": {
+    "message": "Hochgeladen"
+  },
+  "words_change_image": {
+    "message": "Bild ändern"
+  },
+  "words_add_image": {
+    "message": "Bild hinzufügen"
+  },
+  "words_col_image": {
+    "message": "Bild"
+  },
+  "words_study_mode": {
+    "message": "Einzeln durchgehen"
+  },
+  "words_back_to_list": {
+    "message": "Zurück zur Liste"
+  },
+  "words_prev_word": {
+    "message": "Vorheriges"
+  },
+  "words_next_word": {
+    "message": "Nächstes"
+  },
+  "words_word_position": {
+    "message": "$1 / $2"
+  },
+  "words_view_word": {
+    "message": "Details zu $1 anzeigen"
+  },
+  "words_generate_ai_note": {
+    "message": "KI-Notizen hinzufügen"
+  },
+  "words_no_ai_yet": {
+    "message": "Noch keine KI-Notizen."
+  },
+  "words_image_picker_label": {
+    "message": "Bild auswählen"
   }
 }
