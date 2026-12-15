@@ -1975,6 +1975,26 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   }
   await syncDynamicMseContentScript();
   await updateBadge('idle', 'disconnected');
+  chrome.contextMenus.create({ id: 'look-up-word', title: i18n.t('menu_look_up'), contexts: ['selection'] }, () => void chrome.runtime.lastError);
+});
+
+// Word lookup on any web page (right-click a selection, or the Alt+L shortcut): both grant activeTab,
+// so the overlay (card only, no captions) is injected into that frame on demand; it reads the selection.
+async function lookUpSelection(tabId, frameId = 0) {
+  if (tabId == null || tabId < 0) return;
+  try {
+    const target = { tabId, frameIds: [frameId] };
+    await chrome.scripting.executeScript({ target, files: ['i18n.js', 'content/overlay-renderer.js', 'content/word-ai.js', 'content/overlay.js'] });
+    await chrome.tabs.sendMessage(tabId, { type: 'PAGE_WORD_LOOKUP', settings: await getSettings() }, { frameId });
+  } catch {
+    // A page the extension can't script (chrome://, the Web Store, a PDF)
+  }
+}
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === 'look-up-word') lookUpSelection(tab?.id, info.frameId || 0);
+});
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === 'look-up-word') lookUpSelection(tab?.id);
 });
 
 if (chrome.permissions?.onAdded) {
@@ -2235,6 +2255,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const { mediaKey, ai, frames, frameCap, pageImage, wordFrames, ...rest } = e;
           let id = await saveWord({ ...rest, filmTitle, filmKey: mediaKey || '', frames: wordFrames });
           if (ai?.status === 'ready') id = await applyAiNotes(id, ai, e.sentence); // "Explain with AI" on this line
+          if (String(mediaKey).startsWith('page:')) { // a web page: no images, nothing to review
+            sendResponse({ ok: true, id });
+            break;
+          }
           // The title's record for the Words page (image candidates, to review there).
           const pageImg = typeof pageImage === 'string' && /^https?:\/\//.test(pageImage) ? pageImage : '';
           await noteFilm(filmIdOf({ filmKey: mediaKey, filmTitle }), { frames: Array.isArray(frames) ? frames : [], pageImage: pageImg, cap: frameCap === 5 ? 5 : 3 });
@@ -2285,6 +2309,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'WORD_LOOKUP': {
           const [settings, session] = await Promise.all([getSettings(), getSession()]);
           let { cacheLanguage: sourceLang } = getSessionEffectiveLanguages(settings, session);
+          // A web page's word: its own language (the sentence, else the page's lang attribute), not the subtitles'.
+          if (message.page) sourceLang = detectTextLanguage(message.sentence || message.word)?.language || message.pageLang || 'en';
           if (sourceLang === 'auto') sourceLang = detectTextLanguage(message.sentence || message.word)?.language || 'en';
           const result = await lookupInContext({
             word: message.word, sentence: message.sentence || '', sourceLang, targetLang: settings.wordTargetLang || 'en',

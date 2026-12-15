@@ -10,6 +10,7 @@
  * Render model (plain JSON, structured-clone safe):
  *   {
  *     visible: boolean,            // false: hide; no other field is read
+ *     cardOnly: boolean,           // a web page's word card: only wordCard and settings are read
  *     drm: boolean,                // non-selectable captions
  *     dot: 'ok' | 'warn' | 'error',
  *     statusLabel: string,         // toolbar label, e.g. "SubDat · Cached"
@@ -690,6 +691,21 @@
 
             .overlay.is-hidden {
               display: none;
+            }
+
+            /* A web page's word card (model.cardOnly): no captions, toolbar or handles. */
+            .overlay.is-card-only {
+              pointer-events: none;
+            }
+
+            .overlay.is-card-only .toolbar,
+            .overlay.is-card-only .caption-box,
+            .overlay.is-card-only .resize-handle {
+              display: none;
+            }
+
+            .overlay.is-card-only .word-card {
+              pointer-events: auto;
             }
 
             .overlay.is-custom-pos {
@@ -1502,6 +1518,7 @@
       if (!wasVisible) promoteToTopLayer();
       containerEl.classList.remove('is-hidden');
       containerEl.classList.toggle('is-drm', Boolean(model.drm));
+      containerEl.classList.toggle('is-card-only', Boolean(model.cardOnly));
       hostEl.style.setProperty('--subdat-font-size', `${clampFontSize(settings.fontSize)}px`);
       const captionWidth = clampCaptionWidth(settings.captionWidth);
       if (captionWidth) {
