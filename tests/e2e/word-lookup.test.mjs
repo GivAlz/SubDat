@@ -277,6 +277,9 @@ test('saved word, then Explain with AI: notes stored and shown on the Words page
     assert.equal(ai.explanation, 'mock explanation');
     const words = await openWordsPage(browser, popup);
     await clickNav(words, 'All words');
+    // The list shows the AI meaning with the ✦ marker.
+    await waitFor(() => words.$eval('.word-row .mean', (m) => m.textContent.includes('mock meaning') && Boolean(m.querySelector('.ai-dot'))).catch(() => false),
+      'AI meaning in the list', 5000);
     await (await waitFor(() => words.$('.word-link'), 'word in the list')).click(); // the explanation is shown in the study view
     await waitFor(async () => (await contentText(words)).includes('mock explanation'), 'explanation on the Words page', 5000);
   } finally {
