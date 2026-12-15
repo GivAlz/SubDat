@@ -2,7 +2,13 @@
 // not wipe out a longer cue that already covers it; clearing a film clears all its languages.
 // Run: node scripts/test_subtitle_cache.mjs
 import assert from 'node:assert/strict';
-import { upsertCueIntoList, clearCaches, isSessionOnlyCache } from '../extension/background/subtitle-cache.js';
+import {
+  upsertCueIntoList,
+  clearCaches,
+  isSessionOnlyCache,
+  buildTranscriptMarkdown,
+  buildTranscriptFilename
+} from '../extension/background/subtitle-cache.js';
 
 const cue = (startSec, endSec, text) => ({ startSec, endSec, text });
 const texts = (r) => r.cues.map((c) => c.text);
@@ -72,5 +78,37 @@ assert.deepEqual(texts(r), ['before', 'twenty seconds of words', 'next']);
 // An ad played under the video's URL (overlay.js deriveMediaKey) never reaches IndexedDB.
 assert.equal(isSessionOnlyCache('youtube:abc#ad'), true, 'ad key is session-only');
 assert.equal(isSessionOnlyCache('youtube:abc'), false, 'video key is persisted');
+
+// Markdown transcript export: title heading + chronologically ordered paragraphs.
+assert.equal(buildTranscriptMarkdown('Radio 3', []), '', 'empty cues produce empty markdown');
+assert.equal(
+  buildTranscriptMarkdown('  Radio 3  —  Zapping ', [
+    { startSec: 12, text: 'Second paragraph.' },
+    { startSec: 2, text: '  First paragraph. ' },
+    { startSec: 20, text: '   ' }
+  ]),
+  '# Radio 3 — Zapping\n\nFirst paragraph.\n\nSecond paragraph.\n',
+  'sorts by startSec, trims whitespace, skips blank cues'
+);
+assert.equal(
+  buildTranscriptMarkdown('', [{ text: 'Untimed line 1' }, { text: 'Untimed line 2' }]),
+  'Untimed line 1\n\nUntimed line 2\n',
+  'preserves order when untimed and omits heading if title is empty'
+);
+assert.equal(
+  buildTranscriptFilename('Zapping: Puntata del 14/12/2026!'),
+  'Zapping-Puntata-del-14-12-2026.md',
+  'builds safe markdown filename from title'
+);
+assert.equal(
+  buildTranscriptFilename('Città aperta'),
+  'Città-aperta.md',
+  'preserves unicode letters in filename'
+);
+assert.match(
+  buildTranscriptFilename('   ', new Date('2026-12-15T12:00:00.000Z')),
+  /^subdat-transcript-2026-12-15T12-00-00-000Z\.md$/,
+  'falls back to timestamped filename when title is blank'
+);
 
 console.log('SUBTITLE-CACHE-OK');

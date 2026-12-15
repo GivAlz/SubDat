@@ -101,6 +101,7 @@ const DEFAULT_SESSION = {
   activeMediaTime: null,
   activeMediaDuration: null,
   activeIsDrm: false,
+  activeIsAudioOnly: false,
   lastDrmWindowCenter: null,
   leadTabId: null,
   viewerTabId: null,
@@ -812,6 +813,7 @@ async function startCapture({
   tabTitle,
   tabUrl,
   isDrm = false,
+  isAudioOnly = false,
   streamId,
   audioLanguage = null,
   audioLanguageLabel = ''
@@ -840,6 +842,7 @@ async function startCapture({
     activeMediaTime: null,
     activeMediaDuration: null,
     activeIsDrm: initialIsDrm,
+    activeIsAudioOnly: Boolean(isAudioOnly),
     usingCache: false,
     cachedCueCount: 0,
     transcribedSec: 0,
@@ -1398,6 +1401,7 @@ async function startCacheOnly({
   tabUrl = '',
   mediaKey,
   isDrm = false,
+  isAudioOnly = false,
   audioLanguage = null,
   audioLanguageLabel = ''
 }) {
@@ -1441,6 +1445,7 @@ async function startCacheOnly({
     activeMediaTime: null,
     activeMediaDuration: null,
     activeIsDrm: resolvedIsDrm,
+    activeIsAudioOnly: Boolean(isAudioOnly),
     lastDrmWindowCenter: resolvedIsDrm ? 0 : null,
     usingCache: true,
     cachedCueCount: cache.cues.length,
@@ -1479,6 +1484,7 @@ async function startMseLookahead({
   tabId,
   tabTitle,
   mediaKey,
+  isAudioOnly = false,
   audioLanguage = null,
   audioLanguageLabel = ''
 }) {
@@ -1519,6 +1525,7 @@ async function startMseLookahead({
     activeMediaTime: null,
     activeMediaDuration: null,
     activeIsDrm: false,
+    activeIsAudioOnly: Boolean(isAudioOnly || probe?.isAudioOnly),
     lastDrmWindowCenter: null,
     leadTabId: null,
     viewerTabId: null,
@@ -1688,6 +1695,7 @@ async function stopCapture({ closedTabId = null } = {}) {
       activeMediaTime: null,
       activeMediaDuration: null,
       activeIsDrm: false,
+      activeIsAudioOnly: false,
       lastDrmWindowCenter: null,
       cachedCueCount: 0,
       transcribedSec: 0,
@@ -2327,6 +2335,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             title: isDrm ? '' : cache.title,
             updatedAt: cache.updatedAt,
             sessionOnly: isDrm
+          });
+          break;
+        }
+
+        case 'GET_CACHED_TRANSCRIPT': {
+          const settings = await getSettings();
+          const { cacheLanguage } = resolveEffectiveLanguages(
+            message.language || settings.language,
+            message.audioLanguage || null
+          );
+          const mediaKey =
+            typeof message.mediaKey === 'string' && message.mediaKey.trim()
+              ? message.mediaKey.trim()
+              : null;
+          const isDrm = Boolean(message.isDrm || isDrmMediaKey(mediaKey) || isDrmUrl(message.url));
+          if (isDrm || !mediaKey) {
+            sendResponse({ ok: false, cues: [], title: '' });
+            break;
+          }
+          const cache = await getTitleCache(mediaKey, cacheLanguage, { ephemeral: false });
+          sendResponse({
+            ok: true,
+            title: cache.title || '',
+            language: cache.language,
+            cues: Array.isArray(cache.cues) ? cache.cues : []
           });
           break;
         }

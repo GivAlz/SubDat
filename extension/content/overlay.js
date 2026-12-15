@@ -184,6 +184,7 @@
       this.duration = Number(msg.duration);
       this.readyState = Number(msg.readyState) || 0;
       this.mediaKeys = msg.drm ? {} : null;
+      this.isAudioOnly = Boolean(msg.isAudioOnly);
       if (msg.event && msg.event !== 'heartbeat') this.dispatchEvent(new Event(msg.event));
     }
   }
@@ -286,6 +287,7 @@
         resolve(fallback || {
           hookInstalled: false,
           available: false,
+          audioOnly: false,
           encrypted: hasDrmOnPage(),
           bufferedCount: 0,
           mimeType: ''
@@ -310,6 +312,7 @@
         resolve({
           hookInstalled: false,
           available: false,
+          audioOnly: false,
           encrypted: hasDrmOnPage(),
           bufferedCount: 0,
           mimeType: ''
@@ -580,6 +583,7 @@
         resolver({
           hookInstalled: Boolean(msg.hookInstalled),
           available: Boolean(msg.available) && !msg.encrypted && !hasDrmOnPage(),
+          audioOnly: Boolean(msg.audioOnly) && !msg.encrypted && !hasDrmOnPage(),
           encrypted: Boolean(msg.encrypted) || hasDrmOnPage(),
           bufferedCount: Number.isFinite(Number(msg.bufferedCount)) ? Number(msg.bufferedCount) : 0,
           mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : '',
@@ -660,7 +664,7 @@
     if (!root || depth > 8) return results;
 
     if (typeof root.querySelectorAll === 'function') {
-      const directVideos = root.querySelectorAll('video');
+      const directVideos = root.querySelectorAll('video, audio');
       for (let i = 0; i < directVideos.length; i += 1) {
         const v = directVideos[i];
         if (v && v.isConnected) results.push(v);
@@ -722,6 +726,7 @@
     let bestPlayingArea = -1;
     let bestVisible = null;
     let bestVisibleArea = 0;
+    let bestAudio = null;
 
     for (const v of videos) {
       const rect = v.getBoundingClientRect();
@@ -739,9 +744,25 @@
         bestVisible = v;
         bestVisibleArea = area;
       }
+
+      const isAudioEl = v.tagName === 'AUDIO';
+      const isAudioOnlyVideo = v.tagName === 'VIDEO' && v.readyState >= 1 && v.videoWidth === 0 && v.videoHeight === 0;
+      if ((isAudioEl && (v.readyState >= 1 || v.currentSrc || v.getAttribute('src'))) || isAudioOnlyVideo) {
+        if (!bestAudio || v.readyState > bestAudio.readyState) {
+          bestAudio = v;
+        }
+      }
     }
 
-    return bestPlaying || bestVisible || (remoteVideo.isConnected ? remoteVideo : null);
+    return bestPlaying || bestVisible || bestAudio || (remoteVideo.isConnected ? remoteVideo : null);
+  }
+
+  function isAudioOnlyMedia(media, mseStatus) {
+    if (mseStatus?.available && mseStatus?.audioOnly) return true;
+    if (!media) return false;
+    if (media === remoteVideo) return Boolean(remoteVideo.isAudioOnly);
+    if (media.tagName === 'AUDIO') return true;
+    return media.tagName === 'VIDEO' && media.readyState >= 1 && media.videoWidth === 0 && media.videoHeight === 0;
   }
 
   // YouTube plays its ads in the video's own <video>, under the video's URL, and marks them with
@@ -2251,6 +2272,7 @@
           probeAudioLanguage(200)
         ]);
         const hasDrm = hasDrmOnPage() || Boolean(mseStatus.encrypted);
+        const isAudioOnly = isAudioOnlyMedia(video, mseStatus);
         const audioLanguage = audioStatus.language || (!hasDrm ? mseStatus.audioLanguage : null) || null;
         const audioLanguageLabel = audioStatus.label || (audioLanguage ? String(audioLanguage) : '');
         if (audioLanguage) {
@@ -2265,6 +2287,7 @@
           currentTime,
           duration,
           hasVideo,
+          isAudioOnly,
           hasDrm,
           mseHookInstalled: Boolean(mseStatus.hookInstalled),
           mseAvailable: Boolean(mseStatus.available) && !hasDrm,

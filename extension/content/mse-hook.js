@@ -556,6 +556,7 @@
   // ---------------- Browser MAIN-world MSE hook ----------------
 
   const trackedBuffers = new WeakMap();
+  const videoMediaSources = new WeakSet();
 
   const state = {
     lastUrl: window.location.href,
@@ -620,7 +621,7 @@
     sampleLiveDuration(ms);
     let bufferedAhead = null;
     let behindSec = null;
-    for (const v of document.querySelectorAll('video')) {
+    for (const v of document.querySelectorAll('video, audio')) {
       const b = v.buffered;
       for (let i = 0; i < b.length; i += 1) {
         if (b.start(i) <= v.currentTime + 0.5 && b.end(i) >= v.currentTime) bufferedAhead = b.end(i) - v.currentTime;
@@ -816,6 +817,9 @@
     MsClass.prototype.addSourceBuffer = function subdatAddSourceBuffer(mimeType) {
       const sb = origAddSourceBuffer.apply(this, arguments);
       try {
+        if (typeof mimeType === 'string' && /^video\//i.test(mimeType.trim())) {
+          videoMediaSources.add(this);
+        }
         const trackable = isTrackableMime(mimeType);
         if (trackable) {
           checkUrlChange();
@@ -1068,6 +1072,7 @@
           requestId: msg.requestId ?? null,
           hookInstalled: true,
           available: !drm && Boolean(state.initSegment),
+          audioOnly: !drm && Boolean(state.initSegment) && !videoMediaSources.has(state.mediaSource),
           encrypted: drm,
           bufferedCount: drm ? 0 : state.ringBuffer.length,
           mimeType: state.mimeType || '',
@@ -1126,7 +1131,11 @@
           playbackRate: v.playbackRate,
           duration: v.duration,
           readyState: v.readyState,
-          drm: v.mediaKeys != null
+          drm: v.mediaKeys != null,
+          isAudioOnly: Boolean(
+            v.tagName === 'AUDIO' ||
+            (v.tagName === 'VIDEO' && v.readyState >= 1 && v.videoWidth === 0 && v.videoHeight === 0)
+          )
         },
         '*'
       );
@@ -1135,13 +1144,23 @@
     setInterval(() => {
       let best = null;
       let bestArea = 0;
-      for (const v of document.querySelectorAll('video')) {
+      let bestAudio = null;
+      for (const v of document.querySelectorAll('video, audio')) {
         const r = v.getBoundingClientRect();
         if (r.width * r.height > bestArea) {
           best = v;
           bestArea = r.width * r.height;
         }
+        if (
+          (v.tagName === 'AUDIO' && (v.readyState >= 1 || v.currentSrc || v.getAttribute('src'))) ||
+          (v.tagName === 'VIDEO' && v.readyState >= 1 && v.videoWidth === 0 && v.videoHeight === 0)
+        ) {
+          if (!bestAudio || (!v.paused && bestAudio.paused) || v.readyState > bestAudio.readyState) {
+            bestAudio = v;
+          }
+        }
       }
+      best = best || bestAudio;
       if (best !== relayed) {
         if (relayed) RELAY_EVENTS.forEach((t) => relayed.removeEventListener(t, onMediaEvent));
         relayed = best;
