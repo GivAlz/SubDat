@@ -5,7 +5,12 @@
  * gesture so activeTab permissions apply cleanly.
  */
 
-import { isDrmMediaKey, isDrmUrl } from '../background/subtitle-cache.js';
+import {
+  isDrmMediaKey,
+  isDrmUrl,
+  buildTranscriptMarkdown,
+  buildTranscriptFilename
+} from '../background/subtitle-cache.js';
 import { findPlayerFrameOrigins } from '../background/media-frame.js';
 import { listWords, listFilms, filmIdOf, filmImage, genericPageImages } from '../background/word-store.js';
 
@@ -39,6 +44,7 @@ const els = {
   lookaheadBtn: document.getElementById('lookahead-btn'),
   resyncLeadBtn: document.getElementById('resync-lead-btn'),
   cachePlayBtn: document.getElementById('cache-play-btn'),
+  downloadTranscriptBtn: document.getElementById('download-transcript-btn'),
   liveMeterRow: document.getElementById('live-meter-row'),
   meterLabel: document.getElementById('meter-label'),
   meterFill: document.getElementById('meter-fill'),
@@ -82,6 +88,7 @@ const els = {
   importSrtInput: document.getElementById('import-srt-input'),
   downloadSrtBtn: document.getElementById('download-srt-btn'),
   downloadBtn: document.getElementById('download-btn'),
+  downloadMdBtn: document.getElementById('download-md-btn'),
   clearCacheBtn: document.getElementById('clear-cache-btn'),
   clearAllCacheBtn: document.getElementById('clear-all-cache-btn'),
   clearBtn: document.getElementById('clear-btn'),
@@ -112,6 +119,7 @@ let currentState = {
     audioLanguageLabel: '',
     sessionOnly: false,
     hasDrm: false,
+    isAudioOnly: false,
     mseHookInstalled: false,
     mseAvailable: false,
     mseBufferedCount: 0
@@ -490,7 +498,7 @@ function shortTitle(title) {
   let t = String(title || '').trim();
   t = t.replace(/^\(\d+\)\s+/, ''); // YouTube's "(3) " notification count
   t = t.split(/\s+[|•]\s+/)[0]; // " | Site"
-  t = t.replace(/\s+[-–—]\s+(YouTube|Netflix|Prime Video|Disney\+|Tubi|Twitch|Vimeo|RaiPlay|Mediaset Infinity)$/i, '');
+  t = t.replace(/\s+[-–—]\s+(YouTube|Netflix|Prime Video|Disney\+|Tubi|Twitch|Vimeo|RaiPlay(?:\s+Sound)?|Mediaset Infinity)$/i, '');
   t = t.replace(/\s+[-–—]\s+[^-–—]*\b(free|online|streaming|stream|watch|tv shows?|movies?|full episodes?)\b[^-–—]*$/i, '');
   t = t.replace(/^(watch|guarda)\s+/i, '');
   return t.trim() || String(title || '').trim();
@@ -691,6 +699,7 @@ async function probeActiveTabCache() {
         audioLanguageLabel: '',
         sessionOnly: false,
         hasDrm: false,
+        isAudioOnly: false,
         mseHookInstalled: false,
         mseAvailable: false,
         mseBufferedCount: 0,
@@ -785,6 +794,7 @@ async function probeActiveTabCache() {
       audioLanguageLabel,
       sessionOnly,
       hasDrm: tabIsDrm,
+      isAudioOnly: Boolean(mediaInfo?.isAudioOnly),
       mseHookInstalled: Boolean(mediaInfo?.mseHookInstalled),
       mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
       mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0,
@@ -1016,6 +1026,26 @@ function setVisible(el, group, applicable) {
   el.hidden = !(applicable && buttonGroupOn(group));
 }
 
+function isCurrentContextAudioOnly() {
+  const session = currentState.session;
+  const probed = currentState.probedTab;
+  if (session?.captureState === 'capturing') {
+    if (session.activeIsAudioOnly) return true;
+    if (session.activeTabId === probed?.tabId && probed?.isAudioOnly) return true;
+    return false;
+  }
+  return Boolean(probed?.isAudioOnly);
+}
+
+function hasDownloadableTranscript() {
+  if (isCurrentContextDrm()) return false;
+  const session = currentState.session;
+  const probed = currentState.probedTab;
+  const sessionItems = Array.isArray(session?.transcript) ? session.transcript : [];
+  if (sessionItems.length > 0) return true;
+  return Boolean(probed?.mediaKey && probed?.cachedCueCount > 0);
+}
+
 function renderSession() {
   const session = currentState.session;
   if (!session) return;
@@ -1119,6 +1149,12 @@ function renderSession() {
     els.cachePlayBtn.textContent = i18n.tn(probed.sessionOnly ? 'popup_btn_play_cached_session' : 'popup_btn_play_cached_offline', probed.cachedCueCount);
   }
 
+  const isAudioOnly = isCurrentContextAudioOnly();
+  const hasTranscript = hasDownloadableTranscript();
+  const canDownloadTranscript = !drmContext && isAudioOnly && hasTranscript;
+  els.downloadTranscriptBtn.hidden = !canDownloadTranscript;
+  els.downloadTranscriptBtn.disabled = isBusy || !canDownloadTranscript;
+
   // Buffered modes show transcription progress in place of the tab-audio meter.
   const isBuffered = isMsePreload || isLookahead;
   els.liveMeterRow.hidden = !isCapturing || isCacheOnly;
@@ -1178,11 +1214,13 @@ function renderSession() {
     els.cachedReplayPill.hidden = true;
   }
 
-  // Block subtitle export (SRT/TXT download and clipboard copy) on DRM-protected websites
+  // Block subtitle export (SRT/TXT/MD download and clipboard copy) on DRM-protected websites
   els.downloadSrtBtn.hidden = drmContext;
   els.downloadSrtBtn.disabled = drmContext;
   els.downloadBtn.hidden = drmContext;
   els.downloadBtn.disabled = drmContext;
+  els.downloadMdBtn.hidden = drmContext || !isAudioOnly;
+  els.downloadMdBtn.disabled = drmContext || !hasTranscript;
   els.copyBtn.hidden = drmContext;
   els.copyBtn.disabled = drmContext;
   els.drmExportNote.hidden = !drmContext;
@@ -1559,6 +1597,7 @@ async function handleToggleCapture() {
         tabId: tab.id,
         tabTitle: tab.title || '',
         mediaKey,
+        isAudioOnly: Boolean(mediaInfo?.isAudioOnly || currentState.probedTab?.isAudioOnly),
         ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {})
       });
       if (!resp?.ok) {
@@ -1594,6 +1633,7 @@ async function handleToggleCapture() {
       tabTitle: tab.title || '',
       tabUrl: tab.url || '',
       isDrm: Boolean(currentState.probedTab?.hasDrm || isDrmUrl(tab.url)),
+      isAudioOnly: Boolean(mediaInfo?.isAudioOnly || currentState.probedTab?.isAudioOnly),
       ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {}),
       streamId
     });
@@ -1845,6 +1885,7 @@ async function handleStartCacheOnly() {
       tabUrl: tab.url || '',
       mediaKey,
       isDrm: Boolean(mediaInfo?.hasDrm || isDrmUrl(tab.url) || isDrmMediaKey(mediaKey)),
+      isAudioOnly: Boolean(mediaInfo?.isAudioOnly || currentState.probedTab?.isAudioOnly),
       ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {})
     });
 
@@ -2441,6 +2482,57 @@ function wireEvents() {
     a.click();
     URL.revokeObjectURL(url);
   });
+
+  const handleDownloadTranscriptMarkdown = async () => {
+    if (isCurrentContextDrm()) return;
+    const session = currentState.session;
+    const probed = currentState.probedTab;
+    const sessionItems = Array.isArray(session?.transcript) ? session.transcript : [];
+    const isCapturing = session?.captureState === 'capturing';
+    const sessionMatchesProbed =
+      Boolean(session?.activeMediaKey && probed?.mediaKey && session.activeMediaKey === probed.mediaKey);
+
+    let items = [];
+    let rawTitle = '';
+
+    if ((isCapturing || sessionMatchesProbed || !(probed?.cachedCueCount > 0)) && sessionItems.length > 0) {
+      items = sessionItems;
+      rawTitle = session?.activeTabTitle || probed?.tabTitle || '';
+    } else if (probed?.mediaKey && probed?.cachedCueCount > 0) {
+      const language = currentState.settings?.language || 'auto';
+      const isAutoSetting = language.toLowerCase() === 'auto';
+      const resp = await chrome.runtime.sendMessage({
+        type: 'GET_CACHED_TRANSCRIPT',
+        mediaKey: probed.mediaKey,
+        language,
+        ...(isAutoSetting && probed.audioLanguage ? { audioLanguage: probed.audioLanguage } : {}),
+        url: probed.url || '',
+        isDrm: Boolean(probed.hasDrm)
+      });
+      if (resp?.ok && Array.isArray(resp.cues) && resp.cues.length > 0) {
+        items = resp.cues;
+        rawTitle = probed.tabTitle || resp.title || '';
+      }
+    } else if (sessionItems.length > 0) {
+      items = sessionItems;
+      rawTitle = session?.activeTabTitle || probed?.tabTitle || '';
+    }
+
+    const title = shortTitle(rawTitle) || i18n.t('popup_transcript_heading');
+    const md = buildTranscriptMarkdown(title, items);
+    if (!md) return;
+
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildTranscriptFilename(title);
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  els.downloadTranscriptBtn.addEventListener('click', handleDownloadTranscriptMarkdown);
+  els.downloadMdBtn.addEventListener('click', handleDownloadTranscriptMarkdown);
 
   const clearCache = async (all) => {
     const mediaKey = currentState.session?.activeMediaKey || currentState.probedTab.mediaKey || null;

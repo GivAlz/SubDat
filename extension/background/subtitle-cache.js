@@ -1031,3 +1031,38 @@ export async function clearCaches(mediaKey = null) {
     db.close();
   }
 }
+
+export function buildTranscriptMarkdown(title, items) {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  const ordered = items
+    .map((item, idx) => ({
+      idx,
+      text: typeof item === 'string' ? item.trim() : String(item?.text || '').trim(),
+      startSec: Number.isFinite(item?.startSec)
+        ? item.startSec
+        : (Number.isFinite(item?.startTime) ? item.startTime : null)
+    }))
+    .filter((entry) => entry.text.length > 0);
+
+  if (ordered.length === 0) return '';
+
+  if (ordered.every((entry) => entry.startSec !== null)) {
+    ordered.sort((a, b) => (a.startSec - b.startSec) || (a.idx - b.idx));
+  }
+
+  const heading = String(title || '').replace(/\s+/g, ' ').trim();
+  const body = ordered.map((entry) => entry.text).join('\n\n');
+  return heading ? `# ${heading}\n\n${body}\n` : `${body}\n`;
+}
+
+export function buildTranscriptFilename(title, date = new Date()) {
+  const safe = String(title || '')
+    .trim()
+    .replace(/[^\p{L}\p{N}_-]+/gu, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 80);
+  if (safe) return `${safe}.md`;
+  const stamp = (date instanceof Date ? date : new Date()).toISOString().replace(/[:.]/g, '-');
+  return `subdat-transcript-${stamp}.md`;
+}

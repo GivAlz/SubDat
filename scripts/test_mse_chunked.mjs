@@ -394,4 +394,22 @@ const WEBM = 'audio/webm; codecs="opus"';
   console.log('ok (i) track 0 renumbered to 1 for decodeAudioData');
 }
 
+{
+  // (j) audioOnly flag on MSE_STATUS: true when only audio SourceBuffers exist, false once a video SourceBuffer is added.
+  const t = setup();
+  const sbAudio = t.ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  await t.append(sbAudio, mp4Init(1, true), [0, 10]);
+  t.send('MSE_PROBE', { requestId: 1 });
+  const statusAudioOnly = t.posts.find((m) => m.type === 'MSE_STATUS' && m.requestId === 1);
+  assert.equal(statusAudioOnly?.available, true, '(j) audio-only MSE is available');
+  assert.equal(statusAudioOnly?.audioOnly, true, '(j) audio-only MSE sets audioOnly=true');
+
+  t.ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+  t.send('MSE_PROBE', { requestId: 2 });
+  const statusWithVideo = t.posts.find((m) => m.type === 'MSE_STATUS' && m.requestId === 2);
+  assert.equal(statusWithVideo?.available, true, '(j) video+audio MSE is available');
+  assert.equal(statusWithVideo?.audioOnly, false, '(j) video+audio MSE sets audioOnly=false');
+  console.log('ok (j) audioOnly flag distinguishes audio-only MSE from video+audio MSE');
+}
+
 console.log('test_mse_chunked: all ok');

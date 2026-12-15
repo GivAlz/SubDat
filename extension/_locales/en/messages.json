@@ -443,6 +443,10 @@
     "message": "Save .txt",
     "description": "Button: download the transcript as text"
   },
+  "popup_btn_download_transcript": {
+    "message": "Download transcript",
+    "description": "Button: download the transcript as Markdown for audio-only/radio programs"
+  },
   "popup_btn_clear_film_cache": {
     "message": "Clear film cache",
     "description": "Button: delete this film's cached subtitles"
