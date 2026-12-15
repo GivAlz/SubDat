@@ -185,6 +185,7 @@
       this.readyState = Number(msg.readyState) || 0;
       this.mediaKeys = msg.drm ? {} : null;
       this.isAudioOnly = Boolean(msg.isAudioOnly);
+      this.plainFile = Boolean(msg.plainFile);
       if (msg.event && msg.event !== 'heartbeat') this.dispatchEvent(new Event(msg.event));
     }
   }
@@ -763,6 +764,13 @@
     if (media === remoteVideo) return Boolean(remoteVideo.isAudioOnly);
     if (media.tagName === 'AUDIO') return true;
     return media.tagName === 'VIDEO' && media.readyState >= 1 && media.videoWidth === 0 && media.videoHeight === 0;
+  }
+
+  // Played straight from a file URL (podcast <audio src="….mp3">): no MediaSource to buffer from.
+  function isPlainFileMedia(media) {
+    if (!media) return false;
+    if (media === remoteVideo) return Boolean(remoteVideo.plainFile);
+    return !media.srcObject && /^https?:/i.test(media.currentSrc || '');
   }
 
   // YouTube plays its ads in the video's own <video>, under the video's URL, and marks them with
@@ -2288,6 +2296,7 @@
           duration,
           hasVideo,
           isAudioOnly,
+          isPlainFile: !mseStatus.available && isPlainFileMedia(video),
           hasDrm,
           mseHookInstalled: Boolean(mseStatus.hookInstalled),
           mseAvailable: Boolean(mseStatus.available) && !hasDrm,

@@ -299,6 +299,10 @@
     "message": "Inicia el vídeo para activar Transcribir con búfer",
     "description": "Status"
   },
+  "popup_status_plain_file": {
+    "message": "Este reproductor usa un archivo de audio simple: Transcribir con búfer no está disponible aquí, usa Transcribir en vivo",
+    "description": "Status: the page plays a plain file (no MSE), so Buffer Transcribe cannot work"
+  },
   "popup_status_delayed_live": {
     "message": "Directo en diferido: $1 por detrás del directo; transcribe por delante de ti y sigue funcionando.",
     "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"

@@ -299,6 +299,10 @@
     "message": "Starte das Video, um die Puffer-Transkription zu aktivieren",
     "description": "Status"
   },
+  "popup_status_plain_file": {
+    "message": "Dieser Player spielt eine einfache Audiodatei: Puffer-Transkription ist hier nicht möglich, nutze Live-Transkription",
+    "description": "Status: the page plays a plain file (no MSE), so Buffer Transcribe cannot work"
+  },
   "popup_status_delayed_live": {
     "message": "Zeitversetzt live: $1 hinter Live; transkribiert dir voraus und läuft weiter.",
     "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"

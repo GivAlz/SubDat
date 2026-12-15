@@ -120,6 +120,7 @@ let currentState = {
     sessionOnly: false,
     hasDrm: false,
     isAudioOnly: false,
+    isPlainFile: false,
     mseHookInstalled: false,
     mseAvailable: false,
     mseBufferedCount: 0
@@ -700,6 +701,7 @@ async function probeActiveTabCache() {
         sessionOnly: false,
         hasDrm: false,
         isAudioOnly: false,
+        isPlainFile: false,
         mseHookInstalled: false,
         mseAvailable: false,
         mseBufferedCount: 0,
@@ -795,6 +797,7 @@ async function probeActiveTabCache() {
       sessionOnly,
       hasDrm: tabIsDrm,
       isAudioOnly: Boolean(mediaInfo?.isAudioOnly),
+      isPlainFile: Boolean(mediaInfo?.isPlainFile),
       mseHookInstalled: Boolean(mediaInfo?.mseHookInstalled),
       mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
       mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0,
@@ -837,6 +840,8 @@ function pollUntilMseAvailable(ticksLeft = 120) {
         Boolean(info.isLive) !== probed.isLive ||
         isDelayedLive(info) !== isDelayedLive(probed) ||
         Boolean(info.mseHookInstalled) !== probed.mseHookInstalled ||
+        Boolean(info.isAudioOnly) !== probed.isAudioOnly ||
+        Boolean(info.isPlainFile) !== probed.isPlainFile ||
         (Boolean(info.hasVideo) && info.currentTime > 0) !== probed.videoStarted)
     ) {
       await probeActiveTabCache();
@@ -1041,8 +1046,7 @@ function hasDownloadableTranscript() {
   if (isCurrentContextDrm()) return false;
   const session = currentState.session;
   const probed = currentState.probedTab;
-  const sessionItems = Array.isArray(session?.transcript) ? session.transcript : [];
-  if (sessionItems.length > 0) return true;
+  if (session?.captureState === 'capturing') return Array.isArray(session.transcript) && session.transcript.length > 0;
   return Boolean(probed?.mediaKey && probed?.cachedCueCount > 0);
 }
 
@@ -1072,6 +1076,7 @@ function renderSession() {
     !serverOffline &&
     !drmContext &&
     !probed.mseAvailable &&
+    !probed.isPlainFile &&
     Boolean(probed.originPattern) &&
     !probed.hasHostPermission &&
     !isYoutubeUrl(probed.url);
@@ -1081,6 +1086,7 @@ function renderSession() {
     !serverOffline &&
     !drmContext &&
     !probed.mseAvailable &&
+    !probed.isPlainFile &&
     Boolean(probed.originPattern) &&
     probed.hasHostPermission &&
     !probed.mseHookInstalled;
@@ -1275,10 +1281,10 @@ function renderSession() {
     !probed.mseAvailable &&
     probed.mseHookInstalled &&
     probed.hasHostPermission &&
-    !probed.videoStarted &&
-    !isYoutubeUrl(probed.url)
+    !isYoutubeUrl(probed.url) &&
+    (probed.isPlainFile || !probed.videoStarted)
   ) {
-    els.statusBanner.textContent = i18n.t('popup_status_start_video');
+    els.statusBanner.textContent = i18n.t(probed.isPlainFile ? 'popup_status_plain_file' : 'popup_status_start_video');
   } else if (!isBusy && !drmContext && isDelayedLive(probed)) {
     els.statusBanner.textContent = i18n.t('popup_status_delayed_live', formatBehind(probed.liveBehindSec));
   } else if (!isBusy && !drmContext && probed.isLive) {
@@ -2489,13 +2495,12 @@ function wireEvents() {
     const probed = currentState.probedTab;
     const sessionItems = Array.isArray(session?.transcript) ? session.transcript : [];
     const isCapturing = session?.captureState === 'capturing';
-    const sessionMatchesProbed =
-      Boolean(session?.activeMediaKey && probed?.mediaKey && session.activeMediaKey === probed.mediaKey);
 
     let items = [];
     let rawTitle = '';
 
-    if ((isCapturing || sessionMatchesProbed || !(probed?.cachedCueCount > 0)) && sessionItems.length > 0) {
+    // A stopped capture's transcript lingers in the session: it belongs to another media.
+    if (isCapturing) {
       items = sessionItems;
       rawTitle = session?.activeTabTitle || probed?.tabTitle || '';
     } else if (probed?.mediaKey && probed?.cachedCueCount > 0) {
@@ -2513,9 +2518,6 @@ function wireEvents() {
         items = resp.cues;
         rawTitle = probed.tabTitle || resp.title || '';
       }
-    } else if (sessionItems.length > 0) {
-      items = sessionItems;
-      rawTitle = session?.activeTabTitle || probed?.tabTitle || '';
     }
 
     const title = shortTitle(rawTitle) || i18n.t('popup_transcript_heading');
