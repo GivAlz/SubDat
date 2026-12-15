@@ -480,15 +480,15 @@
     "description": "Empty Transcript tab"
   },
   "popup_drm_cues_active_one": {
-    "message": "$1 sous-titre en buffer actif pour la lecture. L’affichage et l’export du texte sont désactivés sur les sites protégés par DRM (chiffré en RAM ; effacé 5 min après la fermeture de l’onglet).",
+    "message": "$1 sous-titre en buffer actif pour la lecture. L’affichage et l’export du texte sont désactivés sur les sites protégés par DRM (stocké chiffré localement ; effacé automatiquement après 10 jours).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_cues_active_other": {
-    "message": "$1 sous-titres en buffer actifs pour la lecture. L’affichage et l’export du texte sont désactivés sur les sites protégés par DRM (chiffrés en RAM ; effacés 5 min après la fermeture de l’onglet).",
+    "message": "$1 sous-titres en buffer actifs pour la lecture. L’affichage et l’export du texte sont désactivés sur les sites protégés par DRM (stockés chiffrés localement ; effacés automatiquement après 10 jours).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_transcript_disabled": {
-    "message": "L’affichage et l’export du texte sont désactivés sur les sites protégés par DRM. Les sous-titres sont mis en buffer, chiffrés en RAM, et effacés 5 min après la fermeture de l’onglet.",
+    "message": "L’affichage et l’export du texte sont désactivés sur les sites protégés par DRM. Les sous-titres sont stockés chiffrés localement jusqu’à 10 jours, sauf suppression manuelle.",
     "description": "Transcript tab on copy-protected sites"
   },
   "popup_subtitles_heading": {

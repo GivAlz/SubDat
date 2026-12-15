@@ -674,17 +674,26 @@ async function writeDrmTabMap(map) {
   await chrome.storage.session.set({ [DRM_TAB_MAP_KEY]: map });
 }
 
+async function syncDrmPurgeAlarm(nextExpiresAt) {
+  if (!chrome.alarms?.create) return;
+  try {
+    if (Number.isFinite(nextExpiresAt)) {
+      await chrome.alarms.create(DRM_PURGE_ALARM_NAME, {
+        when: Math.max(Date.now() + 60_000, nextExpiresAt)
+      });
+    } else if (chrome.alarms.clear) {
+      await chrome.alarms.clear(DRM_PURGE_ALARM_NAME);
+    }
+  } catch {
+    // Ignore alarm scheduling errors
+  }
+}
+
 async function scheduleDrmGracePurge(mediaKey, language) {
   if (!mediaKey) return;
   const res = await scheduleSessionGraceExpiry(mediaKey, language, DRM_GRACE_TTL_MS);
-  if (res?.scheduled && chrome.alarms?.create) {
-    try {
-      await chrome.alarms.create(DRM_PURGE_ALARM_NAME, {
-        delayInMinutes: Math.max(1, DRM_GRACE_TTL_MS / 60000)
-      });
-    } catch {
-      // Ignore alarm scheduling errors
-    }
+  if (res?.scheduled) {
+    await syncDrmPurgeAlarm(res.nextExpiresAt ?? res.expiresAt);
   }
 }
 
@@ -696,10 +705,10 @@ async function trackDrmTab(tabId, mediaKey, language) {
   map[key] = { mediaKey, language: language || 'auto' };
   await writeDrmTabMap(map);
 
-  // Cancel any pending 5-min grace expiry if reopening/recovering this title
+  // Refresh the 10-day TTL when reopening/recovering this DRM title
   await cancelSessionGraceExpiry(mediaKey, language);
 
-  // If the same tab navigated away from a previous DRM title, give the old title a 5-min grace period
+  // If the same tab navigated away from a previous DRM title, refresh its 10-day TTL & purge alarm
   if (prev && (prev.mediaKey !== mediaKey || prev.language !== (language || 'auto'))) {
     const stillUsedElsewhere = Object.values(map).some(
       (entry) => entry && entry.mediaKey === prev.mediaKey && entry.language === prev.language
@@ -1998,6 +2007,8 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   await chrome.storage.session.set(DEFAULT_SESSION);
   try {
     await purgeDrmRecordsFromIndexedDb();
+    const purgeRes = await purgeExpiredSessionCaches();
+    await syncDrmPurgeAlarm(purgeRes?.nextExpiresAt ?? null);
   } catch {
     // Ignore IndexedDB cleanup errors
   }
@@ -2051,7 +2062,8 @@ chrome.runtime.onConnect.addListener((port) => {
 if (chrome.alarms?.onAlarm) {
   chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm?.name === DRM_PURGE_ALARM_NAME) {
-      await purgeExpiredSessionCaches();
+      const purgeRes = await purgeExpiredSessionCaches();
+      await syncDrmPurgeAlarm(purgeRes?.nextExpiresAt ?? null);
       await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
     } else if (alarm?.name === SERVER_IDLE_ALARM_NAME) {
       await handleServerIdleAlarm();
@@ -2062,7 +2074,8 @@ if (chrome.alarms?.onAlarm) {
 chrome.runtime.onStartup.addListener(async () => {
   try {
     await purgeDrmRecordsFromIndexedDb();
-    await purgeExpiredSessionCaches();
+    const purgeRes = await purgeExpiredSessionCaches();
+    await syncDrmPurgeAlarm(purgeRes?.nextExpiresAt ?? null);
     await syncDynamicMseContentScript();
   } catch {
     // Ignore cleanup errors

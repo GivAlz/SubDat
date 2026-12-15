@@ -480,15 +480,15 @@
     "description": "Empty Transcript tab"
   },
   "popup_drm_cues_active_one": {
-    "message": "$1 buffered subtitle cue active for playback. Transcript view and export are disabled on DRM-protected sites (encrypted in RAM; cleared 5 min after tab close).",
+    "message": "$1 buffered subtitle cue active for playback. Transcript view and export are disabled on DRM-protected sites (stored encrypted locally; auto-cleared after 10 days).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_cues_active_other": {
-    "message": "$1 buffered subtitle cues active for playback. Transcript view and export are disabled on DRM-protected sites (encrypted in RAM; cleared 5 min after tab close).",
+    "message": "$1 buffered subtitle cues active for playback. Transcript view and export are disabled on DRM-protected sites (stored encrypted locally; auto-cleared after 10 days).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_transcript_disabled": {
-    "message": "Transcript view and export are disabled on DRM-protected sites. Subtitles are buffered encrypted in RAM and cleared 5 min after closing the tab.",
+    "message": "Transcript view and export are disabled on DRM-protected sites. Subtitles are stored encrypted locally for up to 10 days unless cleared manually.",
     "description": "Transcript tab on copy-protected sites"
   },
   "popup_subtitles_heading": {

@@ -480,15 +480,15 @@
     "description": "Empty Transcript tab"
   },
   "popup_drm_cues_active_one": {
-    "message": "$1 sottotitolo in buffer attivo per la riproduzione. Visualizzazione ed esportazione della trascrizione sono disattivate sui siti protetti da DRM (cifrato nella RAM; cancellato 5 min dopo la chiusura della scheda).",
+    "message": "$1 sottotitolo in buffer attivo per la riproduzione. Visualizzazione ed esportazione della trascrizione sono disattivate sui siti protetti da DRM (salvato cifrato localmente; cancellato automaticamente dopo 10 giorni).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_cues_active_other": {
-    "message": "$1 sottotitoli in buffer attivi per la riproduzione. Visualizzazione ed esportazione della trascrizione sono disattivate sui siti protetti da DRM (cifrati nella RAM; cancellati 5 min dopo la chiusura della scheda).",
+    "message": "$1 sottotitoli in buffer attivi per la riproduzione. Visualizzazione ed esportazione della trascrizione sono disattivate sui siti protetti da DRM (salvati cifrati localmente; cancellati automaticamente dopo 10 giorni).",
     "description": "Transcript tab on copy-protected sites. $1 = number of subtitle cues"
   },
   "popup_drm_transcript_disabled": {
-    "message": "Visualizzazione ed esportazione della trascrizione sono disattivate sui siti protetti da DRM. I sottotitoli sono in buffer cifrato nella RAM e vengono cancellati 5 min dopo la chiusura della scheda.",
+    "message": "Visualizzazione ed esportazione della trascrizione sono disattivate sui siti protetti da DRM. I sottotitoli sono salvati cifrati localmente fino a 10 giorni, salvo rimozione manuale.",
     "description": "Transcript tab on copy-protected sites"
   },
   "popup_subtitles_heading": {
