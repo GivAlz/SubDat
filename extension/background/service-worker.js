@@ -43,6 +43,8 @@ const SERVER_IDLE_MINUTES = 5;
 const DRM_TAB_MAP_KEY = 'subdatDrmTabMap';
 const DRM_WINDOW_REFRESH_DELTA_SEC = 6;
 const DYNAMIC_MSE_SCRIPT_ID = 'subdat-dynamic-mse-hook';
+const PAGE_DBLCLICK_SCRIPT_ID = 'subdat-page-dblclick';
+const ALL_SITES = ['https://*/*', 'http://*/*']; // optional grant behind Option + double-click lookups
 const DYNAMIC_FRAME_RENDERER_ID = 'subdat-frame-renderer';
 const FULLSCREEN_FRAMES_KEY = 'subdatFullscreenFrames'; // { [tabId]: frameId } of a fullscreen frame renderer
 
@@ -72,6 +74,7 @@ const DEFAULT_SETTINGS = {
   fullscreenFontSize: null,
   fullscreenCaptionWidth: null,
   wordLookupEnabled: true,
+  pageDblclickLookup: false, // Option/Alt + double-click on any web page (popup asks for access to all websites)
   wordAiEnabled: true, // meaning pick, "Explain with AI", popup "Add AI notes"
   wordAiEngine: 'builtin', // 'builtin' (Chrome's Prompt API) | 'local' | 'gemini' (llm.js; the Gemini key is storage geminiKey)
   wordAiLocalApi: 'ollama', // 'ollama' | 'openai' (OpenAI-compatible: llama.cpp, LM Studio...)
@@ -560,6 +563,7 @@ function resolveIsDrm(session, { mediaKey = null, url = '', hasDrm = false } = {
 
 function isStaticOrExcludedMseOrigin(originPattern) {
   if (typeof originPattern !== 'string' || !/^https?:\/\//i.test(originPattern)) return true;
+  if (ALL_SITES.includes(originPattern)) return true; // the page lookup's grant: the buffer stays per site
   if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(originPattern)) return true;
   // Already statically registered in manifest.json
   if (/^https?:\/\/(?:\*\.|www\.)?(?:youtube\.com|youtu\.be)\//i.test(originPattern)) return true;
@@ -573,7 +577,11 @@ async function syncDynamicMseContentScript() {
   if (!chrome.permissions?.getAll || !chrome.scripting?.registerContentScripts) return;
   try {
     const perms = await chrome.permissions.getAll();
-    const origins = Array.isArray(perms?.origins) ? perms.origins : [];
+    // Sites enabled one by one; under the all-sites grant Chrome doesn't list them, the popup records them.
+    const { bufferSites = [] } = await chrome.storage.local.get('bufferSites');
+    const recorded = [];
+    for (const p of bufferSites) if (await chrome.permissions.contains({ origins: [p] }).catch(() => false)) recorded.push(p);
+    const origins = [...(Array.isArray(perms?.origins) ? perms.origins : []), ...recorded];
     const matches = Array.from(
       new Set(origins.filter((pattern) => !isStaticOrExcludedMseOrigin(pattern)))
     );
@@ -617,6 +625,26 @@ async function syncDynamicMseContentScript() {
     if (toRegister.length > 0) await chrome.scripting.registerContentScripts(toRegister);
   } catch {
     // Ignore registration errors if permissions are restricted or changing
+  }
+}
+
+// The Option + double-click listener on every site, while the setting is on and all sites are granted.
+// Turned on: also added to the pages already open (registered scripts only reach pages loaded later).
+async function syncPageDblclickScript() {
+  try {
+    const { pageDblclickLookup } = await getSettings();
+    const on = pageDblclickLookup === true && (await chrome.permissions.contains({ origins: ALL_SITES }));
+    const registered = (await chrome.scripting.getRegisteredContentScripts({ ids: [PAGE_DBLCLICK_SCRIPT_ID] })).length > 0;
+    if (on === registered) return;
+    if (!on) return chrome.scripting.unregisterContentScripts({ ids: [PAGE_DBLCLICK_SCRIPT_ID] });
+    await chrome.scripting.registerContentScripts([{
+      id: PAGE_DBLCLICK_SCRIPT_ID, js: ['content/page-dblclick.js'], matches: ALL_SITES, allFrames: true, runAt: 'document_idle', persistAcrossSessions: true
+    }]);
+    for (const tab of await chrome.tabs.query({ url: ALL_SITES })) {
+      chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['content/page-dblclick.js'] }).catch(() => {});
+    }
+  } catch {
+    // Ignore registration errors if permissions are changing
   }
 }
 
@@ -1974,6 +2002,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     // Ignore IndexedDB cleanup errors
   }
   await syncDynamicMseContentScript();
+  await syncPageDblclickScript();
   await updateBadge('idle', 'disconnected');
   chrome.contextMenus.create({ id: 'look-up-word', title: i18n.t('menu_look_up'), contexts: ['selection'] }, () => void chrome.runtime.lastError);
 });
@@ -2000,12 +2029,14 @@ chrome.commands.onCommand.addListener((command, tab) => {
 if (chrome.permissions?.onAdded) {
   chrome.permissions.onAdded.addListener(async () => {
     await syncDynamicMseContentScript();
+    await syncPageDblclickScript();
   });
 }
 
 if (chrome.permissions?.onRemoved) {
   chrome.permissions.onRemoved.addListener(async () => {
     await syncDynamicMseContentScript();
+    await syncPageDblclickScript();
   });
 }
 
@@ -2132,6 +2163,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const result = await startMseLookahead(message);
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
           sendResponse(result);
+          break;
+        }
+
+        case 'PAGE_LOOKUP_REQUEST': {
+          // Option + double-click (page-dblclick.js); a page still running it after the setting went off is ignored.
+          if ((await getSettings()).pageDblclickLookup === true) await lookUpSelection(sender.tab?.id, sender.frameId || 0);
+          sendResponse({ ok: true });
           break;
         }
 
@@ -2536,6 +2574,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             (current.language || 'auto').toLowerCase() !==
             (updated.language || 'auto').toLowerCase();
           await chrome.storage.local.set({ settings: updated });
+          if ('pageDblclickLookup' in (message.settings || {})) await syncPageDblclickScript();
 
           const session = await getSession();
           if (session.captureState === 'capturing') {

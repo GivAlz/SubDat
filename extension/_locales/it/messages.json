@@ -2144,5 +2144,11 @@
   },
   "words_n_pages_other": {
     "message": "$1 pagine"
+  },
+  "popup_page_dblclick_toggle": {
+    "message": "$1 + doppio clic su una parola di qualsiasi pagina web per cercarla"
+  },
+  "popup_page_dblclick_hint": {
+    "message": "Chrome chiede l’accesso a tutti i siti web, solo per questo. Disattivandolo l’accesso viene revocato; il buffer resta per sito."
   }
 }
