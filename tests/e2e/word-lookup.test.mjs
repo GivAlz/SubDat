@@ -177,7 +177,9 @@ test('double-click a caption word: lookup, save, close, Words page, exports', { 
     assert.equal(Object.values(await worker.evaluate(async () => (await chrome.storage.local.get('savedFilms')).savedFilms))[0].reviewed, true);
     await clickNav(words, 'All words');
     await waitFor(async () => (await contentText(words)).includes('parlare'), 'word listed');
-    await (await waitFor(() => words.$('.shots .shot img'), 'word frame picker')).click();
+    await waitFor(() => words.$('.word-thumb .thumb-hint'), 'word thumb bound'); // onclick is set once the frames load
+    await words.click('.word-thumb');
+    await (await waitFor(() => words.$('#img-popover .pop-shot'), 'word frame picker')).click();
     await waitFor(async () => (await storedWords(worker))[0].contexts[0].frame === 0, 'frame picked');
     const exportAs = async (format, ext) => {
       await words.$eval('#only-new', (c) => { c.checked = false; }); // the Markdown run must not skip the already-exported word
@@ -275,6 +277,7 @@ test('saved word, then Explain with AI: notes stored and shown on the Words page
     assert.equal(ai.explanation, 'mock explanation');
     const words = await openWordsPage(browser, popup);
     await clickNav(words, 'All words');
+    await (await waitFor(() => words.$('.word-link'), 'word in the list')).click(); // the explanation is shown in the study view
     await waitFor(async () => (await contentText(words)).includes('mock explanation'), 'explanation on the Words page', 5000);
   } finally {
     await browser.close();
