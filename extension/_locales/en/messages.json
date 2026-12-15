@@ -419,6 +419,14 @@
     "message": "Session Transcript",
     "description": "Heading of the Transcript tab"
   },
+  "popup_md_speaker": {
+    "message": "Speaker $1",
+    "description": "Speaker label in the downloaded Markdown transcript. $1 = speaker number (1, 2, …)"
+  },
+  "popup_md_speakers_toggle": {
+    "message": "Add speakers",
+    "description": "Checkbox under Download transcript: label speakers in the Markdown file"
+  },
   "popup_btn_copy": {
     "message": "Copy",
     "description": "Button: copy the transcript"

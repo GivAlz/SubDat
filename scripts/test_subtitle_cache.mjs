@@ -96,6 +96,21 @@ assert.equal(
   'preserves order when untimed and omits heading if title is empty'
 );
 assert.equal(
+  buildTranscriptMarkdown('Talk', [
+    { startSec: 0, speakerId: 3, text: 'Hello.' },
+    { startSec: 2, speakerId: 3, text: 'Welcome.' },
+    { startSec: 4, speakerId: 0, text: 'Thanks.' },
+    { startSec: 6, speakerId: 3, text: 'So,' }
+  ], (n) => `Sprecher ${n}`),
+  '# Talk\n\n**Sprecher 1:** Hello. Welcome.\n\n**Sprecher 2:** Thanks.\n\n**Sprecher 1:** So,\n',
+  'two speakers: one labelled paragraph per turn, numbered by first appearance'
+);
+assert.equal(
+  buildTranscriptMarkdown('', [{ startSec: 0, speakerId: 2, text: 'A.' }, { startSec: 1, speakerId: 2, text: 'B.' }]),
+  'A.\n\nB.\n',
+  'a single speaker gets no labels'
+);
+assert.equal(
   buildTranscriptFilename('Zapping: Puntata del 14/12/2026!'),
   'Zapping-Puntata-del-14-12-2026.md',
   'builds safe markdown filename from title'

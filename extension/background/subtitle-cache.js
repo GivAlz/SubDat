@@ -1032,12 +1032,15 @@ export async function clearCaches(mediaKey = null) {
   }
 }
 
-export function buildTranscriptMarkdown(title, items) {
+// With more than one speaker, consecutive cues of a speaker become one paragraph
+// starting "**Speaker N:**" (N in order of first appearance).
+export function buildTranscriptMarkdown(title, items, speakerLabel = (n) => `Speaker ${n}`) {
   if (!Array.isArray(items) || items.length === 0) return '';
   const ordered = items
     .map((item, idx) => ({
       idx,
       text: typeof item === 'string' ? item.trim() : String(item?.text || '').trim(),
+      speakerId: Number.isInteger(item?.speakerId) ? item.speakerId : 0,
       startSec: Number.isFinite(item?.startSec)
         ? item.startSec
         : (Number.isFinite(item?.startTime) ? item.startTime : null)
@@ -1051,7 +1054,21 @@ export function buildTranscriptMarkdown(title, items) {
   }
 
   const heading = String(title || '').replace(/\s+/g, ' ').trim();
-  const body = ordered.map((entry) => entry.text).join('\n\n');
+  const speakers = [...new Set(ordered.map((entry) => entry.speakerId))];
+  let body;
+  if (speakers.length > 1) {
+    const turns = [];
+    for (const entry of ordered) {
+      const last = turns.at(-1);
+      if (last?.speakerId === entry.speakerId) last.texts.push(entry.text);
+      else turns.push({ speakerId: entry.speakerId, texts: [entry.text] });
+    }
+    body = turns
+      .map((t) => `**${speakerLabel(speakers.indexOf(t.speakerId) + 1)}:** ${t.texts.join(' ')}`)
+      .join('\n\n');
+  } else {
+    body = ordered.map((entry) => entry.text).join('\n\n');
+  }
   return heading ? `# ${heading}\n\n${body}\n` : `${body}\n`;
 }
 

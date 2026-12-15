@@ -63,6 +63,7 @@ const DEFAULT_SETTINGS = {
   maxWindowSec: 22,
   silenceThreshold: 0.008,
   scriptFilter: true,
+  mdSpeakers: true, // "Download transcript": label speakers (off when music splits one voice into many)
   fontSize: 22,
   maxLines: 2,
   maxCharsPerLine: 42,
