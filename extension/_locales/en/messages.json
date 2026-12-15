@@ -2166,5 +2166,13 @@
   "words_n_pages_other": {
     "message": "$1 pages",
     "description": "Words page (saved words, opened from the popup's Words bar): count of pages of a website; $1 = number (plural)"
+  },
+  "popup_page_dblclick_toggle": {
+    "message": "$1 + double-click a word on any web page to look it up",
+    "description": "Checkbox; $1 = the modifier key name, Option (Mac) or Alt"
+  },
+  "popup_page_dblclick_hint": {
+    "message": "Chrome asks for access to all websites, only for this. Turning it off gives that access back; Buffer stays per site.",
+    "description": "Hint under the Option + double-click checkbox"
   }
 }

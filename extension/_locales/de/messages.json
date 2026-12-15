@@ -2144,5 +2144,11 @@
   },
   "words_n_pages_other": {
     "message": "$1 Seiten"
+  },
+  "popup_page_dblclick_toggle": {
+    "message": "$1 + Doppelklick auf ein Wort einer beliebigen Webseite schlägt es nach"
+  },
+  "popup_page_dblclick_hint": {
+    "message": "Chrome fragt nach Zugriff auf alle Websites, nur dafür. Ausschalten gibt diesen Zugriff zurück; Puffern bleibt pro Website."
   }
 }

@@ -2144,5 +2144,11 @@
   },
   "words_n_pages_other": {
     "message": "$1 pages"
+  },
+  "popup_page_dblclick_toggle": {
+    "message": "$1 + double-clic sur un mot de n’importe quelle page web pour le rechercher"
+  },
+  "popup_page_dblclick_hint": {
+    "message": "Chrome demande l’accès à tous les sites web, uniquement pour cela. Le désactiver retire cet accès ; la mise en mémoire tampon reste par site."
   }
 }

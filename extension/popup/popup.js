@@ -69,6 +69,7 @@ const els = {
   mdSpeakersField: document.getElementById('md-speakers-field'),
   mdSpeakersToggle: document.getElementById('md-speakers-toggle'),
   wordLookupToggle: document.getElementById('word-lookup-toggle'),
+  pageDblclickToggle: document.getElementById('page-dblclick-toggle'),
   wordAiToggle: document.getElementById('word-ai-toggle'),
   wordAiWarmUpToggle: document.getElementById('word-ai-warmup-toggle'),
   wordAiBackgroundToggle: document.getElementById('word-ai-background-toggle'),
@@ -531,6 +532,25 @@ function isInternalPageUrl(urlString) {
   return typeof urlString === 'string' && /^(chrome|chrome-extension|edge|about):/i.test(urlString);
 }
 
+// The optional grant behind Option + double-click lookups. It doesn't turn the buffer on everywhere:
+// while it is held, only sites enabled one by one count (Chrome doesn't list those granted under it,
+// so handleEnableSiteBuffer records them in bufferSites).
+const ALL_SITES = ['https://*/*', 'http://*/*'];
+const hostOf = (pattern) => pattern.split('://')[1]?.split('/')[0].split(':')[0] || '';
+const covers = (pattern, origin) => {
+  const [ps, os] = [pattern.split('://')[0], origin.split('://')[0]];
+  const [ph, oh] = [hostOf(pattern), hostOf(origin)];
+  return (ps === '*' || ps === os) && (ph === oh || (ph.startsWith('*.') && (oh === ph.slice(2) || oh.endsWith(ph.slice(1)))));
+};
+async function bufferEnabledFor(origins) {
+  if (!(await chrome.permissions.contains({ origins }).catch(() => false))) return false;
+  const granted = (await chrome.permissions.getAll()).origins || [];
+  if (!ALL_SITES.some((p) => granted.includes(p))) return true;
+  const { bufferSites = [] } = await chrome.storage.local.get('bufferSites');
+  const narrow = [...granted.filter((p) => !ALL_SITES.includes(p)), ...bufferSites];
+  return origins.every((o) => narrow.some((p) => covers(p, o)));
+}
+
 function getOriginPattern(urlString) {
   if (!urlString || isInternalPageUrl(urlString)) return null;
   try {
@@ -717,7 +737,7 @@ async function probeActiveTabCache() {
     let topPermission = false;
     if (originPattern) {
       try {
-        topPermission = await chrome.permissions.contains({ origins: [originPattern] });
+        topPermission = await bufferEnabledFor([originPattern]);
       } catch {
         topPermission = false;
       }
@@ -730,7 +750,7 @@ async function probeActiveTabCache() {
     if (topPermission && !isYoutubeUrl(tab.url) && !isDrmUrl(tab.url)) {
       playerFrameOrigins = await findPlayerFrameOrigins(tab.id);
       if (playerFrameOrigins.length > 0) {
-        hasHostPermission = await chrome.permissions.contains({ origins: playerFrameOrigins }).catch(() => false);
+        hasHostPermission = await bufferEnabledFor(playerFrameOrigins).catch(() => false);
       }
     }
 
@@ -1486,6 +1506,8 @@ function applySettingsToForm(settings) {
     const key = cmds?.find((c) => c.name === 'look-up-word')?.shortcut;
     document.getElementById('page-lookup-hint').textContent = i18n.t('popup_page_lookup_hint', key || i18n.t('popup_page_lookup_no_key'));
   });
+  document.getElementById('page-dblclick-label').textContent = i18n.t('popup_page_dblclick_toggle', /Mac/.test(navigator.platform) ? 'Option' : 'Alt');
+  els.pageDblclickToggle.checked = settings.pageDblclickLookup === true;
   els.wordAiToggle.checked = settings.wordAiEnabled !== false;
   els.wordAiWarmUpToggle.checked = settings.wordAiWarmUp === true;
   els.wordAiWarmUpToggle.disabled = !els.wordAiToggle.checked;
@@ -1794,6 +1816,8 @@ async function handleEnableSiteBuffer() {
         return;
       }
       currentState.probedTab.hasHostPermission = true;
+      const { bufferSites = [] } = await chrome.storage.local.get('bufferSites');
+      await chrome.storage.local.set({ bufferSites: [...new Set([...bufferSites, ...origins])] });
       await chrome.runtime.sendMessage({ type: 'SYNC_MSE_CONTENT_SCRIPTS' });
       justGranted = true; // the buffer hook only attaches on page load: reload now
     } catch (err) {
@@ -2416,6 +2440,16 @@ function wireEvents() {
 
   els.wordLookupToggle.addEventListener('change', () => {
     saveSetting({ wordLookupEnabled: els.wordLookupToggle.checked });
+  });
+  // Needs access to all websites: asked when turned on, given back when turned off (per-site grants stay).
+  els.pageDblclickToggle.addEventListener('change', async () => {
+    const on = els.pageDblclickToggle.checked;
+    if (on && !(await chrome.permissions.request({ origins: ALL_SITES }).catch(() => false))) {
+      els.pageDblclickToggle.checked = false;
+      return;
+    }
+    await saveSetting({ pageDblclickLookup: on });
+    if (!on) await chrome.permissions.remove({ origins: ALL_SITES }).catch(() => false);
   });
   els.wordAiToggle.addEventListener('change', async () => {
     els.wordAiWarmUpToggle.disabled = !els.wordAiToggle.checked;

@@ -2258,13 +2258,14 @@
   }
 
 
-  // The selected word (or short phrase) of the page and the sentence it is in, from the text of the
-  // block around it; null without a selection. Long "sentences" (no punctuation) are cut around the word.
+  // The selected word (or short phrase) of the page, or the word at a collapsed selection (a caret),
+  // and the sentence it is in, from the text of the block around it; null without a selection.
+  // Long "sentences" (no punctuation) are cut around the word.
   const SENTENCE_MAX = 300;
   function selectionLookup() {
     const sel = window.getSelection();
-    const picked = sel?.toString().replace(/\s+/g, ' ').trim() || '';
-    if (!sel?.rangeCount || !picked || picked.length > 60) return null;
+    let picked = sel?.toString().replace(/\s+/g, ' ').trim() || '';
+    if (!sel?.rangeCount || (!picked && !sel.isCollapsed) || picked.length > 60) return null;
     const range = sel.getRangeAt(0);
     let block = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentElement : range.startContainer;
     while (block?.parentElement && block !== document.body && getComputedStyle(block).display.startsWith('inline')) block = block.parentElement;
@@ -2275,6 +2276,8 @@
     const text = block.textContent;
     let offset = before.toString().length;
     while (offset < text.length && /\s/.test(text[offset])) offset++; // a double-click may take the space before
+    if (!picked) picked = pickWord(text, offset)?.word || '';
+    if (!picked) return null;
     // "l'amour" selected whole: the lookup wants "amour" (pickWord's elision rule, on its last letter).
     const word = picked.includes(' ') ? picked : pickWord(picked, picked.length - 1)?.word || picked;
     const sentence = (pickWord(text, offset)?.sentence || picked).replace(/\s+/g, ' ');
