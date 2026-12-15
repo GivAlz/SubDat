@@ -1,79 +1,116 @@
-# SubDat — Real-Time Local Subtitles
+# SubDat: subtitles for anything in your browser
 
-SubDat is a Chrome extension that puts live subtitles on anything playing in a browser tab: Netflix, Disney+, Prime Video, YouTube, Twitch, Meet, podcasts, any HTML5 `<video>`. Speech recognition (**Cohere Transcribe 2.0**) and speaker detection (**Pyannote Segmentation 3.0 + WeSpeaker ResNet34-LM**) run entirely on your computer: no account, no cloud API key, and no audio ever leaves your machine.
+**Subtitles for any video or audio in a browser tab, made on your own computer. Free, local, and built for language learners and for people who have trouble hearing.**
 
-**Part 1 — [For users](#part-1--for-users)** · **Part 2 — [Technical details](#part-2--technical-details)** · [Author & license](#author--license)
+Watch a film in a language you're learning, a stream with no captions, a lecture with a thick accent. Transcribe podcasts and radio programs.
 
----
+SubDat listens to the tab and puts subtitles over the video. Then you can double-click any word to see what it means.
 
-# Part 1 — For users
+It works on Netflix, Disney+, Prime Video, YouTube, Twitch, free streaming sites like Tubi, the on-demand and live players of national TV channels (ARD Mediathek, Mediaset and similar), podcast and radio sites, and most other sites that play video or audio in the browser.
 
-## Features
+## Why SubDat
 
-- Subtitles for any tab with audio, drawn over the video (fullscreen included).
-- Runs locally, in the browser or with a fast native engine on your computer.
-- **Buffer Transcribe:** on most non-DRM sites (YouTube and others) SubDat transcribes the audio the player has already downloaded ahead, so subtitles are ready before you hear the words, in longer and cleaner chunks.
-- **Delayed live:** on a live stream, go back a few minutes in the player and Buffer Transcribe keeps up with the broadcast.
-- **Speaker colors** and `- ` dialogue dashes when people talk in turns (native engine).
-- **Cached replay:** a video you already transcribed replays its subtitles instantly, with no transcription running.
-- **`.srt` / `.txt` export** and `.srt` import (non-DRM sites).
-- Movable, resizable subtitle box; font size, lines and background opacity are adjustable.
-- 14 languages plus automatic language detection.
-- On DRM sites, subtitles are never written to disk and cannot be exported.
+- **Free.** No account, no subscription, no API key needed.
+- **Local.** Speech recognition runs on your machine. Your audio never leaves it.
+- **Works where captions don't.** Live streams, old uploads, regional TV, anything that has sound.
+- **Literal transcription.** Most subtitles are not word for word, even when the audio isn't a dub, which frustrates serious learners. SubDat transcribes everything that is said. Like any AI model it can make mistakes, but accuracy is high.
+- **A dictionary on every word.** Double-click a word in the subtitles to get its meaning, base form and grammar. Save it and export your list to Anki or Markdown.
+- **Optional AI help.** Connect a local model (Ollama, LM Studio, llama.cpp) or a Gemini API key (free for basic usage) and words also get explanations that fit the sentence you heard. Skip it and everything else still works. Chrome's built-in model works with no setup, but it is weaker.
+- **Subtitles ahead of the audio.** When possible, SubDat transcribes what the player has already buffered, so the text appears before the words are spoken. Otherwise, Live Transcribe is fast.
+- **Built for vocabulary.** Build Anki decks or Markdown notes from the words and example sentences of the series you watch.
+- **Lookup anywhere.** Option (Alt) + double-click a word on any web page, or right-click a selection, to look it up.
+
+## Who it's for
+
+**Language learners.** Read and hear at the same time, in the original language, on the shows you actually want to watch. Look up a word without pausing for a search tab, and build a vocabulary list from what you watch.
+
+**Anyone who struggles to hear.** Get readable subtitles on videos that have none or bad auto-captions. You choose the size, position and background of the text.
+
+## What you get
+
+- Subtitles on any tab with audio, also in fullscreen. Move and resize the box, change the font size, line count and background.
+- 14 languages plus automatic detection.
+- Speaker colors, and `- ` dashes when people talk in turns (native engine).
+- Cached replay: a video you already transcribed shows its subtitles instantly, with no transcription running.
+- Delayed live: on a live stream, go back a few minutes and subtitles keep up with the broadcast.
+- Export to `.srt` or `.txt`, import your own `.srt` (not on DRM sites, where subtitles are never written to disk).
+
+## Requirements
+
+Everything runs on your own computer, so it needs a reasonably capable one. These are rough estimates, not measured limits:
+
+- **Minimum:** 8 GB of RAM and a recent computer with a GPU (an Apple Silicon Mac, or a PC with a dedicated or modern integrated GPU). The Nano model alone needs about 1 GB on disk.
+- **Larger 2B model (optional):** 16 GB of RAM or more, and about 4.3 GB of disk.
+- **Without a usable GPU** the browser engine falls back to the CPU, which is much slower. Subtitles may lag behind the audio. The Stats tab tells you when your machine can't keep up.
 
 ## Two engines
 
-- **Browser engine (no install):** the Cohere Transcribe 2.0 Nano model runs inside the extension on your GPU (WebGPU; much slower CPU fallback). It downloads once (~376 MB, ~547 MB on GPUs without `shader-f16`) and is cached by the browser. Slower than native, no speaker colors yet.
-- **Native engine (fast, one-time install):** a small local server on your computer. Much faster, adds speaker colors and the larger 2B model (optional). The extension starts and stops it by itself.
+- **Browser engine (no install).** The Cohere Transcribe 2.0 Nano model runs inside the extension, on your GPU through WebGPU. It downloads once (about 376 MB, 547 MB on GPUs without `shader-f16`). Slower than native, and no speaker colors yet.
+- **Native engine (faster, one-time install).** A small local server. Much faster, adds speaker colors and an optional larger 2B model. The extension starts and stops it for you.
 
-The **Engine** setting picks `Auto` (native when it is running, otherwise the browser model), `Native` or `Browser`.
+The **Engine** setting is `Auto` (native if it's running, otherwise the browser model), `Native` or `Browser`.
 
 ## Install
 
-1. Open `chrome://extensions` (or the Chromium / Brave / Edge equivalent), enable **Developer mode** (top right), click **Load unpacked** and select the `extension/` folder of this repository.
-2. A **welcome page** opens: download the browser model, or follow the steps for the native engine. Reopen it any time from the popup (**Settings → Setup / engines**).
-3. Optional, for the native engine: run once
+1. Open `chrome://extensions` (or the Brave / Edge / Chromium equivalent), turn on **Developer mode**, click **Load unpacked** and pick the `extension/` folder of this repository.
+2. A welcome page opens. Download the browser model there, or follow the steps for the native engine. You can reopen it from the popup (**Settings → Setup / engines**).
+3. Optional, for the native engine:
 
    ```bash
    chmod +x setup.sh start-server.sh
    ./setup.sh
    ```
 
-   Requirements: macOS 26+ with Xcode 26+ on Apple Silicon, or Linux / WSL2 with a C toolchain (CUDA or ROCm optional for GPU), plus `git`, `python3` and a Chromium-based browser (Chrome, Chromium, Brave, Edge). This builds the server, downloads the Nano model and the speaker models (~31 MB), and registers the server with your browsers so the extension can start it. Useful flags:
-   - `--with-2b` — also download the ~4.3 GB Cohere Transcribe 2.0 2B model (`models/cohere-transcribe-2.0`) for the **Balanced** and **Max Live** qualities
-   - `--skip-model` — build only, skip the model downloads
-   - `--backend cuda` / `rocm` / `blas` / `metal` — force a `cohere-asr.c` backend (non-macOS)
-   - `--model 2b` — use the 2B model as the primary model for `cohere-asr.c`
+   You need macOS 26+ with Xcode 26+ on Apple Silicon, or Linux / WSL2 with a C toolchain (CUDA or ROCm optional), plus `git`, `python3` and a Chromium-based browser. The script builds the server, downloads the Nano model and the speaker models (~31 MB) and registers the server with your browsers. Flags:
+   - `--with-2b`: also download the ~4.3 GB Cohere Transcribe 2.0 2B model (`models/cohere-transcribe-2.0`) for the **Balanced** and **Max Live** qualities
+   - `--skip-model`: build only, skip the model downloads
+   - `--backend cuda|rocm|blas|metal`: force a `cohere-asr.c` backend (non-macOS)
+   - `--model 2b`: use the 2B model as the primary model for `cohere-asr.c`
 
-## How to use
+## Using it
 
-1. Open a tab with a video and click the **SubDat** toolbar icon.
-2. With the native engine, the server **starts by itself** when the popup opens (the status pill shows *Starting server...* for a few seconds, then turns green). It stops 5 minutes after subtitles stop, or when the browser quits. No terminal needed.
-3. Pick the language and click the big button on the **Transcribe** tab:
-   - **Buffer Transcribe** (offered on non-DRM sites while the video plays): transcribes ahead of the playhead from the player's own buffer. Best quality, no lag. While it runs, the Transcribe tab shows only the Stop button, a *Transcribed* bar (percentage of the video done, *Done* at the end; the transcribed time on a live stream of unknown length; *N min behind live* in delayed live) and the title of what is playing. Buffer Transcribe (2nd tab) on DRM sites shows the same.
-   - **Live Transcribe**: transcribes the tab audio as you hear it, with a short delay. Used on DRM sites, at the live edge of a live stream, and anywhere Buffer is not available.
-4. Hover the subtitles to show their toolbar: drag to move, **A- / A+** for font size, drag the left/right edge for longer lines, the top/bottom edge for more lines (2–5, the same setting as the **Caption lines** slider in Settings), a corner for both. A bigger box shows longer lines and more of each subtitle (finished live lines leave the screen ~4 s after they land); double-click an edge to reset it. Windowed and fullscreen widths and font sizes are remembered separately; the line count is shared.
+1. Open a tab with a video and click the **SubDat** toolbar icon. With the native engine the server starts by itself (the status pill goes green after a few seconds) and stops 5 minutes after the subtitles stop.
+2. Pick the language and press the big button on the **Transcribe** tab:
+   - **Buffer Transcribe** is offered on non-DRM sites. It transcribes ahead of the playhead from the player's own buffer: best quality, no lag. The tab shows a progress bar and the title of what's playing.
+   - **Live Transcribe** transcribes the tab audio as you hear it, with a short delay. It's used on DRM sites, at the live edge of a stream, and wherever Buffer isn't available.
+3. Hover the subtitles for their toolbar. Drag to move, **A- / A+** for font size, drag an edge for longer lines or more lines (2 to 5), double-click an edge to reset.
+4. Double-click a word to look it up. Press Save to keep it. Your saved words live on the **Words** page, opened from the bar at the bottom of the popup.
 
-**Live streams.** At the live edge only Live Transcribe is offered (the popup suggests going back 5–10 min). Go back 5–10 minutes in the player (60 s or more, if the site allows rewinding) and the popup switches to **Buffer Transcribe** in *delayed live*: it shows *N min behind live* and keeps transcribing as the stream goes on. If you return to the live edge it keeps running, but subtitles may lag there; Live Transcribe keeps up better.
+### Words, dictionary and AI
 
-**DRM sites (Netflix, Disney+, Prime Video).** Live Transcribe works there. On DRM sites other than Netflix, **Buffer Transcribe (2nd tab)** gives cleaner subtitles: SubDat plays the video muted and fast in your current tab and opens a second tab where you watch with subtitles, after a ~3.5–5 s warm-up. The button is on by default; hide it under **Settings → Extra buttons**. If you change the player's audio language afterwards, click **Re-sync lead tab (language)**.
+Word lookups use the Wiktionary data published by [kaikki.org](https://kaikki.org/), so looking up a word sends that word (not your audio) to that site. The saved list shows each word with its context and a video frame, and you can export it as Anki (TSV) or Markdown.
 
-**Some embedded players** (for example a site that plays video from another domain) need one more permission: click **Enable Buffer for this site** in the popup.
+To add AI notes, open **Settings** and choose a provider:
 
-**Cached replay.** When a video already has subtitles for the selected language, **Play Cached Subtitles (Offline)** plays them from the cache, with no audio capture and no server (show the button under **Settings → Extra buttons**; when the server is off and the whole video is cached, it is the main button).
+- **Local server:** Ollama, or any OpenAI-compatible server such as llama.cpp or LM Studio. It can run on another computer in your network.
+- **Google Gemini:** cloud, with a free API key.
 
-**`.srt` files.** In the **Transcript** tab, **Save .srt** / **Save .txt** export the session; **Import .srt** loads an external file for the current video and language (multi-speaker `- ` lines supported). Disabled on DRM sites.
+With a local model, nothing leaves your computer except the dictionary lookups above.
+
+### Live streams
+
+At the live edge only Live Transcribe is offered. Go back 5 to 10 minutes in the player (60 s or more, if the site lets you rewind) and the popup switches to Buffer Transcribe in *delayed live*, showing *N min behind live*. If you return to the live edge it keeps running, but subtitles may lag there.
+
+### DRM sites (Netflix, Disney+, Prime Video)
+
+Live Transcribe works everywhere. On DRM sites other than Netflix, **Buffer Transcribe (2nd tab)** gives cleaner subtitles: SubDat plays the video muted and fast in your current tab and opens a second tab where you watch, after a 3.5 to 5 s warm-up. Netflix doesn't allow this, so use Live Transcribe there.
+
+Hide the button under **Settings → Extra buttons**. If you change the player's audio language afterwards, click **Re-sync lead tab (language)**.
+
+### Embedded players
+
+Some sites play video from another domain and need one more permission: click **Enable Buffer for this site** in the popup.
 
 ## Popup tabs
 
-- **Transcribe:** start/stop, language, transcript mode (**Clean**, drops fillers, or **Verbatim**), **Use heuristic to filter noise** (drops stray characters from other scripts and punctuation noise when a language other than auto is selected), progress and status.
-- **Transcript:** the session transcript with **Copy**, **Import .srt**, **Save .srt**, **Save .txt**, **Clear film cache** (this film's cached subtitles, every language), **Clear**. *Settings → Clear all cached subtitles* clears every film (click twice).
+- **Transcribe:** start and stop, language, transcript mode (**Clean** drops fillers, **Verbatim** keeps them), a filter for stray characters from other scripts, progress and status.
+- **Transcript:** the session text with Copy, Import .srt, Save .srt, Save .txt and cache clearing.
 - **Settings:**
-  - *Subtitle appearance:* caption lines (2 or 3), subtitle size, background opacity.
-  - *Model & timing:* **Engine** (Auto / Native / Browser, with the **Setup / engines** link); **Model quality**, switchable during a session: **Fast** (Nano everywhere), **Balanced** (Nano live, 2B for buffered and final text), **Max Live** (2B everywhere); the 2B qualities need `./setup.sh --with-2b` and fall back to Nano without it. **Live update cadence** (250 / 400 / 750 ms, Live mode only).
-  - *Local ASR Server:* server URL and a **Check** button.
-  - *Extra buttons on the Transcribe tab:* Lookahead / re-sync lead tab (DRM sites), Play cached subtitles.
-- **Stats:** speed of the running session (time per chunk, average speed as a multiple of real time, chunks under 2× and 1.25×) and the last 20 sessions. Red when transcription barely keeps up (under 1.25×), yellow under 2× or under 30% of this machine's usual speed for that model. Suggests the native engine when the browser one is too slow.
+  - *Subtitle appearance:* caption lines, size, background opacity.
+  - *Model & timing:* **Engine**, and **Model quality**, switchable mid-session: **Fast** (Nano everywhere), **Balanced** (Nano live, 2B for buffered and final text), **Max Live** (2B everywhere). The 2B qualities need `./setup.sh --with-2b` and fall back to Nano without it. **Live update cadence** is 250, 400 or 750 ms.
+  - *Local ASR Server:* URL and a **Check** button.
+  - *Extra buttons:* lead-tab re-sync (DRM sites), play cached subtitles.
+- **Stats:** speed of the running session and the last 20 sessions. It turns red when transcription barely keeps up and suggests the native engine if the browser one is too slow.
 
 ## Supported languages
 
@@ -92,7 +129,7 @@ The **Engine** setting picks `Auto` (native when it is running, otherwise the br
 
 ---
 
-# Part 2 — Technical details
+# Technical details
 
 ## Architecture
 
