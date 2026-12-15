@@ -66,6 +66,8 @@ const els = {
   opacityRange: document.getElementById('opacity-range'),
   opacityValue: document.getElementById('opacity-value'),
   scriptFilterToggle: document.getElementById('script-filter-toggle'),
+  mdSpeakersField: document.getElementById('md-speakers-field'),
+  mdSpeakersToggle: document.getElementById('md-speakers-toggle'),
   wordLookupToggle: document.getElementById('word-lookup-toggle'),
   wordAiToggle: document.getElementById('word-ai-toggle'),
   wordAiWarmUpToggle: document.getElementById('word-ai-warmup-toggle'),
@@ -1159,6 +1161,7 @@ function renderSession() {
   const hasTranscript = hasDownloadableTranscript();
   const canDownloadTranscript = !drmContext && isAudioOnly && hasTranscript;
   els.downloadTranscriptBtn.hidden = !canDownloadTranscript;
+  els.mdSpeakersField.hidden = !canDownloadTranscript;
   els.downloadTranscriptBtn.disabled = isBusy || !canDownloadTranscript;
 
   // Buffered modes show transcription progress in place of the tab-audio meter.
@@ -1476,6 +1479,7 @@ function applySettingsToForm(settings) {
   els.opacityRange.value = String(opacityPct);
   els.opacityValue.textContent = `${opacityPct}%`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;
+  els.mdSpeakersToggle.checked = settings.mdSpeakers !== false;
   els.wordLookupToggle.checked = settings.wordLookupEnabled !== false;
   els.wordAiToggle.checked = settings.wordAiEnabled !== false;
   els.wordAiWarmUpToggle.checked = settings.wordAiWarmUp === true;
@@ -2397,6 +2401,10 @@ function wireEvents() {
     saveSetting({ overlayOpacity: pct / 100 });
   });
 
+  els.mdSpeakersToggle.addEventListener('change', () => {
+    saveSetting({ mdSpeakers: els.mdSpeakersToggle.checked });
+  });
+
   els.scriptFilterToggle.addEventListener('change', () => {
     saveSetting({ scriptFilter: els.scriptFilterToggle.checked });
   });
@@ -2521,7 +2529,11 @@ function wireEvents() {
     }
 
     const title = shortTitle(rawTitle) || i18n.t('popup_transcript_heading');
-    const md = buildTranscriptMarkdown(title, items);
+    const md = buildTranscriptMarkdown(
+      title,
+      currentState.settings?.mdSpeakers === false ? items.map((item) => ({ ...item, speakerId: 0 })) : items,
+      (n) => i18n.t('popup_md_speaker', n)
+    );
     if (!md) return;
 
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
