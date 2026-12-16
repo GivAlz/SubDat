@@ -63,7 +63,12 @@
 #define SUBDAT_MAX_EMB_DIM              512
 #define SUBDAT_FALLBACK_DIM             SUBDAT_NUM_MEL_BINS
 #define SUBDAT_DEFAULT_MAX_SPK          16
-#define SUBDAT_MAX_SPEAKERS_CAP         32
+#define SUBDAT_SPK_GROWTH_PER_30M       15
+#define SUBDAT_SPK_GROWTH_INTERVAL_SEC  1800.0
+#define SUBDAT_MAX_SPEAKERS_CAP         60
+#define SUBDAT_PROBATION_CLEAN_SEC      3.0f
+#define SUBDAT_MATURE_CLEAN_SEC         10.0f
+#define SUBDAT_MATURE_EMA_EXTRA_MARGIN  0.06f
 #define SUBDAT_MAX_EXEMPLARS            4
 #define SUBDAT_DEFAULT_SIM_RESNET       0.38f
 #define SUBDAT_DEFAULT_SIM_CAMPP        0.42f
@@ -93,11 +98,12 @@ typedef struct subdat_speaker_cluster {
 } subdat_speaker_cluster;
 
 typedef struct subdat_cluster_state {
-    int                    max_speakers;
+    int                    max_speakers; /* 0 = time-scaled (16 + 15 per 30m, cap 60); >0 = fixed cap */
     float                  sim_threshold;
     int                    emb_dim;
     int                    last_speaker_id;
     uint64_t               seq_counter;
+    double                 elapsed_audio_sec;
     subdat_speaker_cluster clusters[SUBDAT_MAX_SPEAKERS_CAP];
 } subdat_cluster_state;
 
@@ -1492,9 +1498,25 @@ static int compute_embedding_with_mask(subdat_diarizer *d,
  * Speaker Clustering State (Multi-Exemplar, Relaxation, LRU, Online Merge)
  * ============================================================================ */
 
+static int cluster_effective_max_speakers(const subdat_cluster_state *st) {
+    int cap;
+    if (st->max_speakers > 0) {
+        cap = st->max_speakers;
+    } else {
+        int extra_half_hours = st->elapsed_audio_sec > 0.0
+                                   ? (int)(st->elapsed_audio_sec / SUBDAT_SPK_GROWTH_INTERVAL_SEC)
+                                   : 0;
+        cap = SUBDAT_DEFAULT_MAX_SPK + extra_half_hours * SUBDAT_SPK_GROWTH_PER_30M;
+    }
+    if (cap < 1) cap = 1;
+    if (cap > SUBDAT_MAX_SPEAKERS_CAP) cap = SUBDAT_MAX_SPEAKERS_CAP;
+    return cap;
+}
+
 static int cluster_active_count(const subdat_cluster_state *st) {
+    int eff_max = cluster_effective_max_speakers(st);
     int n = 0;
-    for (int i = 0; i < st->max_speakers; ++i) {
+    for (int i = 0; i < eff_max; ++i) {
         if (st->clusters[i].active) {
             n++;
         }
@@ -1503,7 +1525,8 @@ static int cluster_active_count(const subdat_cluster_state *st) {
 }
 
 static int cluster_first_free_slot(const subdat_cluster_state *st) {
-    for (int i = 0; i < st->max_speakers; ++i) {
+    int eff_max = cluster_effective_max_speakers(st);
+    for (int i = 0; i < eff_max; ++i) {
         if (!st->clusters[i].active) {
             return i;
         }
@@ -1512,15 +1535,26 @@ static int cluster_first_free_slot(const subdat_cluster_state *st) {
 }
 
 static int cluster_find_lru_slot(const subdat_cluster_state *st) {
+    int eff_max = cluster_effective_max_speakers(st);
+    /* First prefer evicting a probationary (< 3s clean speech) cluster so brief
+     * transient/ad voices cannot evict established main-video speakers. */
+    int prob_id = -1;
+    uint64_t prob_min_seq = UINT64_MAX;
     int lru_id = 0;
     uint64_t min_seq = UINT64_MAX;
-    for (int i = 0; i < st->max_speakers; ++i) {
-        if (st->clusters[i].active && st->clusters[i].last_seen_seq < min_seq) {
+    for (int i = 0; i < eff_max; ++i) {
+        if (!st->clusters[i].active) continue;
+        if (st->clusters[i].clean_sec < SUBDAT_PROBATION_CLEAN_SEC &&
+            st->clusters[i].last_seen_seq < prob_min_seq) {
+            prob_min_seq = st->clusters[i].last_seen_seq;
+            prob_id = i;
+        }
+        if (st->clusters[i].last_seen_seq < min_seq) {
             min_seq = st->clusters[i].last_seen_seq;
             lru_id = i;
         }
     }
-    return lru_id;
+    return prob_id >= 0 ? prob_id : lru_id;
 }
 
 static float cluster_score_embedding(const subdat_speaker_cluster *c,
@@ -1604,7 +1638,12 @@ static void cluster_update_matched(subdat_speaker_cluster *c,
     }
     c->clean_sec += clean_sec;
 
-    if (sim >= eff_thresh + SUBDAT_EMA_CONF_MARGIN) {
+    float ema_margin = SUBDAT_EMA_CONF_MARGIN;
+    if (c->clean_sec >= SUBDAT_MATURE_CLEAN_SEC) {
+        ema_margin += SUBDAT_MATURE_EMA_EXTRA_MARGIN;
+    }
+
+    if (sim >= eff_thresh + ema_margin) {
         float *cent = c->centroid;
         for (int j = 0; j < dim; ++j) {
             cent[j] = SUBDAT_EMA_OLD * cent[j] + SUBDAT_EMA_NEW * emb[j];
@@ -1623,12 +1662,13 @@ static void cluster_run_online_merge(subdat_cluster_state *st,
         merge_thresh = st->sim_threshold + 0.10f;
     }
     int dim = st->emb_dim;
+    int eff_max = cluster_effective_max_speakers(st);
 
-    for (int iter = 0; iter < st->max_speakers; ++iter) {
+    for (int iter = 0; iter < eff_max; ++iter) {
         int merged = 0;
-        for (int a = 0; a < st->max_speakers && !merged; ++a) {
+        for (int a = 0; a < eff_max && !merged; ++a) {
             if (!st->clusters[a].active) continue;
-            for (int b = a + 1; b < st->max_speakers; ++b) {
+            for (int b = a + 1; b < eff_max; ++b) {
                 if (!st->clusters[b].active) continue;
 
                 float min_sec = st->clusters[a].clean_sec < st->clusters[b].clean_sec
@@ -1888,13 +1928,14 @@ subdat_diarizer_session *subdat_diarizer_session_create(subdat_diarizer *d,
     }
 
     s->diarizer = d;
-    if (max_speakers <= 0) {
-        max_speakers = SUBDAT_DEFAULT_MAX_SPK;
+    if (max_speakers < 0) {
+        max_speakers = 0;
     }
     if (max_speakers > SUBDAT_MAX_SPEAKERS_CAP) {
         max_speakers = SUBDAT_MAX_SPEAKERS_CAP;
     }
     s->state.max_speakers = max_speakers;
+    s->state.elapsed_audio_sec = 0.0;
 
     if (sim_threshold <= 0.0f) {
         if (!d->use_ort) {
@@ -1924,6 +1965,7 @@ void subdat_diarizer_session_reset(subdat_diarizer_session *s) {
     pthread_mutex_lock(&s->mutex);
     s->state.last_speaker_id = 0;
     s->state.seq_counter = 0;
+    s->state.elapsed_audio_sec = 0.0;
     memset(s->state.clusters, 0, sizeof(s->state.clusters));
     pthread_mutex_unlock(&s->mutex);
 }
@@ -1936,13 +1978,15 @@ void subdat_diarizer_session_destroy(subdat_diarizer_session *s) {
     free(s);
 }
 
-int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
-                                  const float *pcm,
-                                  size_t count,
-                                  subdat_word_span *words,
-                                  size_t num_words,
-                                  int read_only,
-                                  float *out_sim) {
+int subdat_diarizer_diarize_words_with_context(subdat_diarizer_session *s,
+                                               const float *pcm,
+                                               size_t count,
+                                               size_t context_samples,
+                                               int context_speaker_id,
+                                               subdat_word_span *words,
+                                               size_t num_words,
+                                               int read_only,
+                                               float *out_sim) {
     if (!s || !s->diarizer || (num_words > 0 && !words)) {
         if (out_sim) *out_sim = 0.0f;
         return -1;
@@ -1962,8 +2006,14 @@ int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
         return 0;
     }
 
+    if (context_samples >= count) {
+        context_samples = 0;
+    }
+
     subdat_diarizer *d = s->diarizer;
     double dur_sec = (double)count / SUBDAT_SAMPLE_RATE;
+    double context_sec = (double)context_samples / SUBDAT_SAMPLE_RATE;
+    double new_audio_sec = (double)(count - context_samples) / SUBDAT_SAMPLE_RATE;
 
     /* 1. Run Pyannote Segmentation 3.0 outside s->mutex */
     subdat_seg_result seg;
@@ -1971,6 +2021,17 @@ int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
     int has_seg = 0;
     if (d->use_seg) {
         has_seg = run_segmentation_pyannote(d, pcm, count, &seg);
+    }
+
+    /* Dominant Pyannote local speaker in the trailing ~1.0s of lookback context */
+    int context_local_k = -1;
+    if (has_seg && context_samples > 0 && context_speaker_id >= 0) {
+        double ctx_start = context_sec > 1.0 ? (context_sec - 1.0) : 0.0;
+        float ctx_margin = 0.0f;
+        int lk = seg_dominant_speaker_for_span(&seg, ctx_start, context_sec, dur_sec, &ctx_margin);
+        if (lk >= 0 && ctx_margin >= 0.15f) {
+            context_local_k = lk;
+        }
     }
 
     /* 2. Per-word dominant Pyannote local speaker */
@@ -2262,7 +2323,8 @@ int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
         float raw_best_sim = -2.0f;
         int best_was_blocked = 0;
 
-        for (int c = 0; c < state->max_speakers; ++c) {
+        int eff_max = cluster_effective_max_speakers(state);
+        for (int c = 0; c < eff_max; ++c) {
             if (!state->clusters[c].active) {
                 continue;
             }
@@ -2383,6 +2445,7 @@ int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
 
     if (!read_only) {
         state->seq_counter = base_seq + (uint64_t)num_turns + 1u;
+        state->elapsed_audio_sec += new_audio_sec;
     }
 
     /* 8. Inherit < 0.25 s (or un-embedded) sub-turns */
@@ -2391,7 +2454,17 @@ int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
             continue;
         }
         int inherited = -1;
-        if (has_seg && turns[ti].local_k >= 0) {
+        /* If this is the opening sub-turn and lookback context is active, check whether
+         * Pyannote links it to the trailing lookback speaker or detects a boundary switch. */
+        int boundary_switched = 0;
+        if (ti == 0 && context_local_k >= 0 && context_speaker_id >= 0 && turns[0].local_k >= 0) {
+            if (turns[0].local_k == context_local_k) {
+                inherited = context_speaker_id;
+            } else {
+                boundary_switched = 1;
+            }
+        }
+        if (inherited < 0 && has_seg && turns[ti].local_k >= 0) {
             double best_dist = 1e9;
             for (size_t u = 0; u < num_turns; ++u) {
                 if (!turns[u].assigned || turns[u].local_k != turns[ti].local_k) {
@@ -2413,7 +2486,7 @@ int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
         }
         if (inherited < 0 && ti == 0) {
             for (size_t u = 1; u < num_turns; ++u) {
-                if (turns[u].assigned) {
+                if (turns[u].assigned && (!boundary_switched || turns[u].speaker_id != context_speaker_id)) {
                     inherited = turns[u].speaker_id;
                     break;
                 }
@@ -2450,6 +2523,18 @@ int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
         *out_sim = sim_count > 0 ? (sim_sum / (float)sim_count) : 0.0f;
     }
     return 0;
+}
+
+int subdat_diarizer_diarize_words(subdat_diarizer_session *s,
+                                  const float *pcm,
+                                  size_t count,
+                                  subdat_word_span *words,
+                                  size_t num_words,
+                                  int read_only,
+                                  float *out_sim) {
+    return subdat_diarizer_diarize_words_with_context(
+        s, pcm, count, 0, -1, words, num_words, read_only, out_sim
+    );
 }
 
 int subdat_diarizer_identify(subdat_diarizer_session *s,
@@ -2514,7 +2599,9 @@ int subdat_diarizer_identify(subdat_diarizer_session *s,
     int best_id = 0;
     float best_sim = -2.0f;
 
-    for (int i = 0; i < st->max_speakers; ++i) {
+    st->elapsed_audio_sec += (double)count / SUBDAT_SAMPLE_RATE;
+    int eff_max = cluster_effective_max_speakers(st);
+    for (int i = 0; i < eff_max; ++i) {
         if (!st->clusters[i].active) continue;
         float sim = cluster_score_embedding(&st->clusters[i], emb, dim);
         if (sim > best_sim) {
@@ -2603,7 +2690,8 @@ int subdat_diarizer_predict(subdat_diarizer_session *s,
     float best_sim = -2.0f;
     float current_sim = -2.0f;
 
-    for (int i = 0; i < st->max_speakers; ++i) {
+    int eff_max = cluster_effective_max_speakers(st);
+    for (int i = 0; i < eff_max; ++i) {
         if (!st->clusters[i].active) continue;
         float sim = cluster_score_embedding(&st->clusters[i], emb, dim);
         if (sim > best_sim) {
