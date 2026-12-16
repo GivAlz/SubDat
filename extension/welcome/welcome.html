@@ -14,6 +14,17 @@
         <h1 data-i18n="welcome_page_title"></h1>
         <p class="muted" data-i18n="welcome_tagline"></p>
       </div>
+      <div class="lang-picker">
+        <label for="ui-lang-select" class="visually-hidden" data-i18n="settings_ui_lang"></label>
+        <select id="ui-lang-select" data-i18n-langs="native" data-i18n-aria-label="settings_ui_lang">
+          <option value="auto" data-i18n="settings_ui_lang_auto"></option>
+          <option value="en"></option>
+          <option value="de"></option>
+          <option value="fr"></option>
+          <option value="it"></option>
+          <option value="es"></option>
+        </select>
+      </div>
     </header>
 
     <div class="cards">
@@ -35,9 +46,10 @@
 
       <section class="card" aria-labelledby="native-h">
         <h2 id="native-h" data-i18n="welcome_native_h"></h2>
+        <p data-i18n="welcome_native_text"></p>
         <ol>
           <li data-i18n="welcome_step_clone"></li>
-          <li data-i18n-rich="welcome_step_run"><code>chmod +x setup.sh start-server.sh &amp;&amp; ./setup.sh</code></li>
+          <li data-i18n-rich="welcome_step_run"><code>./setup.sh</code></li>
           <li data-i18n-rich="welcome_step_load"><code>extension/</code></li>
         </ol>
         <p class="muted" data-i18n="welcome_requirements"></p>

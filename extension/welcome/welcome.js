@@ -52,13 +52,21 @@ async function checkNative() {
 }
 $('check-btn').addEventListener('click', checkNative);
 
-// --- Engine selector ---
+// --- Interface language & engine selectors ---
+$('ui-lang-select').addEventListener('change', async () => {
+  await chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: { uiLang: $('ui-lang-select').value } });
+});
 $('engine-select').addEventListener('change', async () => {
   await chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: { engine: $('engine-select').value } });
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.browserModel) renderModel(changes.browserModel.newValue);
+  if (area !== 'local') return;
+  if (changes.browserModel) renderModel(changes.browserModel.newValue);
+  if (changes.settings?.newValue) {
+    $('ui-lang-select').value = changes.settings.newValue.uiLang || 'auto';
+    $('engine-select').value = changes.settings.newValue.engine || 'auto';
+  }
 });
 
 (async () => {
@@ -67,6 +75,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   lastModel = browserModel;
   applyLanguage();
   i18n.onChange(applyLanguage);
+  $('ui-lang-select').value = settings?.uiLang || 'auto';
   $('engine-select').value = settings?.engine || 'auto';
   checkNative();
   setInterval(checkNative, 5000);

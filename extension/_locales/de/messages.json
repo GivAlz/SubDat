@@ -1748,20 +1748,16 @@
     "description": "Welcome / setup page (opened at install and from the popup's setup link): page title and main heading"
   },
   "welcome_tagline": {
-    "message": "Live-Untertitel für jedes Video. Wähle, wie die Transkription läuft.",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): under the heading"
+    "message": "Lokale Untertitel für jeden Video- oder Audio-Tab. Wähle, wie transkribiert wird."
   },
   "welcome_browser_h": {
-    "message": "Im Browser nutzen",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): card heading: the in-browser speech model"
+    "message": "Schnellstart im Browser"
   },
   "welcome_browser_text": {
-    "message": "Keine Installation. Läuft auf deiner GPU (WebGPU), einmaliger Download von $1. Langsamer als die native Engine; Sprecherfarben noch nicht verfügbar.",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the model's download size, e.g. '1.2 GB'"
+    "message": "Ein Klick lädt das kleinere Nano-Modell ($1). Läuft auf einem neueren Computer mit GPU ohne weitere Einrichtung, ist aber langsamer und ungenauer als die lokale App (ohne Sprecherfarben)."
   },
   "welcome_browser_text_nosize": {
-    "message": "Keine Installation. Läuft auf deiner GPU (WebGPU), einmaliger Download des Modells. Langsamer als die native Engine; Sprecherfarben noch nicht verfügbar.",
-    "description": "Welcome / setup page: the same sentence when the download size is unknown"
+    "message": "Ein Klick lädt das kleinere Nano-Modell. Läuft auf einem neueren Computer mit GPU ohne weitere Einrichtung, ist aber langsamer und ungenauer als die lokale App (ohne Sprecherfarben)."
   },
   "welcome_gpu_warn": {
     "message": "WebGPU ist in diesem Browser nicht verfügbar: Das Modell läuft auf der CPU und ist deutlich langsamer.",
@@ -1788,8 +1784,10 @@
     "description": "Welcome / setup page (opened at install and from the popup's setup link): error"
   },
   "welcome_native_h": {
-    "message": "Die schnelle native Engine installieren",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): card heading"
+    "message": "Lokale App (schneller, bessere Qualität)"
+  },
+  "welcome_native_text": {
+    "message": "Kostet etwas mehr Einrichtung, ist aber deutlich schneller, bietet Sprecherfarben und ermöglicht das größere 2B-Modell."
   },
   "welcome_step_clone": {
     "message": "Klone das SubDat-Repository.",
@@ -1804,8 +1802,7 @@
     "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 3; $1 = the folder name 'extension/', kept as is"
   },
   "welcome_requirements": {
-    "message": "Benötigt macOS 26+ mit Xcode 26+ auf Apple Silicon oder Linux / WSL2 mit C-Toolchain (CUDA oder ROCm optional), git und python3.",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): requirements of the native engine"
+    "message": "Benötigt macOS (Apple Silicon mit Xcode 26+ oder Intel-Mac mit OpenBLAS) oder Linux / WSL2 mit C-Toolchain, git und python3."
   },
   "welcome_check_again": {
     "message": "Erneut prüfen",
@@ -1840,16 +1837,13 @@
     "description": "Welcome / setup page (opened at install and from the popup's setup link): engine option: the in-browser model"
   },
   "welcome_engine_auto_desc": {
-    "message": "$1: nativ, wenn aktiv, sonst das Browser-Modell.",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the option name 'Auto' (shown bold)"
+    "message": "$1: nutzt die lokale App, wenn verfügbar, sonst das Browser-Modell."
   },
   "welcome_engine_native_desc": {
-    "message": "$1: nur der lokale Server (schnell, braucht die Installation oben).",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the option name 'Native' (shown bold)"
+    "message": "$1: nur die lokale App (schneller, unterstützt das größere Modell)."
   },
   "welcome_engine_browser_desc": {
-    "message": "$1: nur das Modell im Browser (langsamer, keine Installation).",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): $1 = the option name 'Browser' (shown bold)"
+    "message": "$1: nur das Browser-Modell (langsamer, keine Einrichtung)."
   },
   "err_native_host_exited": {
     "message": "Native Host beendet",

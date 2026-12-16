@@ -57,7 +57,6 @@ The **Engine** setting is `Auto` (native if it's running, otherwise the browser 
 3. Optional, for the native engine:
 
    ```bash
-   chmod +x setup.sh start-server.sh
    ./setup.sh
    ```
 
