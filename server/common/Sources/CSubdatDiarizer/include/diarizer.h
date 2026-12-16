@@ -62,6 +62,23 @@ int subdat_diarizer_diarize_words(
     float *out_sim
 );
 
+/* Variant of subdat_diarizer_diarize_words that accepts leading lookback context audio
+ * (context_samples from the end of the previous contiguous chunk, whose final speaker was
+ * context_speaker_id). words[i].start_sec / end_sec must already be offset by
+ * (context_samples / 16000.0). The lookback audio gives Pyannote Segmentation 3.0 boundary
+ * context without re-emitting words, updating centroids, or double-counting elapsed time. */
+int subdat_diarizer_diarize_words_with_context(
+    subdat_diarizer_session *s,
+    const float *pcm,
+    size_t count,
+    size_t context_samples,
+    int context_speaker_id,
+    subdat_word_span *words,
+    size_t num_words,
+    int read_only,
+    float *out_sim
+);
+
 /* Identifies speaker ID (0..max_speakers-1) for 16 kHz mono float PCM in [-1, 1].
  * Returns last_speaker_id (or 0) if audio is shorter than 0.30s (4800 samples).
  * Brand-new speaker clusters are only registered for clips >= 1.10s (17600 samples).

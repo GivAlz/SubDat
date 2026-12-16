@@ -284,6 +284,18 @@ final class TranscriberSession {
     private var confirmedWordCount = 0
     private var lastCommittedTail: [String] = [] // normalized last ~6 committed words for overlap dedup
 
+    // Diarizer-only cross-chunk lookback context (up to 1.5 s of trailing committed audio)
+    private static let diarLookbackMaxSamples = 24000 // 1.5 s at 16 kHz
+    private var diarLookbackPcm: [Float] = []
+    private var diarLookbackEndSec: Double? = nil
+    private var diarLookbackSpeakerId: Int = -1
+
+    private func clearDiarLookback() {
+        diarLookbackPcm.removeAll(keepingCapacity: true)
+        diarLookbackEndSec = nil
+        diarLookbackSpeakerId = -1
+    }
+
     private var lastEmittedSignature = ""
     private var utteranceId = 1
     private var closed = false
@@ -464,8 +476,9 @@ final class TranscriberSession {
                 }
 
             case "reset":
+                let keepSpeakers = (obj["keepSpeakers"] as? Bool) ?? ((obj["keepSpeakers"] as? NSNumber)?.boolValue ?? false)
                 self.playheadSec = nil
-                self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: true)
+                self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: true, resetSpeakers: !keepSpeakers)
 
             case "flush":
                 if (obj["keepTail"] as? Bool) == true {
@@ -545,6 +558,7 @@ final class TranscriberSession {
             case "seek":
                 self.resetWindow(incrementId: true, resetTimeline: false)
                 self.lastCommittedTail.removeAll(keepingCapacity: false)
+                self.clearDiarLookback()
                 self.gate.resetVad()
                 if let t = (obj["currentTime"] as? NSNumber)?.doubleValue, t.isFinite {
                     self.mediaBaseTimeSec = max(0.0, t)
@@ -556,6 +570,9 @@ final class TranscriberSession {
                 if muted && !self.isMuted {
                     self.resetWindow(incrementId: !self.longBuffer.isEmpty, resetTimeline: false)
                     self.lastCommittedTail.removeAll(keepingCapacity: false)
+                    self.clearDiarLookback()
+                } else if !muted && self.isMuted {
+                    self.clearDiarLookback()
                 }
                 self.isMuted = muted
 
@@ -1568,31 +1585,77 @@ final class TranscriberSession {
 
         let rate = max(0.25, effectivePlaybackRate)
         let audioSec = Double(audio.count) / Double(Self.sampleRate)
-        var spans = words.map {
-            Self.makeWordSpan(
-                $0,
+
+        // Prepend trailing lookback audio from the previous contiguous chunk (if within 3.5 s)
+        // so Pyannote Segmentation 3.0 has boundary context for short opening turns.
+        let useLookback: Bool
+        if !diarLookbackPcm.isEmpty,
+           diarLookbackSpeakerId >= 0,
+           let prevEnd = diarLookbackEndSec,
+           abs(windowStartSec - prevEnd) <= 3.5 {
+            useLookback = true
+        } else {
+            useLookback = false
+        }
+
+        let ctxSamples = useLookback ? diarLookbackPcm.count : 0
+        let ctxSec = Double(ctxSamples) / Double(Self.sampleRate)
+        let ctxSpeakerId: Int32 = useLookback ? Int32(diarLookbackSpeakerId) : -1
+
+        var spans = words.map { w -> subdat_word_span in
+            var sp = Self.makeWordSpan(
+                w,
                 relativeTo: windowStartSec,
                 maxAudioSec: audioSec,
                 rate: rate,
                 defaultSpeakerId: lastSpeakerId
             )
+            sp.start_sec += ctxSec
+            sp.end_sec += ctxSec
+            return sp
         }
 
         var outSim: Float = 0
-        let rc = audio.withUnsafeBufferPointer { audioBuf in
-            spans.withUnsafeMutableBufferPointer { spanBuf in
-                guard let base = audioBuf.baseAddress, let spanBase = spanBuf.baseAddress else {
-                    return Int32(-1)
+        let rc: Int32
+        if useLookback {
+            var combined = [Float]()
+            combined.reserveCapacity(ctxSamples + audio.count)
+            combined.append(contentsOf: diarLookbackPcm)
+            combined.append(contentsOf: audio)
+            rc = combined.withUnsafeBufferPointer { audioBuf in
+                spans.withUnsafeMutableBufferPointer { spanBuf in
+                    guard let base = audioBuf.baseAddress, let spanBase = spanBuf.baseAddress else {
+                        return Int32(-1)
+                    }
+                    return subdat_diarizer_diarize_words_with_context(
+                        ds,
+                        base,
+                        combined.count,
+                        ctxSamples,
+                        ctxSpeakerId,
+                        spanBase,
+                        spanBuf.count,
+                        0,
+                        &outSim
+                    )
                 }
-                return subdat_diarizer_diarize_words(
-                    ds,
-                    base,
-                    audio.count,
-                    spanBase,
-                    spanBuf.count,
-                    0,
-                    &outSim
-                )
+            }
+        } else {
+            rc = audio.withUnsafeBufferPointer { audioBuf in
+                spans.withUnsafeMutableBufferPointer { spanBuf in
+                    guard let base = audioBuf.baseAddress, let spanBase = spanBuf.baseAddress else {
+                        return Int32(-1)
+                    }
+                    return subdat_diarizer_diarize_words(
+                        ds,
+                        base,
+                        audio.count,
+                        spanBase,
+                        spanBuf.count,
+                        0,
+                        &outSim
+                    )
+                }
             }
         }
 
@@ -1607,6 +1670,12 @@ final class TranscriberSession {
         }
 
         lastSpeakerId = stamped.last?.speakerId ?? lastSpeakerId
+        let keepCount = min(audio.count, Self.diarLookbackMaxSamples)
+        if keepCount > 0 {
+            diarLookbackPcm = Array(audio[(audio.count - keepCount)...])
+            diarLookbackEndSec = windowStartSec + audioSec * rate
+            diarLookbackSpeakerId = lastSpeakerId
+        }
         syncLiveSpeakerToConfirmed()
         return (stamped, outSim)
     }
@@ -1918,7 +1987,7 @@ final class TranscriberSession {
         sendJSON(payload)
     }
 
-    private func resetWindow(incrementId: Bool, resetTimeline: Bool) {
+    private func resetWindow(incrementId: Bool, resetTimeline: Bool, resetSpeakers: Bool = false) {
         gate.resetWindow()
         samplesSinceFastInfer = 0
         samplesSinceLongInfer = 0
@@ -1934,14 +2003,17 @@ final class TranscriberSession {
             totalSamplesReceived = 0
             windowStartSample = 0
             lastCommittedTail.removeAll(keepingCapacity: false)
+            clearDiarLookback()
             mediaBaseTimeSec = nil
             mediaBaseSample = 0
             playbackRate = 1.0
             isPaused = false
             isMuted = false
-            lastSpeakerId = 0
-            if let ds = diarizerSession {
-                subdat_diarizer_session_reset(ds)
+            if resetSpeakers {
+                lastSpeakerId = 0
+                if let ds = diarizerSession {
+                    subdat_diarizer_session_reset(ds)
+                }
             }
             gate.resetVad()
         }

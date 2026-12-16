@@ -1206,10 +1206,22 @@ typedef struct {
     int pending_live_speaker_id;
     int pending_live_speaker_votes;
     size_t last_live_diar_samples;
+    float diar_lookback_pcm[24000]; /* Up to 1.5 s trailing audio for cross-chunk context */
+    size_t diar_lookback_len;
+    double diar_lookback_end_sec;
+    int diar_lookback_speaker_id;
+    bool has_diar_lookback;
 
     char *last_emitted_sig;
     int utterance_id;
 } ws_session;
+
+static void session_clear_diar_lookback(ws_session *s) {
+    s->diar_lookback_len = 0;
+    s->diar_lookback_end_sec = 0.0;
+    s->diar_lookback_speaker_id = -1;
+    s->has_diar_lookback = false;
+}
 
 static void session_clear_committed_tail(ws_session *s) {
     for (size_t i = 0; i < s->committed_tail_len; i++) {
@@ -1260,7 +1272,7 @@ static void session_init(ws_session *s, int fd) {
     s->utterance_id = 1;
 }
 
-static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline) {
+static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline, bool reset_speakers) {
     s->audio_len = 0;
     s->trailing_silent = 0;
     s->consecutive_speech_frames = 0;
@@ -1290,8 +1302,11 @@ static void session_reset_window(ws_session *s, bool inc_id, bool reset_timeline
         s->has_noise_floor = false;
         s->last_effective_thresh = s->silence_threshold;
         session_clear_committed_tail(s);
-        subdat_diarizer_session_reset(s->diarizer_session);
-        s->last_speaker_id = 0;
+        session_clear_diar_lookback(s);
+        if (reset_speakers) {
+            subdat_diarizer_session_reset(s->diarizer_session);
+            s->last_speaker_id = 0;
+        }
     }
     session_sync_live_speaker(s);
 }
@@ -2130,14 +2145,51 @@ static void session_assign_speakers(ws_session *s, word_list *words, const float
                        audio_sec, rate, s->last_speaker_id);
     }
 
+    bool use_lookback = s->has_diar_lookback &&
+                        s->diar_lookback_len > 0 &&
+                        s->diar_lookback_speaker_id >= 0 &&
+                        fabs(window_start_sec - s->diar_lookback_end_sec) <= 3.5;
+
     float sim = 0.0f;
-    int rc = subdat_diarizer_diarize_words(s->diarizer_session, audio, audio_len,
+    int rc = -1;
+    if (use_lookback) {
+        size_t ctx_len = s->diar_lookback_len;
+        double ctx_sec = (double)ctx_len / (double)SAMPLE_RATE;
+        float *combined = malloc((ctx_len + audio_len) * sizeof(float));
+        if (combined) {
+            memcpy(combined, s->diar_lookback_pcm, ctx_len * sizeof(float));
+            memcpy(combined + ctx_len, audio, audio_len * sizeof(float));
+            for (size_t i = 0; i < words->len; i++) {
+                spans[i].start_sec += ctx_sec;
+                spans[i].end_sec += ctx_sec;
+            }
+            rc = subdat_diarizer_diarize_words_with_context(
+                s->diarizer_session, combined, ctx_len + audio_len,
+                ctx_len, s->diar_lookback_speaker_id,
+                spans, words->len, 0, &sim);
+            free(combined);
+        } else {
+            rc = subdat_diarizer_diarize_words(s->diarizer_session, audio, audio_len,
+                                               spans, words->len, 0, &sim);
+        }
+    } else {
+        rc = subdat_diarizer_diarize_words(s->diarizer_session, audio, audio_len,
                                            spans, words->len, 0, &sim);
+    }
+
     if (rc == 0) {
         for (size_t i = 0; i < words->len; i++) {
             words->items[i].speaker_id = spans[i].speaker_id;
         }
         s->last_speaker_id = words->items[words->len - 1].speaker_id;
+        size_t keep = audio_len < 24000u ? audio_len : 24000u;
+        if (keep > 0) {
+            memcpy(s->diar_lookback_pcm, audio + (audio_len - keep), keep * sizeof(float));
+            s->diar_lookback_len = keep;
+            s->diar_lookback_end_sec = window_start_sec + audio_sec * rate;
+            s->diar_lookback_speaker_id = s->last_speaker_id;
+            s->has_diar_lookback = true;
+        }
         session_sync_live_speaker(s);
         if (out_sim) *out_sim = sim;
         if (out_has_sim) *out_has_sim = true;
@@ -3000,7 +3052,7 @@ static void session_commit_pause(ws_session *s, bool trim_trailing_silence) {
 
     wl_free(&raw_words);
     wl_free(&words);
-    session_reset_window(s, true, false);
+    session_reset_window(s, true, false, false);
     /* The whole window was committed, so the next one shares no audio with it:
      * stripping its first words against this tail only deletes real repeats. */
     session_clear_committed_tail(s);
@@ -3144,8 +3196,9 @@ static void session_handle_text(ws_session *s, const char *text) {
     } else if (strcmp(type, "seek") == 0) {
         double cur_time = 0.0;
         bool had_audio = s->audio_len > 0;
-        session_reset_window(s, had_audio, false);
+        session_reset_window(s, had_audio, false, false);
         session_clear_committed_tail(s);
+        session_clear_diar_lookback(s);
         s->rms_count = 0;
         s->rms_idx = 0;
         s->hp_prev_x = 0.0f;
@@ -3165,16 +3218,20 @@ static void session_handle_text(ws_session *s, const char *text) {
         bool muted = false;
         if (json_get_bool(text, "muted", &muted)) {
             if (muted && !s->asr_muted) {
-                session_reset_window(s, s->audio_len > 0, false);
+                session_reset_window(s, s->audio_len > 0, false, false);
                 session_clear_committed_tail(s);
+                session_clear_diar_lookback(s);
             } else if (!muted && s->asr_muted) {
-                session_reset_window(s, false, false);
+                session_reset_window(s, false, false, false);
+                session_clear_diar_lookback(s);
             }
             s->asr_muted = muted;
         }
     } else if (strcmp(type, "reset") == 0) {
+        bool keep_speakers = false;
+        (void)json_get_bool(text, "keepSpeakers", &keep_speakers);
         s->has_playhead = false;
-        session_reset_window(s, s->audio_len > 0, true);
+        session_reset_window(s, s->audio_len > 0, true, !keep_speakers);
     } else if (strcmp(type, "flush") == 0) {
         bool keep_tail = false;
         if (json_get_bool(text, "keepTail", &keep_tail) && keep_tail) {
@@ -3187,7 +3244,7 @@ static void session_handle_text(ws_session *s, const char *text) {
         } else if (!s->asr_muted && s->audio_len >= SAMPLE_RATE / 4) {
             session_commit_pause(s, false);
         } else {
-            session_reset_window(s, false, false);
+            session_reset_window(s, false, false, false);
         }
         ws_send_text(s->fd, "{\"type\":\"flushed\"}");
     }

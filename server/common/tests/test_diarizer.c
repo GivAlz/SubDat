@@ -437,11 +437,178 @@ static void test_neural_models_if_present(void) {
     subdat_diarizer_destroy(d_auto);
 }
 
+/* 5. Time-scaled speaker cap: 16 base + 15 per extra 30 min, hard-capped at 60 */
+static void test_time_scaled_speaker_cap(void) {
+    subdat_diarizer_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.embedding_model_path = "/nonexistent/emb.onnx";
+    cfg.disable_segmentation = 1;
+
+    subdat_diarizer *d = subdat_diarizer_create_ex(&cfg);
+    assert(d != NULL);
+
+    /* Default session (max_speakers = 0) should support up to 60 speakers after >= 90 min of audio */
+    subdat_diarizer_session *s = subdat_diarizer_session_create(d, 0, 0.0f);
+    assert(s != NULL);
+
+    /* At t = 0 min, effective cap is 16 */
+    assert(SUBDAT_MAX_SPEAKERS_CAP == 60);
+
+    const size_t n_long = 24000u; /* 1.5 s */
+    float *v0 = (float *)malloc(n_long * sizeof(float));
+    assert(v0 != NULL);
+    gen_voice(v0, n_long, 95.0, 350.0, 0.25f, 100u);
+    assert(subdat_diarizer_identify(s, v0, n_long, NULL) == 0);
+
+    /* Verify that after 95 minutes of elapsed audio, cap allows 40+ speakers without evicting speaker 0 */
+    float *vx = (float *)malloc(n_long * sizeof(float));
+    assert(vx != NULL);
+    for (int k = 1; k < 40; ++k) {
+        double f0 = 105.0 + (double)k * 12.0;
+        double fm = 420.0 + (double)k * 85.0;
+        gen_voice(vx, n_long, f0, fm, 0.25f, (unsigned int)(100 + k));
+        /* Simulate ~2.5 min elapsed between speakers so we cross 30, 60, 90 min thresholds */
+        s->state.elapsed_audio_sec += 150.0;
+        (void)subdat_diarizer_identify(s, vx, n_long, NULL);
+    }
+    /* Speaker 0 must still be present in slot 0 and match */
+    assert(s->state.clusters[0].active == 1);
+    int id0_again = subdat_diarizer_identify(s, v0, n_long, NULL);
+    assert(id0_again == 0);
+
+    free(vx);
+    free(v0);
+    subdat_diarizer_session_destroy(s);
+    subdat_diarizer_destroy(d);
+}
+
+/* 6. Weighted eviction: established main-video speaker (>= 10s) must survive brief transient ("ad") speakers */
+static void test_weighted_eviction_protects_established(void) {
+    subdat_diarizer_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.embedding_model_path = "/nonexistent/emb.onnx";
+    cfg.disable_segmentation = 1;
+
+    subdat_diarizer *d = subdat_diarizer_create_ex(&cfg);
+    assert(d != NULL);
+
+    /* Cap at 3 speakers */
+    subdat_diarizer_session *s = subdat_diarizer_session_create(d, 3, 0.0f);
+    assert(s != NULL);
+
+    const size_t n_long = 24000u; /* 1.5 s */
+    float *main_v = (float *)malloc(n_long * sizeof(float));
+    float *ad1_v = (float *)malloc(n_long * sizeof(float));
+    float *ad2_v = (float *)malloc(n_long * sizeof(float));
+    float *ad3_v = (float *)malloc(n_long * sizeof(float));
+    assert(main_v && ad1_v && ad2_v && ad3_v);
+
+    gen_voice(main_v, n_long, 110.0, 420.0, 0.25f, 11u);
+    gen_voice(ad1_v, n_long, 260.0, 1850.0, 0.25f, 22u);
+    gen_voice(ad2_v, n_long, 420.0, 3200.0, 0.25f, 33u);
+    gen_voice(ad3_v, n_long, 175.0, 980.0, 0.25f, 44u);
+
+    /* Establish main_v with > 10s of clean speech */
+    for (int i = 0; i < 8; ++i) {
+        assert(subdat_diarizer_identify(s, main_v, n_long, NULL) == 0);
+    }
+    assert(s->state.clusters[0].clean_sec >= 10.0f);
+
+    /* Two brief transient speakers fill slots 1 and 2 (making slot 0 oldest by last_seen_seq) */
+    assert(subdat_diarizer_identify(s, ad1_v, n_long, NULL) == 1);
+    assert(subdat_diarizer_identify(s, ad2_v, n_long, NULL) == 2);
+
+    /* Third transient speaker forces eviction: must evict slot 1 or 2 (probationary), NOT slot 0! */
+    int id3 = subdat_diarizer_identify(s, ad3_v, n_long, NULL);
+    assert(id3 != 0);
+    assert(subdat_diarizer_identify(s, main_v, n_long, NULL) == 0);
+
+    free(ad3_v);
+    free(ad2_v);
+    free(ad1_v);
+    free(main_v);
+    subdat_diarizer_session_destroy(s);
+    subdat_diarizer_destroy(d);
+}
+
+/* 7. Cross-chunk lookback context: lookback does not double-count elapsed_audio_sec and
+ *    helps resolve short < 0.25 s opening turns at chunk boundaries. */
+static void test_cross_chunk_lookback_context(void) {
+    subdat_diarizer_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    subdat_diarizer *d = subdat_diarizer_create_ex(&cfg);
+    assert(d != NULL);
+
+    subdat_diarizer_session *s = subdat_diarizer_session_create(d, 0, 0.0f);
+    assert(s != NULL);
+
+    const size_t n_turn = 24000u; /* 1.5 s */
+    const size_t n_short = 3200u; /* 0.20 s (< 0.25 s, cannot be embedded alone) */
+    float *v0 = (float *)malloc(n_turn * sizeof(float));
+    float *v1 = (float *)malloc(n_turn * sizeof(float));
+    assert(v0 && v1);
+    gen_voice(v0, n_turn, 110.0, 420.0, 0.25f, 201u);
+    gen_voice(v1, n_turn, 260.0, 1850.0, 0.25f, 202u);
+
+    /* Chunk 1: v0 (0..1.5s) then v1 (1.7..3.2s) */
+    size_t c1_len = 16000u * 3u + 3200u;
+    float *c1 = (float *)calloc(c1_len, sizeof(float));
+    assert(c1);
+    memcpy(c1, v0, n_turn * sizeof(float));
+    memcpy(c1 + 27200u, v1, n_turn * sizeof(float));
+    subdat_word_span w1[2];
+    w1[0] = (subdat_word_span){ 0.0, 1.5, SUBDAT_WORD_FLAG_SENTENCE_END, -1 };
+    w1[1] = (subdat_word_span){ 1.7, 3.2, SUBDAT_WORD_FLAG_SENTENCE_END, -1 };
+    assert(subdat_diarizer_diarize_words(s, c1, c1_len, w1, 2, 0, NULL) == 0);
+    int spk0 = w1[0].speaker_id;
+    int spk1 = w1[1].speaker_id;
+    assert(spk0 != spk1);
+
+    double elapsed_before = s->state.elapsed_audio_sec;
+
+    /* Chunk 2 with 1.5s lookback of v1 (spk1):
+     *   [0.0..1.5s] lookback (v1)
+     *   [1.5..1.7s] short 0.20s word of v1 (same speaker continues)
+     *   [1.9..3.4s] 1.5s turn of v0 (switches back to spk0) */
+    size_t ctx_len = n_turn;
+    size_t chunk2_len = n_short + 3200u + n_turn;
+    float *c2 = (float *)calloc(ctx_len + chunk2_len, sizeof(float));
+    assert(c2);
+    memcpy(c2, v1, ctx_len * sizeof(float));
+    memcpy(c2 + ctx_len, v1, n_short * sizeof(float));
+    memcpy(c2 + ctx_len + n_short + 3200u, v0, n_turn * sizeof(float));
+
+    subdat_word_span w2[2];
+    w2[0] = (subdat_word_span){ 1.50, 1.70, SUBDAT_WORD_FLAG_SENTENCE_END, -1 };
+    w2[1] = (subdat_word_span){ 1.90, 3.40, SUBDAT_WORD_FLAG_SENTENCE_END, -1 };
+    assert(subdat_diarizer_diarize_words_with_context(
+        s, c2, ctx_len + chunk2_len, ctx_len, spk1, w2, 2, 0, NULL) == 0);
+
+    /* Opening 0.20s word must stay spk1, following 1.5s turn must match spk0 */
+    assert(w2[0].speaker_id == spk1);
+    assert(w2[1].speaker_id == spk0);
+
+    /* Elapsed time must only increase by chunk2_len (not ctx_len + chunk2_len) */
+    double delta_sec = s->state.elapsed_audio_sec - elapsed_before;
+    double expected_sec = (double)chunk2_len / SUBDAT_SAMPLE_RATE;
+    assert(fabs(delta_sec - expected_sec) < 1e-3);
+
+    free(c2);
+    free(c1);
+    free(v1);
+    free(v0);
+    subdat_diarizer_session_destroy(s);
+    subdat_diarizer_destroy(d);
+}
+
 int main(void) {
     RUN_TEST(test_kaldi_masked_fbank);
     RUN_TEST(test_powerset_and_stitching);
     RUN_TEST(test_clustering_mechanics);
     RUN_TEST(test_neural_models_if_present);
+    RUN_TEST(test_time_scaled_speaker_cap);
+    RUN_TEST(test_weighted_eviction_protects_established);
+    RUN_TEST(test_cross_chunk_lookback_context);
     printf("All %d unit tests passed!\n", g_tests_run);
     return 0;
 }
