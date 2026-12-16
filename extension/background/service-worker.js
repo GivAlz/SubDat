@@ -120,6 +120,7 @@ const DEFAULT_SESSION = {
   lookaheadDelaySec: 10,
   lookaheadUrl: '',
   usingCache: false,
+  adPlaying: false,
   cachedCueCount: 0,
   transcribedSec: 0,
   liveDelayed: false, // mse-preload on a live stream watched behind its edge: runs until stopped
@@ -537,7 +538,7 @@ async function handleAudioLanguageUpdate(
     // Resetting here (text-LID fires after ~2 sentences on auto) left a gap up to the
     // player's buffer-ahead. The new ASR language applies from the next commit.
     if (!isCacheOnly && !isMsePreload) {
-      await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+      await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true });
       if (!isLookahead) {
         await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
       }
@@ -1387,7 +1388,7 @@ async function resyncLeadTab() {
   await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
 
   await sendToOffscreen({ type: 'OFFSCREEN_SET_SPEED', speed: lookaheadSpeed });
-  await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+  await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true });
   await sendToOffscreen({ type: 'OFFSCREEN_SEEK', currentTime: targetTime });
 
   await chrome.tabs.reload(leadTabId);
@@ -2657,7 +2658,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 });
               }
               if (!isCacheOnly) {
-                await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+                await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true });
                 if (!isMsePreload) {
                   await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
                 }
@@ -2751,7 +2752,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 type: 'OFFSCREEN_UPDATE_CONFIG',
                 config: await buildOffscreenConfig(settings, true, isDrm, initialLangState.effectiveAsrLanguage)
               });
-              await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+              await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true });
             }
             if (session.viewerTabId != null) {
               await pushCacheToTab(session.viewerTabId, {
@@ -3169,6 +3170,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               !langChangedThisSync &&
               !isCacheOnly &&
               !isMsePreload &&
+              !message.adPlaying &&
               mediaKey &&
               !paused &&
               !activeSession.usingCache &&
@@ -3195,6 +3197,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   isDrm
                 });
               }
+            }
+          }
+
+          const adPlaying = Boolean(message.adPlaying);
+          if (adPlaying !== Boolean(session.adPlaying)) {
+            await chrome.storage.session.set({
+              adPlaying,
+              ...(adPlaying ? { lastSubtitle: null } : {})
+            });
+            if (!isCacheOnly) {
+              await sendToOffscreen({
+                type: 'OFFSCREEN_MUTE_ASR',
+                muted: adPlaying || (!isMsePreload && Boolean(session.usingCache))
+              });
             }
           }
 
@@ -3268,7 +3284,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (!isCacheOnly && !isMsePreload) {
             await sendToOffscreen({
               type: 'OFFSCREEN_MUTE_ASR',
-              muted: usingCache
+              muted: usingCache || Boolean(session.adPlaying)
             });
           }
           await broadcastToExtensionViews({ type: 'SESSION_CHANGED' });
@@ -3309,7 +3325,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // with it, and the overlay never sent them again (no subtitles for the buffer).
           if (session.captureState === 'capturing' && !isCacheOnly) {
             if (isMsePreload) {
-              await sendToOffscreen({ type: 'OFFSCREEN_RESET' });
+              await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true });
             } else {
               await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
             }

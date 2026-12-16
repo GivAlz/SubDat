@@ -954,6 +954,17 @@
     return active.slice(-2).map((cue) => cuePageAt(cue, t, settings));
   }
 
+  function isYoutubeAdPlaying(video) {
+    const player =
+      (video && typeof video.closest === 'function' && video.closest('.html5-video-player')) ||
+      document.querySelector('.html5-video-player');
+    if (!player) return false;
+    return player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
+  }
+
+  let adObserver = null;
+  let lastObservedAdPlaying = false;
+
   function sendMediaSync(video, force = false) {
     if (!video || !video.isConnected || state.lookaheadViewer) return;
     const now = performance.now();
@@ -967,6 +978,8 @@
     const newMedia = mediaChanged || mediaKey !== syncedMediaKey;
     syncedMediaGen = mediaGen;
     syncedMediaKey = mediaKey;
+    const adPlaying = isYoutubeAdPlaying(video);
+    lastObservedAdPlaying = adPlaying;
 
     const synced = sendRuntimeMessage({
       type: 'MEDIA_SYNC',
@@ -976,6 +989,7 @@
       paused: Boolean(video.paused),
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       duration,
+      adPlaying,
       hasDrm: hasDrmOnPage(),
       audioLanguage: state.audioLanguage || null,
       audioLanguageLabel: state.audioLanguageLabel || ''
@@ -1178,6 +1192,11 @@
       boundVideo.removeEventListener('loadedmetadata', videoEventHandlers.onLoadedMetadata);
       boundVideo.removeEventListener('canplay', videoEventHandlers.onCanPlay);
     }
+    if (adObserver) {
+      adObserver.disconnect();
+      adObserver = null;
+    }
+    lastObservedAdPlaying = false;
     boundVideo = null;
     videoEventHandlers = null;
   }
@@ -1324,6 +1343,20 @@
       sendViewerSync(video, { force: true, seeked: false });
     } else {
       sendMediaSync(video, true);
+      const ytPlayer =
+        (typeof video.closest === 'function' && video.closest('.html5-video-player')) ||
+        document.querySelector('.html5-video-player');
+      if (ytPlayer && typeof MutationObserver === 'function') {
+        adObserver = new MutationObserver(() => {
+          if (!state.visible || boundVideo !== video) return;
+          const adNow = isYoutubeAdPlaying(video);
+          if (adNow !== lastObservedAdPlaying) {
+            lastObservedAdPlaying = adNow;
+            sendMediaSync(video, true);
+          }
+        });
+        adObserver.observe(ytPlayer, { attributes: true, attributeFilter: ['class'] });
+      }
     }
     refreshAudioLanguageAndSync();
     evaluateCachePlayback(video, true);

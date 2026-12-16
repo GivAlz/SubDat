@@ -681,7 +681,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         mseGeneration += 1;
         resetMseRun();
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'reset' }));
+          ws.send(JSON.stringify({
+            type: 'reset',
+            ...(message.keepSpeakers ? { keepSpeakers: true } : {})
+          }));
         }
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_MEDIA_SYNC' && mseMode) {
