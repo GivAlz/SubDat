@@ -1,7 +1,8 @@
 :root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0b1120); --card: light-dark(#fff, #131c31); --border: light-dark(#e2e8f0, #25334d); --text: light-dark(#0f172a, #f1f5f9); --muted: light-dark(#475569, #94a3b8); --accent: light-dark(#0f766e, #2dd4bf); --accent-text: light-dark(#fff, #042f2e); --danger: light-dark(#b91c1c, #f87171); --warn: light-dark(#92400e, #fbbf24); --warn-bg: light-dark(#fffbeb, #2c2008); }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
 main { max-width: 860px; margin: 0 auto; padding: 32px 20px; display: grid; gap: 16px; }
-header { display: flex; gap: 12px; align-items: center; }
+header { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.lang-picker { margin-inline-start: auto; }
 h1 { margin: 0; font-size: 22px; }
 h2 { margin: 0 0 8px; font-size: 16px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
