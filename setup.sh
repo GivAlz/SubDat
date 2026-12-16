@@ -9,15 +9,18 @@ SKIP_MODEL=0
 WITH_2B=0
 BACKEND=""
 MODEL_VARIANT="nano"
+MODEL_EXPLICIT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-model)
       SKIP_MODEL=1
+      MODEL_EXPLICIT=1
       shift
       ;;
     --with-2b)
       WITH_2B=1
+      MODEL_EXPLICIT=1
       shift
       ;;
     --backend)
@@ -26,7 +29,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --model)
       MODEL_VARIANT="${2:-nano}"
+      MODEL_EXPLICIT=1
       shift 2
+      ;;
+    -y|--yes)
+      MODEL_EXPLICIT=1
+      shift
       ;;
     -h|--help)
       cat <<'EOF'
@@ -37,12 +45,16 @@ Automatically sets up the native Cohere Transcribe 2.0 backend for this machine:
     plus vendor/cohere-asr.c (libcohere_asr_metal.a) for optional 2B Hybrid/Definitive modes
   - Other systems (Linux / WSL2 / x86_64): clones & builds antirez/cohere-asr.c (C11)
 
+When run interactively without model flags, setup.sh detects your hardware and lets you
+choose which model(s) to download.
+
 Options:
   --skip-model               Build the server binary only without downloading/exporting weights
   --with-2b                  Also download the ~4.3 GB Cohere Transcribe 2.0 2B model into
                              models/cohere-transcribe-2.0 for Hybrid / Definitive 2B modes
   --backend blas|cuda|rocm   Force a specific cohere-asr.c backend on non-macOS systems
   --model nano|2b            Primary model variant to download for cohere-asr.c (default: nano)
+  -y, --yes                  Non-interactive mode (accept defaults without prompting)
 EOF
       exit 0
       ;;
@@ -55,12 +67,106 @@ done
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+IS_APPLE_SILICON=0
+if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && -z "${BACKEND}" ]]; then
+  IS_APPLE_SILICON=1
+fi
+
+detect_ram_gb() {
+  if [[ "${OS}" == "Darwin" ]]; then
+    local bytes
+    bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    echo $(( bytes / 1073741824 ))
+  elif [[ -r /proc/meminfo ]]; then
+    awk '/^MemTotal:/ { printf "%d\n", ($2 + 524288) / 1048576 }' /proc/meminfo
+  else
+    echo 0
+  fi
+}
+
+if [[ "${MODEL_EXPLICIT}" -eq 0 && -t 0 ]]; then
+  RAM_GB="$(detect_ram_gb)"
+  HAS_GPU=0
+  HW_LABEL="${OS} (${ARCH})"
+  if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
+    HAS_GPU=1
+    HW_LABEL="macOS Apple Silicon (Metal)"
+  elif [[ "${BACKEND}" == "cuda" ]] || { [[ -z "${BACKEND}" ]] && command -v nvcc >/dev/null 2>&1; }; then
+    HAS_GPU=1
+    HW_LABEL="${OS} (${ARCH}, CUDA)"
+  elif [[ "${BACKEND}" == "rocm" ]] || { [[ -z "${BACKEND}" ]] && command -v hipcc >/dev/null 2>&1; }; then
+    HAS_GPU=1
+    HW_LABEL="${OS} (${ARCH}, ROCm)"
+  else
+    HW_LABEL="${OS} (${ARCH}, CPU)"
+  fi
+
+  RECOMMENDED=1
+  if [[ "${RAM_GB}" -ge 16 && "${HAS_GPU}" -eq 1 ]]; then
+    RECOMMENDED=2
+  fi
+
+  NANO_TAG=""
+  if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
+    CACHE_CHECK="${COHERE_METAL_DIR_OVERRIDE:-${HOME}/.cache/cohere-metal/nano}"
+    [[ -f "${CACHE_CHECK}/weights.bin" && -f "${CACHE_CHECK}/index.json" ]] && NANO_TAG=" [installed]"
+  else
+    [[ -f "${MODELS_DIR}/cohere-transcribe-2.0-nano/config.json" ]] && NANO_TAG=" [installed]"
+  fi
+  TWO_B_TAG=""
+  [[ -f "${MODELS_DIR}/cohere-transcribe-2.0/config.json" ]] && TWO_B_TAG=" [installed]"
+
+  REC1=""; REC2=""
+  [[ "${RECOMMENDED}" -eq 1 ]] && REC1=" [recommended]"
+  [[ "${RECOMMENDED}" -eq 2 ]] && REC2=" [recommended]"
+
+  echo ""
+  if [[ "${RAM_GB}" -gt 0 ]]; then
+    echo "Detected: ${HW_LABEL}, ${RAM_GB} GB RAM"
+  else
+    echo "Detected: ${HW_LABEL}"
+  fi
+  echo "Choose which transcription model(s) to download:"
+  echo "  1) Nano only (~0.9 GB) — fast, lightweight (8 GB+ RAM)${NANO_TAG}${REC1}"
+  echo "  2) Nano + 2B (~5.2 GB) — adds higher-accuracy Balanced & Max Live modes (16 GB+ RAM)${TWO_B_TAG}${REC2}"
+  if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
+    echo "  3) Skip model download (build server only)"
+    MAX_CHOICE=3
+  else
+    echo "  3) 2B only (~4.3 GB) — highest accuracy only (16 GB+ RAM)${TWO_B_TAG}"
+    echo "  4) Skip model download (build server only)"
+    MAX_CHOICE=4
+  fi
+
+  while true; do
+    read -r -p "Choice [${RECOMMENDED}]: " CHOICE
+    CHOICE="${CHOICE:-${RECOMMENDED}}"
+    if [[ "${CHOICE}" =~ ^[0-9]+$ && "${CHOICE}" -ge 1 && "${CHOICE}" -le "${MAX_CHOICE}" ]]; then
+      break
+    fi
+    echo "Please enter a number between 1 and ${MAX_CHOICE}."
+  done
+
+  case "${CHOICE}" in
+    1) WITH_2B=0; MODEL_VARIANT="nano" ;;
+    2) WITH_2B=1; MODEL_VARIANT="nano" ;;
+    3)
+      if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
+        SKIP_MODEL=1
+      else
+        WITH_2B=0; MODEL_VARIANT="2b"
+      fi
+      ;;
+    4) SKIP_MODEL=1 ;;
+  esac
+  echo ""
+fi
 
 mkdir -p "${VENDOR_DIR}" "${MODELS_DIR}"
 COHERE_ASR_DIR="${VENDOR_DIR}/cohere-asr.c"
 DOWNLOADED_2B=0
 
-if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && -z "${BACKEND}" ]]; then
+if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
   echo "==> Detected macOS Apple Silicon — setting up cohere-metal + cohere-asr.c Metal (optional 2B)"
 
   COHERE_METAL_DIR="${VENDOR_DIR}/cohere-metal"
