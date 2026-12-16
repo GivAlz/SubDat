@@ -128,14 +128,12 @@ if [[ "${MODEL_EXPLICIT}" -eq 0 && -t 0 ]]; then
   fi
   echo "Choose which transcription model(s) to download:"
   echo "  1) Nano only (~0.9 GB) — fast, lightweight (8 GB+ RAM)${NANO_TAG}${REC1}"
-  echo "  2) Nano + 2B (~5.2 GB) — adds higher-accuracy Balanced & Max Live modes (16 GB+ RAM)${TWO_B_TAG}${REC2}"
+  echo "  2) Both Nano and 2B (~5.2 GB) — fast live + higher-accuracy Balanced & Max Live modes (16 GB+ RAM)${TWO_B_TAG}${REC2}"
   if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
-    echo "  3) Skip model download (build server only)"
-    MAX_CHOICE=3
+    MAX_CHOICE=2
   else
     echo "  3) 2B only (~4.3 GB) — highest accuracy only (16 GB+ RAM)${TWO_B_TAG}"
-    echo "  4) Skip model download (build server only)"
-    MAX_CHOICE=4
+    MAX_CHOICE=3
   fi
 
   while true; do
@@ -150,14 +148,7 @@ if [[ "${MODEL_EXPLICIT}" -eq 0 && -t 0 ]]; then
   case "${CHOICE}" in
     1) WITH_2B=0; MODEL_VARIANT="nano" ;;
     2) WITH_2B=1; MODEL_VARIANT="nano" ;;
-    3)
-      if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
-        SKIP_MODEL=1
-      else
-        WITH_2B=0; MODEL_VARIANT="2b"
-      fi
-      ;;
-    4) SKIP_MODEL=1 ;;
+    3) WITH_2B=0; MODEL_VARIANT="2b" ;;
   esac
   echo ""
 fi
