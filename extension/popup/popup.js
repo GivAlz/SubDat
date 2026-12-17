@@ -969,6 +969,14 @@ async function browserEngineUsable() {
   return currentState.settings?.engine !== 'native' && browserModel?.state === 'ready';
 }
 
+const DEFAULT_SERVER_URL = 'http://127.0.0.1:8765';
+function activeServerUrl() {
+  const configured = currentState.settings?.serverUrl || DEFAULT_SERVER_URL;
+  return currentState.nativeServerUrl && configured === DEFAULT_SERVER_URL
+    ? currentState.nativeServerUrl
+    : configured;
+}
+
 async function checkServerHealth(serverUrl) {
   currentState.serverStatus = 'checking';
   els.offlineSetupLink.hidden = true;
@@ -981,6 +989,7 @@ async function checkServerHealth(serverUrl) {
     const resp = await fetch(toHealthUrl(serverUrl), { signal: controller.signal });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
+    if (typeof data?.backend !== 'string' || !data.backend.startsWith('cohere')) throw new Error('Not a subdat server');
     currentState.serverHealth = data;
     currentState.serverStatus = 'online';
 
@@ -1018,31 +1027,27 @@ async function checkServerHealth(serverUrl) {
 }
 
 // If the server is down, ask the service worker to launch it through the native
-// host, then wait for /health while the model loads.
-async function ensureServer(serverUrl) {
+// host and wait for it to report the bound port (preferred 8765 or ephemeral fallback).
+async function ensureServer(serverUrl = activeServerUrl()) {
   if (await checkServerHealth(serverUrl)) return true;
   const browserOk = currentState.serverStatus === 'browser';
   if (currentState.settings?.engine === 'browser' && browserOk) return true; // never auto-start native
+  if (!browserOk) {
+    els.serverPill.textContent = i18n.t('popup_pill_starting_server');
+    els.serverPill.className = 'pill pill-checking';
+    els.backendMeta.textContent = i18n.t('popup_meta_loading_model');
+  }
   const res = await chrome.runtime.sendMessage({ type: 'ENSURE_SERVER' }).catch((err) => ({ ok: false, error: err.message }));
   if (!res?.ok) {
+    currentState.nativeServerUrl = null;
     if (browserOk) return true; // silent: the browser engine can be used
+    els.serverPill.textContent = i18n.t('popup_pill_server_offline');
+    els.serverPill.className = 'pill pill-error';
     els.backendMeta.textContent = i18n.t('popup_meta_autostart_unavailable', res?.error || i18n.t('popup_unknown_error'));
     return false;
   }
-  els.serverPill.textContent = i18n.t('popup_pill_starting_server');
-  els.serverPill.className = 'pill pill-checking';
-  els.backendMeta.textContent = i18n.t('popup_meta_loading_model');
-  const deadline = Date.now() + 90000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1000));
-    try {
-      const resp = await fetch(toHealthUrl(serverUrl), { signal: AbortSignal.timeout(1000) });
-      if (resp.ok) break;
-    } catch {
-      // still loading
-    }
-  }
-  return checkServerHealth(serverUrl);
+  if (res.url) currentState.nativeServerUrl = res.url;
+  return checkServerHealth(activeServerUrl());
 }
 
 // Optional groups (lookahead, cachePlay); missing ones fall back to BUTTON_DEFAULTS: lookahead on, the only way to start on
@@ -1530,6 +1535,7 @@ async function refreshState() {
   if (!resp?.ok) return;
   currentState.settings = resp.settings;
   currentState.session = resp.session;
+  currentState.nativeServerUrl = resp.nativeServerUrl || null;
   applySettingsToForm(resp.settings);
   renderEngineChip();
   renderSession();
@@ -1574,7 +1580,7 @@ async function handleToggleCapture() {
       return;
     }
     els.toggleBtn.disabled = true;
-    const ok = await ensureServer(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+    const ok = await ensureServer(activeServerUrl());
     if (!ok) {
       els.errorBanner.hidden = false;
       els.errorBanner.textContent = i18n.t('popup_err_server_off');
@@ -2402,7 +2408,7 @@ function wireEvents() {
 
   els.engineSelect.addEventListener('change', async () => {
     await saveSetting({ engine: els.engineSelect.value });
-    await checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+    await checkServerHealth(activeServerUrl());
   });
   els.qualitySelect.addEventListener('change', async () => {
     await saveSetting({ qualityMode: els.qualitySelect.value });
@@ -2826,14 +2832,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderWordsBar();
     renderBenchmark();
     refreshState();
-    checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+    checkServerHealth(activeServerUrl());
   });
   renderStats();
   chrome.storage.onChanged.addListener((changes) => {
     if (changes.speedStats || changes.speedHistory) renderStats();
     if (changes.activeEngine) renderEngineChip();
     if (changes.settings?.newValue) showMaxLines(changes.settings.newValue.maxLines); // box edge dragged
-    if (changes.browserModel && currentState.serverStatus !== 'online') checkServerHealth(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+    if (changes.browserModel && currentState.serverStatus !== 'online') checkServerHealth(activeServerUrl());
     if (changes.transcribedSec || changes.activeMediaDuration) refreshState(); // "x% transcribed"
   });
   document.getElementById('stats-clear-btn').addEventListener('click', async () => {
@@ -2845,5 +2851,5 @@ document.addEventListener('DOMContentLoaded', async () => {
   resumeJob(); // "Test AI" moved here from the action popup
   await probeActiveTabCache();
   pollUntilMseAvailable();
-  await ensureServer(currentState.settings?.serverUrl || 'http://127.0.0.1:8765');
+  await ensureServer(activeServerUrl());
 });

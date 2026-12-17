@@ -1038,6 +1038,7 @@ typedef struct {
     const char *variant_2b;
     subdat_diarizer *diarizer;
     const char *diarization_backend;
+    char auth_token[128];
     int verbose;
 } shared_asr;
 
@@ -3459,12 +3460,7 @@ static void *client_thread(void *arg) {
     }
 
     if (strcmp(method, "OPTIONS") == 0) {
-        const char *resp =
-            "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: *\r\n"
-            "Connection: close\r\n\r\n";
+        const char *resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
         write_all(fd, resp, strlen(resp));
         close(fd);
         return NULL;
@@ -3475,6 +3471,38 @@ static void *client_thread(void *arg) {
     if (find_header_value((const char *)req_buf, "Upgrade", upgrade, sizeof(upgrade)) &&
         strcasecmp(upgrade, "websocket") == 0 &&
         find_header_value((const char *)req_buf, "Sec-WebSocket-Key", ws_key, sizeof(ws_key))) {
+
+        char origin[256] = {0};
+        bool bad_origin = find_header_value((const char *)req_buf, "Origin", origin, sizeof(origin)) &&
+                          strncmp(origin, "chrome-extension://", 19) != 0;
+        bool bad_token = false;
+        if (g_asr.auth_token[0] != '\0') {
+            const char *q = strchr(path, '?');
+            const char *tok = NULL;
+            while (q && *(q + 1)) {
+                const char *p = q + 1;
+                if (strncmp(p, "token=", 6) == 0) {
+                    tok = p + 6;
+                    break;
+                }
+                q = strchr(p, '&');
+            }
+            size_t tlen = tok ? strcspn(tok, "&") : 0;
+            size_t elen = strlen(g_asr.auth_token);
+            if (!tok || tlen != elen) {
+                bad_token = true;
+            } else {
+                unsigned char diff = 0;
+                for (size_t i = 0; i < elen; i++) diff |= (unsigned char)(tok[i] ^ g_asr.auth_token[i]);
+                bad_token = (diff != 0);
+            }
+        }
+        if (bad_origin || bad_token) {
+            const char *fb = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            write_all(fd, fb, strlen(fb));
+            close(fd);
+            return NULL;
+        }
 
         char accept_src[256];
         snprintf(accept_src, sizeof(accept_src), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key);
@@ -3611,7 +3639,6 @@ static void *client_thread(void *arg) {
             hdr, sizeof(hdr),
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: application/json; charset=utf-8\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n\r\n",
             body_len
@@ -3818,11 +3845,22 @@ int main(int argc, char **argv) {
     else if (g_asr.has_2b_available) status_2b = "lazy";
     else if (g_asr.nano_only) status_2b = "disabled";
 
-    fprintf(stderr,
-            "[subdat-server] Ready (%s / %s / %s / 2b: %s / diarization: %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
-            g_asr.backend, g_asr.variant, g_asr.has_timed ? "timed" : "untimed",
-            status_2b, g_asr.diarization_backend,
-            now_ms() - t0, host, port, host, port);
+    const char *port_file = getenv("SUBDAT_PORT_FILE");
+    if (port_file && !port_file[0]) port_file = NULL;
+
+    const char *token_file = getenv("SUBDAT_TOKEN_FILE");
+    if (token_file && token_file[0]) {
+        FILE *tf = fopen(token_file, "r");
+        if (tf) {
+            if (fgets(g_asr.auth_token, sizeof(g_asr.auth_token), tf)) {
+                size_t n = strlen(g_asr.auth_token);
+                while (n > 0 && (g_asr.auth_token[n - 1] == '\n' || g_asr.auth_token[n - 1] == '\r' || g_asr.auth_token[n - 1] == ' ')) {
+                    g_asr.auth_token[--n] = '\0';
+                }
+            }
+            fclose(tf);
+        }
+    }
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
@@ -3848,10 +3886,20 @@ int main(int argc, char **argv) {
     }
 
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        perror("bind");
-        close(listen_fd);
-        shared_asr_cleanup();
-        return 1;
+        if (errno == EADDRINUSE && port_file && port != 0) {
+            addr.sin_port = 0;
+            if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+                perror("bind");
+                close(listen_fd);
+                shared_asr_cleanup();
+                return 1;
+            }
+        } else {
+            perror("bind");
+            close(listen_fd);
+            shared_asr_cleanup();
+            return 1;
+        }
     }
 
     if (listen(listen_fd, 16) != 0) {
@@ -3859,6 +3907,33 @@ int main(int argc, char **argv) {
         close(listen_fd);
         shared_asr_cleanup();
         return 1;
+    }
+
+    struct sockaddr_in bound;
+    socklen_t bound_len = sizeof(bound);
+    int actual_port = (getsockname(listen_fd, (struct sockaddr *)&bound, &bound_len) == 0)
+        ? (int)ntohs(bound.sin_port)
+        : port;
+
+    if (actual_port != port) {
+        fprintf(stderr, "[subdat-server] Port %d unavailable; bound ephemeral port %d\n", port, actual_port);
+    }
+    fprintf(stderr,
+            "[subdat-server] Ready (%s / %s / %s / 2b: %s / diarization: %s) in %.0f ms. Listening on http://%s:%d (ws://%s:%d/ws)\n",
+            g_asr.backend, g_asr.variant, g_asr.has_timed ? "timed" : "untimed",
+            status_2b, g_asr.diarization_backend,
+            now_ms() - t0, host, actual_port, host, actual_port);
+
+    if (port_file) {
+        char tmp_path[PATH_MAX];
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", port_file);
+        const char *target = (n > 0 && (size_t)n < sizeof(tmp_path)) ? tmp_path : port_file;
+        FILE *pf = fopen(target, "w");
+        if (pf) {
+            fprintf(pf, "%d\n", actual_port);
+            fclose(pf);
+            if (target == tmp_path) rename(tmp_path, port_file);
+        }
     }
 
     for (;;) {

@@ -36,12 +36,19 @@ $('remove-btn').addEventListener('click', () => chrome.runtime.sendMessage({ typ
 
 // --- Native server health ---
 async function checkNative() {
-  const { settings } = await chrome.storage.local.get('settings');
-  const base = (settings?.serverUrl || DEFAULT_SERVER).replace(/\/+$/, '').replace(/\/health$/, '');
+  const [{ settings }, state] = await Promise.all([
+    chrome.storage.local.get('settings'),
+    chrome.runtime.sendMessage({ type: 'GET_STATE' }).catch(() => null)
+  ]);
+  const configured = settings?.serverUrl || DEFAULT_SERVER;
+  const raw = state?.nativeServerUrl && configured === DEFAULT_SERVER ? state.nativeServerUrl : configured;
+  const base = raw.replace(/\/+$/, '').replace(/\/health$/, '');
   const el = $('native-status');
   try {
     const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) });
     if (!r.ok) throw new Error(r.status);
+    const data = await r.json();
+    if (typeof data?.backend !== 'string' || !data.backend.startsWith('cohere')) throw new Error('not subdat');
     nativeKey = 'welcome_connected';
     el.className = 'badge';
   } catch {

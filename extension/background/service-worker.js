@@ -256,22 +256,64 @@ async function markCoveredAndTrack(...args) {
 // server and stops it when this port closes. An open native port also keeps the
 // service worker alive, so this variable survives until we disconnect.
 let nativeServerPort = null;
+let nativeServerUrl = null;
+let nativeServerToken = null;
+let nativeServerReady = null;
+const NATIVE_READY_TIMEOUT_MS = 90000;
+
+function usesNativeServerUrl(url) {
+  return Boolean(nativeServerUrl && (!url || url === DEFAULT_SETTINGS.serverUrl));
+}
+
+function effectiveServerUrl(url) {
+  return usesNativeServerUrl(url) ? nativeServerUrl : url || DEFAULT_SETTINGS.serverUrl;
+}
 
 async function ensureNativeServer() {
   await chrome.alarms.create(SERVER_IDLE_ALARM_NAME, { delayInMinutes: SERVER_IDLE_MINUTES });
-  if (nativeServerPort) return { ok: true };
+  if (nativeServerPort && nativeServerUrl) return { ok: true, url: nativeServerUrl };
+  if (nativeServerReady) return nativeServerReady;
   const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
   nativeServerPort = port;
-  // A missing/unregistered host fails asynchronously via onDisconnect.
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ ok: true }), 500);
+  // The host announces {"port": N} once the server is listening (preferred or ephemeral);
+  // a missing/unregistered host or startup failure surfaces via onDisconnect.
+  nativeServerReady = new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (nativeServerPort === port) nativeServerReady = null;
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      if (nativeServerPort === port) {
+        port.disconnect();
+        nativeServerPort = null;
+        nativeServerUrl = null;
+        nativeServerToken = null;
+      }
+      finish({ ok: false, error: i18n.t('err_native_host_exited') });
+    }, NATIVE_READY_TIMEOUT_MS);
+    port.onMessage.addListener((msg) => {
+      const p = msg?.port;
+      if (nativeServerPort === port && Number.isInteger(p) && p >= 1 && p <= 65535) {
+        nativeServerUrl = `http://127.0.0.1:${p}`;
+        nativeServerToken = typeof msg.token === 'string' && msg.token ? msg.token : null;
+        finish({ ok: true, url: nativeServerUrl });
+      }
+    });
     port.onDisconnect.addListener(() => {
       const error = chrome.runtime.lastError?.message || i18n.t('err_native_host_exited');
-      if (nativeServerPort === port) nativeServerPort = null;
-      clearTimeout(timer);
-      resolve({ ok: false, error });
+      if (nativeServerPort === port) {
+        nativeServerPort = null;
+        nativeServerUrl = null;
+        nativeServerToken = null;
+      }
+      finish({ ok: false, error });
     });
   });
+  return nativeServerReady;
 }
 
 async function handleServerIdleAlarm() {
@@ -282,6 +324,9 @@ async function handleServerIdleAlarm() {
   }
   nativeServerPort?.disconnect();
   nativeServerPort = null;
+  nativeServerUrl = null;
+  nativeServerToken = null;
+  nativeServerReady = null;
 }
 
 async function hasOffscreenDocument() {
@@ -363,6 +408,8 @@ async function buildOffscreenConfig(settings, forceStudio = false, isDrm = false
   const { browserModel } = await chrome.storage.local.get('browserModel');
   return {
     ...settings,
+    serverUrl: effectiveServerUrl(settings?.serverUrl),
+    serverToken: usesNativeServerUrl(settings?.serverUrl) ? nativeServerToken : null,
     browserModelState: browserModel?.state || 'none',
     language: asrLanguage || settings?.language || 'auto',
     studioMode: forceStudio ? true : Boolean(settings?.studioMode),
@@ -2156,7 +2203,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       switch (message.type) {
         case 'GET_STATE': {
           const [settings, session] = await Promise.all([getSettings(), getSession()]);
-          sendResponse({ ok: true, settings, session });
+          sendResponse({ ok: true, settings, session, nativeServerUrl });
           break;
         }
 
