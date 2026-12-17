@@ -1912,6 +1912,8 @@
       explainWordCard();
     } else if (action.type === 'wordUnit') {
       switchWordUnit(wordCardSeq, action.headword, 'user');
+    } else if (action.type === 'wordLang') {
+      switchWordLang(wordCardSeq, action.lang);
     }
   }
 
@@ -2090,15 +2092,33 @@
   }
 
   // WORD_LOOKUP for the open card (choose: a headword of result.alternatives); null on failure or when the card changed.
-  async function requestWordLookup(seq, choose = '', from = '') {
-    const { word, sentence, page } = state.wordCard;
+  async function requestWordLookup(seq, choose = '', from = '', lang = '') {
+    const { word, sentence, page, lang: cardLang } = state.wordCard;
     let res = null;
     try {
-      res = await chrome.runtime.sendMessage({ type: 'WORD_LOOKUP', word, sentence, choose, from, page: Boolean(page), pageLang: page?.lang || '' });
+      res = await chrome.runtime.sendMessage({
+        type: 'WORD_LOOKUP', word, sentence, choose, from, lang: lang || cardLang || '',
+        page: Boolean(page), pageLang: page?.lang || ''
+      });
     } catch {
       // Service worker unavailable
     }
     return seq === wordCardSeq && state.wordCard && res?.ok ? res.result : null;
+  }
+
+  // "Try <Lang>?" on an empty card: re-look up the word in the suggested language.
+  async function switchWordLang(seq, lang) {
+    if (seq !== wordCardSeq || state.wordCard?.status !== 'ready' || !lang) return;
+    patchWordCard(seq, { picking: i18n.t('card_looking_up') });
+    const result = await requestWordLookup(seq, '', '', lang);
+    if (!result) return patchWordCard(seq, { picking: '' });
+    const { saveState } = state.wordCard;
+    patchWordCard(seq, { lang, result, picking: '', saveState: saveState === 'saving' ? saveState : 'idle' });
+    markSavedWord(seq, { word: state.wordCard.word, lemma: result.entries?.[0]?.lemma, lang: result.lang, target: result.target });
+    if (!aiOn()) return;
+    wordAi.usable(result.lang, result.target).then((ok) => patchWordCard(seq, { canExplain: ok }));
+    if (result.ambiguous) await chooseWordUnit(seq);
+    pickWordMeaning(seq);
   }
 
   // "Also: …" (from 'user') or the AI's choice: the card shows that headword's entries instead.

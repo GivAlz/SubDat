@@ -507,3 +507,27 @@ export function detectTextLanguage(text) {
     isNonLatin: false
   };
 }
+
+// On an empty dictionary lookup, guess a different supported language from the surrounding text
+// (zero-network: fast stopword detector first, then an optional fallback such as chrome.i18n.detectLanguage).
+export async function detectLookupLanguage(text, currentLang, detectFallback = null) {
+  const sample = String(text || '').trim();
+  if (!sample) return '';
+  const pick = (raw) => {
+    const code = normalizeAudioLanguage(raw);
+    return code && code !== currentLang && COHERE_EXPLICIT_LANGUAGES.has(code) ? code : '';
+  };
+  const fast = pick(detectTextLanguage(sample)?.language);
+  if (fast) return fast;
+  if (typeof detectFallback !== 'function') return '';
+  try {
+    const res = await detectFallback(sample);
+    for (const item of res?.languages || []) {
+      const code = pick(item?.language);
+      if (code && (res.isReliable || (item?.percentage || 0) >= 50)) return code;
+    }
+  } catch {
+    // Ignore detector errors on short/unusual strings
+  }
+  return '';
+}

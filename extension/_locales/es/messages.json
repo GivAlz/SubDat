@@ -1080,8 +1080,12 @@
     "description": "Word card: dictionary lookup failed"
   },
   "card_no_entry": {
-    "message": "No se encontró ninguna entrada",
-    "description": "Word card: the dictionary has no entry for the word"
+    "message": "No se encontró ninguna entrada en $1",
+    "description": "Word card: the dictionary has no entry for the word. $1 = the language that was searched, e.g. 'Spanish'"
+  },
+  "card_try_lang": {
+    "message": "¿Probar en $1?",
+    "description": "Word card button: retry an empty lookup in a detected language. $1 = that language's name, e.g. 'German'"
   },
   "card_saved_before": {
     "message": "Guardada antes",
