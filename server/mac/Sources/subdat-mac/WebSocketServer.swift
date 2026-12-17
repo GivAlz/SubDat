@@ -123,7 +123,10 @@ final class LocalWebSocketServer {
 
     private let host: String
     private let port: UInt16
+    private let fallbackToEphemeral: Bool
+    private let authToken: String?
     private let healthProvider: HealthProvider
+    private let onListening: ((UInt16) -> Void)?
     private let onConnect: (WebSocketConnection) -> (
         onText: (String) -> Void,
         onBinary: (Data) -> Void,
@@ -133,7 +136,10 @@ final class LocalWebSocketServer {
     init(
         host: String,
         port: UInt16,
+        fallbackToEphemeral: Bool = false,
+        authToken: String? = nil,
         healthProvider: @escaping HealthProvider,
+        onListening: ((UInt16) -> Void)? = nil,
         onConnect: @escaping (WebSocketConnection) -> (
             onText: (String) -> Void,
             onBinary: (Data) -> Void,
@@ -142,7 +148,10 @@ final class LocalWebSocketServer {
     ) {
         self.host = host
         self.port = port
+        self.fallbackToEphemeral = fallbackToEphemeral
+        self.authToken = authToken
         self.healthProvider = healthProvider
+        self.onListening = onListening
         self.onConnect = onConnect
     }
 
@@ -170,10 +179,17 @@ final class LocalWebSocketServer {
             }
         }
 
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        let doBind: (inout sockaddr_in) -> Int32 = { a in
+            withUnsafePointer(to: &a) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
+        }
+        var bindRes = doBind(&addr)
+        if bindRes != 0 && errno == EADDRINUSE && fallbackToEphemeral && port != 0 {
+            addr.sin_port = 0
+            bindRes = doBind(&addr)
         }
         guard bindRes == 0 else {
             let err = errno
@@ -190,6 +206,15 @@ final class LocalWebSocketServer {
             Darwin.close(listenFD)
             throw NSError(domain: "subdat.socket", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
         }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let boundPort: UInt16 = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFD, $0, &boundLen)
+            }
+        } == 0 ? UInt16(bigEndian: boundAddr.sin_port) : port
+        onListening?(boundPort)
 
         while true {
             var clientAddr = sockaddr_in()
@@ -258,14 +283,7 @@ final class LocalWebSocketServer {
         }
 
         if method == "OPTIONS" {
-            let resp = """
-            HTTP/1.1 204 No Content\r
-            Access-Control-Allow-Origin: *\r
-            Access-Control-Allow-Methods: GET, OPTIONS\r
-            Access-Control-Allow-Headers: *\r
-            Connection: close\r
-            \r\n
-            """
+            let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
             let bytes = Array(resp.utf8)
             _ = bytes.withUnsafeBytes { writeAll(fd: fd, ptr: $0.baseAddress!, count: $0.count) }
             Darwin.close(fd)
@@ -274,6 +292,23 @@ final class LocalWebSocketServer {
 
         // WebSocket upgrade?
         if headers["upgrade"]?.lowercased() == "websocket", let wsKey = headers["sec-websocket-key"] {
+            let badOrigin = headers["origin"].map { !$0.hasPrefix("chrome-extension://") } ?? false
+            let badToken: Bool = {
+                guard let expected = authToken else { return false }
+                let query = path.split(separator: "?", maxSplits: 1).dropFirst().first ?? ""
+                let provided = query.split(separator: "&")
+                    .first { $0.hasPrefix("token=") }
+                    .map { String($0.dropFirst(6)) } ?? ""
+                return !Self.constantTimeEqual(provided, expected)
+            }()
+            if badOrigin || badToken {
+                let forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let fBytes = Array(forbidden.utf8)
+                _ = fBytes.withUnsafeBytes { writeAll(fd: fd, ptr: $0.baseAddress!, count: $0.count) }
+                Darwin.close(fd)
+                return
+            }
+
             let acceptInput = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             let sha1 = Insecure.SHA1.hash(data: Data(acceptInput.utf8))
             let accept = Data(sha1).base64EncodedString()
@@ -302,7 +337,6 @@ final class LocalWebSocketServer {
             let bodyData = Data(body.utf8)
             let resp = "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: application/json; charset=utf-8\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
                 "Content-Length: \(bodyData.count)\r\n" +
                 "Connection: close\r\n\r\n"
             var out = Data(resp.utf8)
@@ -316,6 +350,15 @@ final class LocalWebSocketServer {
         let nfBytes = Array(notFound.utf8)
         _ = nfBytes.withUnsafeBytes { writeAll(fd: fd, ptr: $0.baseAddress!, count: $0.count) }
         Darwin.close(fd)
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
     }
 
     private func runWebSocketLoop(

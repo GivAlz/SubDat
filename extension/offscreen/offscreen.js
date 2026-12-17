@@ -242,7 +242,7 @@ async function pickEngine() {
   const choice = currentConfig.engine || 'auto';
   if (choice === 'native' || choice === 'browser') return choice;
   const healthy = await fetch(toHealthUrl(currentConfig.serverUrl), { signal: AbortSignal.timeout(800) })
-    .then((r) => r.ok, () => false);
+    .then((r) => (r.ok ? r.json().then((d) => typeof d?.backend === 'string' && d.backend.startsWith('cohere'), () => false) : false), () => false);
   if (healthy) return 'native';
   return currentConfig.browserModelState === 'ready' ? 'browser' : null;
 }
@@ -325,7 +325,10 @@ async function connectWebSocket() {
   console.info(`[subdat] transcription engine: ${engine} (setting: ${currentConfig.engine || 'auto'})`);
 
   try {
-    ws = engine === 'browser' ? new BrowserEngine() : new WebSocket(wsUrl);
+    const connectUrl = currentConfig.serverToken
+      ? `${wsUrl}${wsUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(currentConfig.serverToken)}`
+      : wsUrl;
+    ws = engine === 'browser' ? new BrowserEngine() : new WebSocket(connectUrl);
   } catch (err) {
     notifyServiceWorker({
       type: 'OFFSCREEN_WS_STATE',

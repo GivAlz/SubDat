@@ -120,8 +120,11 @@ if diarizationDisabled {
     stderrPrint("[subdat-mac] Speaker diarization backend: \(diarizerBackend)")
 }
 
-stderrPrint(String(format: "[subdat-mac] Ready on %@ (%.0f ms). Listening on http://%@:%u (ws://%@:%u/ws)",
-                   engine.device.name, loadMs, host, port, host, port))
+let portFile = ProcessInfo.processInfo.environment["SUBDAT_PORT_FILE"].flatMap { $0.isEmpty ? nil : $0 }
+let authToken: String? = ProcessInfo.processInfo.environment["SUBDAT_TOKEN_FILE"]
+    .flatMap { $0.isEmpty ? nil : try? String(contentsOfFile: $0, encoding: .utf8) }
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .flatMap { $0.isEmpty ? nil : $0 }
 
 let engineQueue = DispatchQueue(label: "subdat.cohere-metal.engine", qos: .userInteractive)
 let languages = ["auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
@@ -157,7 +160,19 @@ let makeHealthJSON: () -> String = {
 let server = LocalWebSocketServer(
     host: host,
     port: port,
+    fallbackToEphemeral: portFile != nil,
+    authToken: authToken,
     healthProvider: makeHealthJSON,
+    onListening: { actualPort in
+        if actualPort != port {
+            stderrPrint("[subdat-mac] Port \(port) unavailable; bound ephemeral port \(actualPort)")
+        }
+        stderrPrint(String(format: "[subdat-mac] Ready on %@ (%.0f ms). Listening on http://%@:%u (ws://%@:%u/ws)",
+                           engine.device.name, loadMs, host, actualPort, host, actualPort))
+        if let portFile {
+            try? "\(actualPort)\n".write(toFile: portFile, atomically: true, encoding: .utf8)
+        }
+    },
     onConnect: { conn in
         stderrPrint("[subdat-mac] Client connected")
         let session = TranscriberSession(
