@@ -1519,7 +1519,7 @@ function applySettingsToForm(settings) {
   els.wordAiBackgroundToggle.checked = settings.wordAiBackgroundNotes === true;
   els.wordAiBackgroundToggle.disabled = !els.wordAiToggle.checked;
   els.wordTargetSelect.value = settings.wordTargetLang || 'en';
-  els.uiLangSelect.value = settings.uiLang || 'auto';
+  els.uiLangSelect.value = i18n.UI_LANGS.includes(settings.uiLang) ? settings.uiLang : i18n.lang();
   els.wordAiEngineSelect.value = settings.wordAiEngine || 'builtin';
   els.wordAiLocalApi.value = settings.wordAiLocalApi || 'ollama';
   els.wordAiLocalUrl.value = settings.wordAiLocalUrl || LOCAL_AI_URLS.ollama;
