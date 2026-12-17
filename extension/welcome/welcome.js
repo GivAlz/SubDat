@@ -71,7 +71,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.browserModel) renderModel(changes.browserModel.newValue);
   if (changes.settings?.newValue) {
-    $('ui-lang-select').value = changes.settings.newValue.uiLang || 'auto';
+    const u = changes.settings.newValue.uiLang;
+    $('ui-lang-select').value = i18n.UI_LANGS.includes(u) ? u : i18n.lang();
     $('engine-select').value = changes.settings.newValue.engine || 'auto';
   }
 });
@@ -82,7 +83,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   lastModel = browserModel;
   applyLanguage();
   i18n.onChange(applyLanguage);
-  $('ui-lang-select').value = settings?.uiLang || 'auto';
+  $('ui-lang-select').value = i18n.UI_LANGS.includes(settings?.uiLang) ? settings.uiLang : i18n.lang();
   $('engine-select').value = settings?.engine || 'auto';
   checkNative();
   setInterval(checkNative, 5000);
