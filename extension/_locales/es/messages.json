@@ -1794,8 +1794,8 @@
     "message": "Requiere un poco más de configuración, pero es mucho más rápida, añade colores por hablante y permite usar el modelo 2B más grande."
   },
   "welcome_step_clone": {
-    "message": "Clona el repositorio de SubDat.",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 1"
+    "message": "Descarga o clona SubDat desde $1.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 1; $1 = clickable link to the GitHub repository"
   },
   "welcome_step_run": {
     "message": "Ejecuta $1",

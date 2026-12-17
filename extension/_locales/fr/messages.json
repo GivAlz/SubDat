@@ -1794,8 +1794,8 @@
     "message": "Demande un peu plus de configuration, mais fonctionne beaucoup plus vite, ajoute les couleurs des locuteurs et permet d’utiliser le grand modèle 2B."
   },
   "welcome_step_clone": {
-    "message": "Clonez le dépôt SubDat.",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 1"
+    "message": "Téléchargez ou clonez SubDat depuis $1.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 1; $1 = clickable link to the GitHub repository"
   },
   "welcome_step_run": {
     "message": "Exécutez $1",

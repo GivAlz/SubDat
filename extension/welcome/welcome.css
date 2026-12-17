@@ -9,6 +9,7 @@ h2 { margin: 0 0 8px; font-size: 16px; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
 .muted { color: var(--muted); }
 .row { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+a { color: var(--accent); }
 button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
 button.link { background: none; border: none; color: var(--muted); text-decoration: underline; padding: 0; }
