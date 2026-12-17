@@ -1794,8 +1794,8 @@
     "message": "Takes a bit more setup, but runs much faster, adds speaker colors, and lets you use the bigger 2B model."
   },
   "welcome_step_clone": {
-    "message": "Clone the SubDat repository.",
-    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 1"
+    "message": "Download or clone SubDat from $1.",
+    "description": "Welcome / setup page (opened at install and from the popup's setup link): install step 1; $1 = clickable link to the GitHub repository"
   },
   "welcome_step_run": {
     "message": "Run $1",
