@@ -8,6 +8,7 @@ import {
   normalizeAudioLanguage,
   resolveEffectiveLanguages,
   detectTextLanguage,
+  detectLookupLanguage,
   COHERE_EXPLICIT_LANGUAGES
 } from './lang-detect.js';
 import '../i18n.js'; // globalThis.__subdatI18n
@@ -2361,13 +2362,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'WORD_LOOKUP': {
           const [settings, session] = await Promise.all([getSettings(), getSession()]);
           let { cacheLanguage: sourceLang } = getSessionEffectiveLanguages(settings, session);
+          const explicitLang = normalizeAudioLanguage(message.lang);
+          if (explicitLang) sourceLang = explicitLang;
           // A web page's word: its own language (the sentence, else the page's lang attribute), not the subtitles'.
-          if (message.page) sourceLang = detectTextLanguage(message.sentence || message.word)?.language || message.pageLang || 'en';
+          else if (message.page) sourceLang = detectTextLanguage(message.sentence || message.word)?.language || message.pageLang || 'en';
           if (sourceLang === 'auto') sourceLang = detectTextLanguage(message.sentence || message.word)?.language || 'en';
           const result = await lookupInContext({
             word: message.word, sentence: message.sentence || '', sourceLang, targetLang: settings.wordTargetLang || 'en',
             choose: message.choose || '', from: message.from || ''
           });
+          if (!result.entries.length && !explicitLang) {
+            const cld = typeof chrome?.i18n?.detectLanguage === 'function' ? (t) => chrome.i18n.detectLanguage(t) : null;
+            const suggestedLang = await detectLookupLanguage(message.sentence || message.word, result.lang, cld);
+            if (suggestedLang) return sendResponse({ ok: true, result: { ...result, suggestedLang } });
+          }
           sendResponse({ ok: true, result });
           break;
         }

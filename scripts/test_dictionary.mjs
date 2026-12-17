@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { lookupWord, kaikkiUrl, wordCandidates, headGrammar } from '../extension/background/dictionary.js';
+import { detectLookupLanguage } from '../extension/background/lang-detect.js';
 
 const dir = new URL('../tests/fixtures/kaikki/', import.meta.url);
 const FIXTURES = {
@@ -150,5 +151,44 @@ await assert.rejects(lookupWord({
   word: 'nuovo', sourceLang: 'it', targetLang: 'de',
   fetchImpl: async () => { throw new TypeError('Failed to fetch'); }
 }));
+
+// Empty-lookup language suggestion (stopword detector first, optional CLD fallback for short snippets)
+{
+  let fallbackCalls = 0;
+  const stub = (res) => async () => { fallbackCalls++; return res; };
+  assert.equal(
+    await detectLookupLanguage('Das schafft endlich schnelle Abhilfe für das Problem.', 'es', stub({ isReliable: true, languages: [{ language: 'fr', percentage: 100 }] })),
+    'de',
+    'German sentence detected without calling fallback'
+  );
+  assert.equal(fallbackCalls, 0);
+  assert.equal(
+    await detectLookupLanguage('Abhilfe schaffen', 'es', stub({ isReliable: false, languages: [{ language: 'de-DE', percentage: 100 }] })),
+    'de',
+    'short snippet uses fallback and normalizes BCP-47'
+  );
+  assert.equal(fallbackCalls, 1);
+  assert.equal(
+    await detectLookupLanguage('Das schafft endlich schnelle Abhilfe für das Problem.', 'de', stub({ isReliable: true, languages: [{ language: 'de', percentage: 100 }] })),
+    '',
+    'never suggests the language just searched'
+  );
+  assert.equal(
+    await detectLookupLanguage('Abhilfe', 'es', stub({ isReliable: true, languages: [{ language: 'sv', percentage: 90 }, { language: 'und', percentage: 10 }] })),
+    '',
+    'ignores unsupported and undetermined languages'
+  );
+  assert.equal(
+    await detectLookupLanguage('Abhilfe', 'es', stub({ isReliable: false, languages: [{ language: 'de', percentage: 30 }] })),
+    '',
+    'ignores low-confidence unreliable fallback'
+  );
+  assert.equal(
+    await detectLookupLanguage('Abhilfe', 'es', async () => { throw new Error('boom'); }),
+    '',
+    'swallows fallback errors'
+  );
+  assert.equal(await detectLookupLanguage('   ', 'es', stub({ isReliable: true, languages: [{ language: 'de', percentage: 100 }] })), '');
+}
 
 console.log('DICTIONARY-OK');

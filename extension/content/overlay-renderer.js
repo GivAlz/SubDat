@@ -25,7 +25,7 @@
  *                 balanced },       // balanced: cached cues, laid out in even, centered lines
  *     wordLookup: boolean,         // double-clicking a caption word asks for a lookup
  *     wordCard: null | { word, sentence, status: 'loading' | 'ready' | 'error', error,
- *                        result: null | { lang, target, fallbackNote,
+ *                        result: null | { lang, target, fallbackNote, suggestedLang,
  *                                         entries: [{ lemma, pos, formNote, grammar, fits, translations: [{ text, sense, picked }], definitions: [{ text, picked }] }],
  *                                         unit, alternatives: [{ headword, kind }] },  // multi-word unit (dictionary.js lookupInContext)
  *                        saveState: 'idle' | 'saving' | 'saved' | 'error',
@@ -50,6 +50,7 @@
  *   { type: 'wordSave' }
  *   { type: 'wordExplain' }                        // "Explain with AI"
  *   { type: 'wordUnit', headword }                 // "Also: …": look the word up as this headword instead
+ *   { type: 'wordLang', lang }                     // "Try <Lang>?": retry an empty lookup in another language
  *
  * Pure layout helpers are also exposed as globalThis.__subdatOverlayLayout.
  */
@@ -1311,6 +1312,7 @@
         else if (action === 'save') onAction({ type: 'wordSave' });
         else if (action === 'explain') onAction({ type: 'wordExplain' });
         else if (action === 'unit') onAction({ type: 'wordUnit', headword: e.target.closest('button').dataset.headword });
+        else if (action === 'lang') onAction({ type: 'wordLang', lang: e.target.closest('button').dataset.lang });
       });
     }
 
@@ -1370,7 +1372,14 @@
       } else if (card.status === 'error') {
         addEl(cardEl, 'p', 'wc-error', card.error || i18n.t('card_lookup_failed'));
       } else if (entries.length === 0) {
-        addEl(cardEl, 'p', 'wc-muted', i18n.t('card_no_entry'));
+        const p = addEl(cardEl, 'p', 'wc-muted', i18n.t('card_no_entry', i18n.langName(result?.lang || 'en')));
+        if (result?.suggestedLang) {
+          p.append(' ');
+          const btn = addEl(p, 'button', 'tool-btn wc-alt', i18n.t('card_try_lang', i18n.langName(result.suggestedLang)));
+          btn.type = 'button';
+          btn.dataset.action = 'lang';
+          btn.dataset.lang = result.suggestedLang;
+        }
       }
       if (card.saved) {
         const n = card.saved.times;
