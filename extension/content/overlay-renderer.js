@@ -92,7 +92,44 @@
   function clampOpacity(value) {
     const num = Number(value);
     if (!Number.isFinite(num)) return 0.82;
-    return Math.max(0.1, Math.min(1, num));
+    return Math.max(0, Math.min(1, num));
+  }
+
+  // Keep the empty caption box mounted briefly across short cue gaps (e.g. 0.04-0.3 s) so it doesn't flicker.
+  const BOX_HIDE_DELAY_MS = 400;
+  function createBoxHold(onChange, delayMs = BOX_HIDE_DELAY_MS, setT = setTimeout, clearT = clearTimeout) {
+    let hadCaptions = false;
+    let timer = null;
+    const reset = (keepHad) => {
+      if (timer !== null) {
+        clearT(timer);
+        timer = null;
+      }
+      if (!keepHad) hadCaptions = false;
+      onChange(false);
+    };
+    return {
+      update({ hasCaptions, canHold }) {
+        if (hasCaptions) {
+          hadCaptions = true;
+          reset(true);
+          return;
+        }
+        if (canHold && hadCaptions) {
+          onChange(true);
+          if (timer === null) {
+            timer = setT(() => {
+              timer = null;
+              hadCaptions = false;
+              onChange(false);
+            }, delayMs);
+          }
+          return;
+        }
+        reset(false);
+      },
+      clear: () => reset(false)
+    };
   }
 
   function clampCaptionWidth(value) {
@@ -611,7 +648,9 @@
     pageRanges,
     layoutCaptionLines,
     computeDisplayLines,
-    cuePageAt
+    cuePageAt,
+    BOX_HIDE_DELAY_MS,
+    createBoxHold
   };
 
   // mode: 'windowed' (the engine's instance in the top frame) or 'fullscreen' (the
@@ -633,6 +672,9 @@
     let position = null; // { x, y } once user drags; renderer-local, not persisted
     let lastRenderedSpeakerId = null;
     let speakerEpoch = 0;
+    const boxHold = createBoxHold((holding) => {
+      if (linesEl) linesEl.classList.toggle('is-holding', holding);
+    });
 
     function ensureOverlay() {
       if (hostEl && document.contains(hostEl)) return;
@@ -876,8 +918,22 @@
               text-align: center;
             }
 
-            .caption-box.has-captions {
+            .caption-box.has-captions,
+            .caption-box.is-holding {
               min-block-size: calc(var(--subdat-font-size) * 1.36 * var(--subdat-min-lines, 2) + 24px);
+            }
+
+            .caption-box.is-no-box {
+              background: transparent;
+              border-color: transparent;
+              box-shadow: none;
+              text-shadow:
+                0 1px 2px rgba(0, 0, 0, 0.98),
+                0 0 8px rgba(0, 0, 0, 0.92),
+                1px 1px 0 rgba(0, 0, 0, 0.9),
+                -1px -1px 0 rgba(0, 0, 0, 0.9),
+                1px -1px 0 rgba(0, 0, 0, 0.9),
+                -1px 1px 0 rgba(0, 0, 0, 0.9);
             }
 
             .overlay.is-drm .caption-box {
@@ -885,7 +941,7 @@
               -webkit-user-select: none;
             }
 
-            .caption-box:empty {
+            .caption-box:empty:not(.is-holding) {
               display: none;
             }
 
@@ -1509,6 +1565,7 @@
       }
 
       if (!model.visible) {
+        boxHold.clear();
         if (cardEl) renderWordCard(null);
         if (containerEl) containerEl.classList.add('is-hidden');
         if (hostEl && typeof hostEl.hidePopover === 'function') {
@@ -1535,7 +1592,8 @@
       } else {
         hostEl.style.removeProperty('--subdat-caption-width');
       }
-      hostEl.style.setProperty('--subdat-bg-alpha', String(clampOpacity(settings.overlayOpacity)));
+      const alpha = clampOpacity(settings.overlayOpacity);
+      hostEl.style.setProperty('--subdat-bg-alpha', String(alpha));
       hostEl.style.setProperty('--subdat-min-lines', String(clampMaxLines(settings.maxLines)));
 
       const dot = shadowRoot.querySelector('.dot');
@@ -1564,10 +1622,12 @@
 
       linesEl.textContent = '';
       linesEl.classList.toggle('has-captions', hasSubtitles && !model.message);
+      linesEl.classList.toggle('is-no-box', alpha === 0);
       // Cached cues never change under the reader, so they sit centered; live text grows.
       linesEl.classList.toggle('is-centered', Boolean(settings.balanced));
 
       if (model.message) {
+        boxHold.clear();
         const span = document.createElement('span');
         span.className = model.message.kind === 'error' ? 'line-status is-error' : 'line-status';
         span.textContent = model.message.text;
@@ -1577,13 +1637,17 @@
 
       if (!hasSubtitles) {
         if (showInitialWaitingState) {
+          boxHold.clear();
           const span = document.createElement('span');
           span.className = 'line-status';
           span.textContent = model.idleText;
           linesEl.appendChild(span);
+        } else {
+          boxHold.update({ hasCaptions: false, canHold: !model.cardOnly });
         }
         return;
       }
+      boxHold.update({ hasCaptions: true, canHold: false });
 
       const fragment = document.createDocumentFragment();
       for (const line of visibleLines) {
@@ -1635,6 +1699,7 @@
     document.addEventListener('fullscreenchange', onFullscreenChange);
 
     function destroy() {
+      boxHold.clear();
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('click', onOutsideClick, true);
       if (hostEl) hostEl.remove();

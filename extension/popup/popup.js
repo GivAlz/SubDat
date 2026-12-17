@@ -1495,7 +1495,7 @@ function applySettingsToForm(settings) {
   showMaxLines(settings.maxLines);
   els.fontRange.value = String(settings.fontSize || 22);
   els.fontValue.textContent = `${settings.fontSize || 22} px`;
-  const opacityPct = Math.max(30, Math.min(100, Math.round((settings.overlayOpacity ?? 0.82) * 100)));
+  const opacityPct = Math.max(0, Math.min(100, Math.round((settings.overlayOpacity ?? 0.82) * 100)));
   els.opacityRange.value = String(opacityPct);
   els.opacityValue.textContent = `${opacityPct}%`;
   els.scriptFilterToggle.checked = settings.scriptFilter !== false;

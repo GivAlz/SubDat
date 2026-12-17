@@ -65,7 +65,7 @@ const checks = {
     assert.deepEqual([L.clampMaxLines(99), L.clampMaxLines(-5), L.clampMaxLines('x'), L.clampMaxLines(null)], [5, 2, 2, 2]);
     assert.deepEqual([L.clampMaxCharsPerLine(999), L.clampMaxCharsPerLine(1), L.clampMaxCharsPerLine(NaN)], [120, 16, 42]);
     assert.deepEqual([L.clampFontSize(99), L.clampFontSize(1)], [44, 14]);
-    assert.deepEqual([L.clampOpacity(5), L.clampOpacity(0)], [1, 0.1]);
+    assert.deepEqual([L.clampOpacity(5), L.clampOpacity(-1), L.clampOpacity(0), L.clampOpacity(NaN)], [1, 0, 0, 0.82]);
     assert.deepEqual([L.clampCaptionWidth(10), L.clampCaptionWidth(9999), L.clampCaptionWidth(null)], [240, Math.round(1280 * 0.98), null]);
   },
   'long cached cue: every word is on screen at some time'() {
@@ -247,6 +247,50 @@ const checks = {
     assert.equal(L.frameLooksOk(frame((i) => (i % 32 < 12 ? [5, 5, 5] : [8, 8, 8]))), false, 'nearly black with noise');
     assert.equal(L.frameLooksOk(frame((i) => [(i * 7) % 256, (i * 3) % 200, 90])), true, 'varied scene');
     assert.equal(L.frameLooksOk(frame((i) => (Math.floor(i / 32) < 9 ? [30, 60, 120] : [200, 180, 140]))), true, 'sky and sand');
+  },
+  'box hold: brief cue gaps keep the box, longer gaps hide it, repeated empty renders do not reset the timer'() {
+    let holding = false;
+    let scheduled = null;
+    let nextId = 1;
+    let sets = 0;
+    const setT = (fn, ms) => { sets++; scheduled = { id: nextId++, fn, ms }; return scheduled.id; };
+    const clearT = (id) => { if (scheduled?.id === id) scheduled = null; };
+    const hold = L.createBoxHold((v) => { holding = v; }, 400, setT, clearT);
+
+    // Never holds before the first caption.
+    hold.update({ hasCaptions: false, canHold: true });
+    assert.equal(holding, false);
+    assert.equal(scheduled, null);
+
+    // Caption -> empty gap holds without resetting the timer on repeated renders.
+    hold.update({ hasCaptions: true, canHold: false });
+    assert.equal(holding, false);
+    hold.update({ hasCaptions: false, canHold: true });
+    assert.equal(holding, true);
+    assert.equal(scheduled?.ms, 400);
+    hold.update({ hasCaptions: false, canHold: true });
+    assert.equal(sets, 1, 'timer not restarted on repeat empty render');
+
+    // Next caption cancels the timer before it fires.
+    hold.update({ hasCaptions: true, canHold: false });
+    assert.equal(holding, false);
+    assert.equal(scheduled, null);
+
+    // Long gap expires and releases the box (and stays off on further empty renders).
+    hold.update({ hasCaptions: false, canHold: true });
+    const pending = scheduled.fn;
+    scheduled = null;
+    pending();
+    assert.equal(holding, false);
+    assert.equal(scheduled, null);
+    hold.update({ hasCaptions: false, canHold: true });
+    assert.equal(holding, false);
+
+    // Clear / canHold=false drops immediately.
+    hold.update({ hasCaptions: true, canHold: false });
+    hold.update({ hasCaptions: false, canHold: false });
+    assert.equal(holding, false);
+    assert.equal(scheduled, null);
   },
 };
 
