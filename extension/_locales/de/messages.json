@@ -4,7 +4,7 @@
     "description": "Extension name (Chrome Web Store, toolbar tooltip). Keep \"SubDat\"."
   },
   "appDescription": {
-    "message": "Echtzeit-Untertitel auf dem Gerät für jeden Browser-Tab mit Cohere Transcribe 2.0 (cohere-metal unter macOS, cohere-asr.c auf anderen Systemen).",
+    "message": "Echtzeit-Untertitel lokal im Browser für jeden Tab, mit Wörterbuch und Vokabelliste.",
     "description": "Extension description in the Chrome Web Store. Keep product names."
   },
   "settings_languages": {

@@ -4,7 +4,7 @@
     "description": "Extension name (Chrome Web Store, toolbar tooltip). Keep \"SubDat\"."
   },
   "appDescription": {
-    "message": "Subtítulos en tiempo real y en tu dispositivo para cualquier pestaña del navegador, con Cohere Transcribe 2.0 (cohere-metal en macOS, cohere-asr.c en otros sistemas).",
+    "message": "Subtítulos en tiempo real y en tu dispositivo para cualquier pestaña, con diccionario y vocabulario.",
     "description": "Extension description in the Chrome Web Store. Keep product names."
   },
   "settings_languages": {
