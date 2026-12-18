@@ -1760,8 +1760,14 @@
     sendRuntimeMessage({ type: 'RENDER_MODEL_RELAY', model });
   }
 
-  // Same-document fullscreen switches the size settings.
-  document.addEventListener('fullscreenchange', scheduleRender);
+  // Same-document fullscreen switches the size settings, and during live tabCapture
+  // Chromium confines requestFullscreen() to the tab; notify the worker to mirror it.
+  document.addEventListener('fullscreenchange', () => {
+    scheduleRender();
+    if (!orphaned) {
+      sendRuntimeMessage({ type: 'TAB_FULLSCREEN_CHANGE', active: Boolean(document.fullscreenElement) });
+    }
+  });
 
   // Everything the renderer needs to draw one frame; see overlay-renderer.js for the shape.
   function buildRenderModel() {
