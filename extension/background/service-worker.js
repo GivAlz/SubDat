@@ -13,6 +13,7 @@ import {
 } from './lang-detect.js';
 import '../i18n.js'; // globalThis.__subdatI18n
 import { mediaPageChanged } from './media-nav.js';
+import { createCapturedFullscreenController } from './captured-fullscreen.js';
 import { saveWord, applyAiNotes, cleanFilmTitle, noteFilm, filmIdOf, WORDS_UPDATE_OPS } from './word-store.js';
 import { lookupInContext } from './dictionary.js';
 import { askLLM, listModels, GEMINI_MODEL } from './llm.js';
@@ -48,6 +49,12 @@ const PAGE_DBLCLICK_SCRIPT_ID = 'subdat-page-dblclick';
 const ALL_SITES = ['https://*/*', 'http://*/*']; // optional grant behind Option + double-click lookups
 const DYNAMIC_FRAME_RENDERER_ID = 'subdat-frame-renderer';
 const FULLSCREEN_FRAMES_KEY = 'subdatFullscreenFrames'; // { [tabId]: frameId } of a fullscreen frame renderer
+const capturedFullscreen = createCapturedFullscreenController({
+  getSession,
+  storage: chrome.storage.session,
+  tabs: chrome.tabs,
+  windows: chrome.windows
+});
 
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:8765',
@@ -1731,6 +1738,7 @@ async function stopCapture({ closedTabId = null } = {}) {
   const wasCacheOnly = session.captureMode === 'cache-only';
   const wasLookahead = session.captureMode === 'lookahead';
   await chrome.storage.session.set({ captureState: 'stopping' });
+  await capturedFullscreen.clear(prevTabId);
 
   try {
     if (!wasCacheOnly && (await hasOffscreenDocument())) {
@@ -2132,7 +2140,10 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
-  if (changeInfo.status === 'loading') await forgetFullscreenFrame(updatedTabId);
+  if (changeInfo.status === 'loading') {
+    await forgetFullscreenFrame(updatedTabId);
+    await capturedFullscreen.clear(updatedTabId);
+  }
   if (changeInfo.url) {
     // The captured tab went to another page or video (also YouTube SPA navigation): the
     // overlay, MSE hook and media timeline of the old page are gone, so end the session.
@@ -2184,6 +2195,7 @@ chrome.tabs.onUpdated.addListener(async (updatedTabId, changeInfo, tab) => {
 chrome.tabs.onRemoved.addListener(async (closedTabId) => {
   await handleDrmTabClosed(closedTabId);
   await forgetFullscreenFrame(closedTabId);
+  await capturedFullscreen.clear(closedTabId);
   const session = await getSession();
   if (session.captureState === 'idle') return;
   const isTrackedTab =
@@ -2192,6 +2204,15 @@ chrome.tabs.onRemoved.addListener(async (closedTabId) => {
     session.viewerTabId === closedTabId;
   if (isTrackedTab) {
     await stopCapture({ closedTabId });
+  }
+});
+
+chrome.tabCapture?.onStatusChanged?.addListener((info) => {
+  if (!info || info.tabId == null) return;
+  if (info.status === 'active' && typeof info.fullscreen === 'boolean') {
+    capturedFullscreen.sync(info.tabId, info.fullscreen);
+  } else if (info.status === 'stopped' || info.status === 'error') {
+    capturedFullscreen.clear(info.tabId);
   }
 });
 
@@ -2241,6 +2262,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'TAB_FULLSCREEN_CHANGE': {
+          if (sender.tab?.id != null && sender.frameId === 0) {
+            await capturedFullscreen.sync(sender.tab.id, Boolean(message.active));
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+
         // Fullscreen frame renderer <-> top-frame engine (frame 0), see overlay-frame-host.js.
         case 'FRAME_RENDERER_FULLSCREEN': {
           const tabId = sender.tab?.id;
@@ -2259,6 +2288,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           await chrome.storage.session.set({ [FULLSCREEN_FRAMES_KEY]: frames });
           await sendToTab(tabId, { type: 'FULLSCREEN_RENDERER_STATE', active: Boolean(message.active) }, { frameId: 0 });
+          await capturedFullscreen.sync(tabId, Boolean(message.active));
           sendResponse({ ok: true });
           break;
         }
