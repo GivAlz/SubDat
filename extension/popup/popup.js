@@ -98,7 +98,15 @@ const els = {
   backendMeta: document.getElementById('backend-meta'),
   engineSelect: document.getElementById('engine-select'),
   engineChip: document.getElementById('engine-chip'),
-  offlineSetupLink: document.getElementById('offline-setup-link')
+  offlineSetupLink: document.getElementById('offline-setup-link'),
+  browserModelDownloadBtn: document.getElementById('browser-model-download-btn'),
+  browserModelStopBtn: document.getElementById('browser-model-stop-btn'),
+  browserModelReady: document.getElementById('browser-model-ready'),
+  browserModelRemoveBtn: document.getElementById('browser-model-remove-btn'),
+  browserModelProgressWrap: document.getElementById('browser-model-progress-wrap'),
+  browserModelProgress: document.getElementById('browser-model-progress'),
+  browserModelProgressText: document.getElementById('browser-model-progress-text'),
+  browserModelError: document.getElementById('browser-model-error')
 };
 
 let currentState = {
@@ -2410,6 +2418,15 @@ function wireEvents() {
     await saveSetting({ engine: els.engineSelect.value });
     await checkServerHealth(activeServerUrl());
   });
+  els.browserModelDownloadBtn?.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'BROWSER_MODEL_DOWNLOAD' }).catch(() => {});
+  });
+  els.browserModelStopBtn?.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'BROWSER_MODEL_DELETE' }).catch(() => {});
+  });
+  els.browserModelRemoveBtn?.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'BROWSER_MODEL_DELETE' }).catch(() => {});
+  });
   els.qualitySelect.addEventListener('change', async () => {
     await saveSetting({ qualityMode: els.qualitySelect.value });
     syncQualityAvailability();
@@ -2821,6 +2838,24 @@ async function renderStats() {
   }
 }
 
+let lastBrowserModel = null;
+
+function renderBrowserModel(model = lastBrowserModel) {
+  lastBrowserModel = model || null;
+  if (!els.browserModelDownloadBtn) return;
+  const state = model?.state || 'none';
+  els.browserModelDownloadBtn.hidden = state === 'ready' || state === 'downloading';
+  els.browserModelDownloadBtn.textContent = i18n.t(state === 'error' ? 'welcome_retry' : 'welcome_download');
+  els.browserModelStopBtn.hidden = state !== 'downloading';
+  els.browserModelReady.hidden = state !== 'ready';
+  els.browserModelRemoveBtn.hidden = state !== 'ready' && state !== 'error';
+  els.browserModelProgressWrap.hidden = state !== 'downloading';
+  els.browserModelProgress.value = model?.progress || 0;
+  els.browserModelProgressText.textContent = `${Math.round((model?.progress || 0) * 100)}%`;
+  els.browserModelError.hidden = state !== 'error';
+  els.browserModelError.textContent = model?.error || i18n.t('welcome_download_failed');
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   await i18n.ready;
   i18n.apply();
@@ -2831,15 +2866,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderStats();
     renderWordsBar();
     renderBenchmark();
+    renderBrowserModel();
     refreshState();
     checkServerHealth(activeServerUrl());
   });
   renderStats();
+  chrome.storage.local.get('browserModel').then(({ browserModel }) => renderBrowserModel(browserModel)).catch(() => {});
   chrome.storage.onChanged.addListener((changes) => {
     if (changes.speedStats || changes.speedHistory) renderStats();
     if (changes.activeEngine) renderEngineChip();
     if (changes.settings?.newValue) showMaxLines(changes.settings.newValue.maxLines); // box edge dragged
-    if (changes.browserModel && currentState.serverStatus !== 'online') checkServerHealth(activeServerUrl());
+    if (changes.browserModel) {
+      renderBrowserModel(changes.browserModel.newValue);
+      if (currentState.serverStatus !== 'online') checkServerHealth(activeServerUrl());
+    }
     if (changes.transcribedSec || changes.activeMediaDuration) refreshState(); // "x% transcribed"
   });
   document.getElementById('stats-clear-btn').addEventListener('click', async () => {

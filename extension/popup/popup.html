@@ -276,6 +276,21 @@
           <span id="engine-hint" class="field-hint"><a class="setup-link" href="../welcome/welcome.html" target="_blank" data-i18n="popup_link_setup_engines"></a></span>
         </div>
 
+        <div class="field field-full" id="browser-model-field">
+          <span class="field-label" data-i18n="popup_browser_model"></span>
+          <div class="browser-model-row">
+            <button id="browser-model-download-btn" type="button" class="secondary-btn"></button>
+            <button id="browser-model-stop-btn" type="button" class="secondary-btn browser-model-danger" data-i18n="welcome_stop_remove" hidden></button>
+            <span id="browser-model-ready" class="pill pill-cache" data-i18n="welcome_ready" hidden></span>
+            <button id="browser-model-remove-btn" type="button" class="secondary-btn" data-i18n="welcome_remove" hidden></button>
+          </div>
+          <div id="browser-model-progress-wrap" class="browser-model-progress" hidden>
+            <progress id="browser-model-progress" max="1" value="0"></progress>
+            <span id="browser-model-progress-text" class="field-hint"></span>
+          </div>
+          <span id="browser-model-error" class="field-hint browser-model-error" hidden></span>
+        </div>
+
         <div class="field field-full">
           <label for="quality-select" data-i18n="popup_quality"></label>
           <select id="quality-select" name="qualityMode" aria-describedby="quality-hint">

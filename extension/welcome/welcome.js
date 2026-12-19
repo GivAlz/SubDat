@@ -20,10 +20,12 @@ function renderModel(m) {
   lastModel = m;
   const state = m?.state || 'none';
   $('browser-text').textContent = (m?.sizeLabel ? t('welcome_browser_text', m.sizeLabel) : t('welcome_browser_text_nosize'));
-  $('download-btn').hidden = state === 'ready';
+  $('download-btn').hidden = state === 'ready' || state === 'downloading';
   $('download-btn').disabled = state === 'downloading';
   $('download-btn').textContent = t(state === 'error' ? 'welcome_retry' : 'welcome_download');
-  $('ready-badge').hidden = $('remove-btn').hidden = state !== 'ready';
+  $('stop-remove-btn').hidden = state !== 'downloading';
+  $('ready-badge').hidden = state !== 'ready';
+  $('remove-btn').hidden = state !== 'ready' && state !== 'error';
   $('progress-wrap').hidden = state !== 'downloading';
   $('progress').value = m?.progress || 0;
   $('progress-text').textContent = `${Math.round((m?.progress || 0) * 100)}%`;
@@ -32,6 +34,7 @@ function renderModel(m) {
 }
 
 $('download-btn').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'BROWSER_MODEL_DOWNLOAD' }));
+$('stop-remove-btn').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'BROWSER_MODEL_DELETE' }));
 $('remove-btn').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'BROWSER_MODEL_DELETE' }));
 
 // --- Native server health ---

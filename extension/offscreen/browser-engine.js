@@ -302,6 +302,35 @@ export function spreadWords(text, durationSec) {
 
 let devicePromise = null;
 let modelPromise = null;
+let downloadGen = 0;
+let activeDownloadAbort = null;
+const nativeFetch = globalThis.fetch ? globalThis.fetch.bind(globalThis) : null;
+
+export async function clearModelCaches() {
+  if (typeof caches === 'undefined') return;
+  try {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((k) => k.includes('transformers'))
+        .map((k) => caches.delete(k).catch(() => false))
+    );
+  } catch {
+    // Ignore Cache API errors
+  }
+}
+
+function abortableFetch(input, init) {
+  const signal = activeDownloadAbort?.signal;
+  if (!signal) return nativeFetch(input, init);
+  if (signal.aborted) {
+    return Promise.reject(signal.reason || new DOMException('Download cancelled', 'AbortError'));
+  }
+  const merged = init?.signal && typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([init.signal, signal])
+    : signal;
+  return nativeFetch(input, { ...init, signal: merged });
+}
 
 function pickDevice() {
   devicePromise ??= (async () => {
@@ -320,6 +349,7 @@ export function loadModel(onProgress = null) {
     tf.env.allowLocalModels = false;
     // CSP forbids importing the blob: URL the wasm cache would create; load from the extension.
     tf.env.useWasmCache = false;
+    if (nativeFetch) tf.env.fetch = abortableFetch;
     tf.env.backends.onnx.wasm.wasmPaths = {
       mjs: new URL('../vendor/ort/ort-wasm-simd-threaded.asyncify.mjs', import.meta.url).href,
       wasm: new URL('../vendor/ort/ort-wasm-simd-threaded.asyncify.wasm', import.meta.url).href
@@ -340,7 +370,24 @@ export function loadModel(onProgress = null) {
 
 /** Downloads and loads the model, reporting `browserModel` storage objects to `report`. */
 export async function downloadModel(report) {
+  const gen = ++downloadGen;
+  if (activeDownloadAbort) {
+    try {
+      activeDownloadAbort.abort(new DOMException('Superseded download', 'AbortError'));
+    } catch {
+      // Ignore abort errors
+    }
+  }
+  const abort = new AbortController();
+  activeDownloadAbort = abort;
+  const emit = (payload) => {
+    if (gen !== downloadGen || abort.signal.aborted) return;
+    report(payload);
+  };
+
   const { dtype } = await pickDevice();
+  if (gen !== downloadGen || abort.signal.aborted) return;
+
   const base = {
     modelId: MODEL_ID,
     sizeLabel: `${Math.round(MODEL_BYTES[dtype] / 1e6)} MB`,
@@ -348,19 +395,45 @@ export async function downloadModel(report) {
     error: ''
   };
   let lastAt = 0;
-  report({ ...base, state: 'downloading', progress: 0, loadedBytes: 0 });
+  emit({ ...base, state: 'downloading', progress: 0, loadedBytes: 0 });
   try {
     await loadModel((p) => {
+      if (gen !== downloadGen || abort.signal.aborted) return;
       if (p.status !== 'progress_total' || Date.now() - lastAt < 500) return;
       lastAt = Date.now();
       // The library's total only counts files that already started; never let it shrink below the known size.
       const totalBytes = Math.max(base.totalBytes, p.total || 0);
-      report({ ...base, state: 'downloading', totalBytes, loadedBytes: p.loaded, progress: Math.min(1, p.loaded / totalBytes) });
+      emit({ ...base, state: 'downloading', totalBytes, loadedBytes: p.loaded, progress: Math.min(1, p.loaded / totalBytes) });
     });
-    report({ ...base, state: 'ready', progress: 1, loadedBytes: base.totalBytes });
+    emit({ ...base, state: 'ready', progress: 1, loadedBytes: base.totalBytes });
   } catch (err) {
-    report({ ...base, state: 'error', progress: 0, loadedBytes: 0, error: err?.message || String(err) });
+    if (gen !== downloadGen || abort.signal.aborted) return;
+    emit({ ...base, state: 'error', progress: 0, loadedBytes: 0, error: err?.message || String(err) });
+  } finally {
+    if (activeDownloadAbort === abort) {
+      activeDownloadAbort = null;
+    }
   }
+}
+
+/** Cancels any in-progress download, disposes any loaded pipeline, and deletes all cached model files. */
+export async function deleteModel() {
+  downloadGen += 1;
+  if (activeDownloadAbort) {
+    try {
+      activeDownloadAbort.abort(new DOMException('Download cancelled', 'AbortError'));
+    } catch {
+      // Ignore abort errors
+    }
+    activeDownloadAbort = null;
+  }
+  const pending = modelPromise;
+  modelPromise = null;
+  if (pending) {
+    // Dispose asynchronously if it still resolves; never block cache cleanup on an in-flight pipeline.
+    pending.then((loaded) => loaded?.asr?.dispose?.()).catch(() => {});
+  }
+  await clearModelCaches();
 }
 
 async function transcribeWithModel(samples, { language, mode }) {
