@@ -470,6 +470,71 @@ async function ensureAudioLangProbe(tabId) {
   }
 }
 
+async function execVolumeHook(tabId, action) {
+  if (tabId == null) return [];
+  const run = (target) =>
+    chrome.scripting.executeScript({
+      target,
+      world: 'MAIN',
+      func: (act) => window.__subdatVolumeHook?.[act]?.(),
+      args: [action]
+    });
+  try {
+    return await run({ tabId, allFrames: true });
+  } catch {
+    try {
+      return await run({ tabId });
+    } catch {
+      return [];
+    }
+  }
+}
+
+async function injectVolumeHook(tabId) {
+  if (tabId == null) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      world: 'MAIN',
+      files: ['content/volume-hook.js']
+    });
+    return true;
+  } catch {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        files: ['content/volume-hook.js']
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function prepareVolumeHook(tabId) {
+  const results = await execVolumeHook(tabId, 'prepare');
+  let best = null;
+  for (const r of results || []) {
+    const val = r?.result;
+    if (!val || !val.hasMedia) continue;
+    if (!best || (val.playing && !best.playing)) {
+      best = val;
+    }
+  }
+  const gain = Number(best?.gain);
+  return Number.isFinite(gain) ? Math.max(0, Math.min(1, gain)) : 1.0;
+}
+
+async function activateVolumeHook(tabId) {
+  await execVolumeHook(tabId, 'activate');
+}
+
+async function disableVolumeHook(tabId) {
+  await execVolumeHook(tabId, 'disable');
+}
+
 async function handleAudioLanguageUpdate(
   session,
   settings,
@@ -949,6 +1014,8 @@ async function startCapture({
 
   try {
     await ensureAudioLangProbe(tabId);
+    const volumeHookInjected = await injectVolumeHook(tabId);
+    const initialPassthroughGain = volumeHookInjected ? await prepareVolumeHook(tabId) : 1.0;
     await ensureOffscreenDocument();
 
     const offscreenResp = await chrome.runtime.sendMessage({
@@ -957,11 +1024,16 @@ async function startCapture({
       streamId,
       tabId,
       passthroughAudio: true,
+      passthroughGain: initialPassthroughGain,
       config: await buildOffscreenConfig(settings, false, initialIsDrm, initialLangState.effectiveAsrLanguage)
     });
 
     if (!offscreenResp?.ok) {
       throw new Error(offscreenResp?.error || i18n.t('err_offscreen_capture_failed'));
+    }
+
+    if (volumeHookInjected) {
+      await activateVolumeHook(tabId);
     }
 
     await chrome.storage.session.set({
@@ -987,6 +1059,7 @@ async function startCapture({
     return { ok: true };
   } catch (err) {
     const message = err?.message || String(err);
+    await disableVolumeHook(tabId);
     await closeOffscreenDocument();
     await chrome.storage.session.set({
       captureState: 'idle',
@@ -1737,10 +1810,16 @@ async function stopCapture({ closedTabId = null } = {}) {
   const viewerTabId = session.viewerTabId;
   const wasCacheOnly = session.captureMode === 'cache-only';
   const wasLookahead = session.captureMode === 'lookahead';
+  const wasLive = session.captureMode === 'live';
   await chrome.storage.session.set({ captureState: 'stopping' });
   await capturedFullscreen.clear(prevTabId);
 
   try {
+    if (wasLive && prevTabId != null && prevTabId !== closedTabId) {
+      // Restore the page's native volume/muted before tabCapture unmutes the tab.
+      await disableVolumeHook(prevTabId);
+    }
+
     if (!wasCacheOnly && (await hasOffscreenDocument())) {
       try {
         await chrome.runtime.sendMessage({ target: 'offscreen', type: 'OFFSCREEN_STOP' });
@@ -3097,6 +3176,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             });
           }
           await coordinateLookahead({ ...activeSession, ...patch });
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'AUDIO_VOLUME_CHANGE': {
+          const session = await getSession();
+          if (
+            sender.tab &&
+            sender.tab.id === session.activeTabId &&
+            session.captureMode === 'live' &&
+            (session.captureState === 'capturing' || session.captureState === 'starting')
+          ) {
+            const gain = Number(message.gain);
+            if (Number.isFinite(gain)) {
+              await sendToOffscreen({
+                type: 'OFFSCREEN_SET_PASSTHROUGH_GAIN',
+                gain: Math.max(0, Math.min(1, gain))
+              });
+            }
+          }
           sendResponse({ ok: true });
           break;
         }

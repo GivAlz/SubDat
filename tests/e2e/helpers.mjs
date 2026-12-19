@@ -259,16 +259,18 @@ export function extensionCopyGranting(hosts) {
   return dir;
 }
 
-export async function launchWithExtension(extDir) {
+export async function launchWithExtension(extDir, { extraArgs = [], ignoreDefaultArgs = [] } = {}) {
   const browser = await puppeteer.launch({
     headless: true, // new headless: extensions supported
     pipe: true,
     enableExtensions: [extDir],
     defaultViewport: { width: 1280, height: 800 },
+    ...(ignoreDefaultArgs.length ? { ignoreDefaultArgs } : {}),
     args: [
       `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1, MAP ${PLAYER_HOST} 127.0.0.1`,
       '--autoplay-policy=no-user-gesture-required',
-      '--window-size=1280,800'
+      '--window-size=1280,800',
+      ...extraArgs
     ]
   });
   const swTarget = await browser.waitForTarget(
@@ -369,11 +371,12 @@ export function attachFakeAsr(httpServer) {
       s.tone = null;
       if (!t || t.n < RATE * 0.1) return;
       const hz = t.zc / 2 / (t.n / RATE);
+      const rms = Math.round(Math.sqrt(t.sq / t.n) * 10000) / 10000;
       const beep = [...BEEPS, ...AD_TONES].reduce((a, b) => (Math.abs(b.hz - hz) < Math.abs(a.hz - hz) ? b : a));
       const startSec = Math.round(t.startSec * 1000) / 1000;
       const endSec = Math.round(toSec(t.endSample) * 1000) / 1000;
       const text = `${AD_TONES.includes(beep) ? 'ad' : 'beep'} ${beep.n}`;
-      log.push({ heard: text, hz: Math.round(hz), startSec, endSec });
+      log.push({ heard: text, hz: Math.round(hz), rms, startSec, endSec });
       send({
         type: 'subtitle', id: ++s.id, text, confirmedText: text, liveText: '', tier: 'studio', modelTier: 'mock',
         isFinal: true, startSec, endSec, speakerId: 0, latencyMs: 1, audioSec: t.n / RATE,
@@ -389,11 +392,12 @@ export function attachFakeAsr(httpServer) {
       for (const v of samples) sq += v * v;
       const loud = Math.sqrt(sq / samples.length) > 0.05;
       if (loud) {
-        if (!s.tone) s.tone = { startSec: toSec(startSample), endSample: 0, n: 0, zc: 0, prev: 0 };
+        if (!s.tone) s.tone = { startSec: toSec(startSample), endSample: 0, n: 0, zc: 0, prev: 0, sq: 0 };
         for (const v of samples) {
           if ((v >= 0) !== (s.tone.prev >= 0)) s.tone.zc += 1;
           s.tone.prev = v;
         }
+        s.tone.sq += sq;
         s.tone.n += samples.length;
         s.tone.endSample = startSample + samples.length;
         s.quiet = 0;

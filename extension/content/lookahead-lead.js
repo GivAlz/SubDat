@@ -307,6 +307,8 @@
   function applyLeadPlaybackSettings(video) {
     if (!video || !video.isConnected || restored) return;
     try {
+      if (video.muted) video.muted = false;
+      if (Math.abs(video.volume - 1.0) > 0.01) video.volume = 1.0;
       if ('preservesPitch' in video) video.preservesPitch = false;
       if ('webkitPreservesPitch' in video) video.webkitPreservesPitch = false;
       if ('mozPreservesPitch' in video) video.mozPreservesPitch = false;
@@ -776,6 +778,7 @@
       boundVideo.removeEventListener('pause', videoHandlers.onPause);
       boundVideo.removeEventListener('seeked', videoHandlers.onSeeked);
       boundVideo.removeEventListener('ratechange', videoHandlers.onRateChange);
+      boundVideo.removeEventListener('volumechange', videoHandlers.onVolumeChange);
       boundVideo.removeEventListener('timeupdate', videoHandlers.onTimeUpdate);
       boundVideo.removeEventListener('loadedmetadata', videoHandlers.onReady);
       boundVideo.removeEventListener('canplay', videoHandlers.onReady);
@@ -822,6 +825,12 @@
         guardedReapplyPlaybackSettings(video);
         sendLeadSync(video, true);
       },
+      onVolumeChange: () => {
+        if (boundVideo !== video || restored) return;
+        if (video.muted || Math.abs(video.volume - 1.0) > 0.01) {
+          applyLeadPlaybackSettings(video);
+        }
+      },
       onTimeUpdate: () => {
         if (boundVideo !== video || restored) return;
         sendLeadSync(video, false);
@@ -851,6 +860,7 @@
     video.addEventListener('pause', handlers.onPause);
     video.addEventListener('seeked', handlers.onSeeked);
     video.addEventListener('ratechange', handlers.onRateChange);
+    video.addEventListener('volumechange', handlers.onVolumeChange);
     video.addEventListener('timeupdate', handlers.onTimeUpdate);
     video.addEventListener('loadedmetadata', handlers.onReady);
     video.addEventListener('canplay', handlers.onReady);
