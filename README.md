@@ -1,5 +1,7 @@
 # <img src="extension/icons/icon-128.png" alt="SubDat icon" width="42" align="absmiddle" /> SubDat: subtitles for anything in your browser
 
+<img src="img/social-preview.png" alt="SubDat — Free, local subtitles for language learning and accessibility" width="720" />
+
 **Free, local subtitles for any video or audio in a browser tab—built for language learners and for anyone who struggles to hear.**
 
 SubDat transcribes on your own computer (no account, no subscription, audio never leaves your machine) and puts customizable subtitles over Netflix, Disney+, Prime Video, YouTube, Twitch, national TV players, podcasts, and most other sites. Double-click any word for an instant dictionary lookup, optional AI explanation, and one-click saving to Anki or Markdown.
