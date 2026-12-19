@@ -13,6 +13,7 @@ a { color: var(--accent); }
 button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
 button.link { background: none; border: none; color: var(--muted); text-decoration: underline; padding: 0; }
+button.danger-btn { background: transparent; border-color: var(--danger); color: var(--danger); }
 select { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); }
 code { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 1px 4px; }
 progress { width: 100%; accent-color: var(--accent); }

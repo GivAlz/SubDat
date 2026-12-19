@@ -687,6 +687,10 @@
     "message": "Engine",
     "description": "Label: which speech-recognition engine runs"
   },
+  "popup_browser_model": {
+    "message": "Browser-Modell (WebGPU)",
+    "description": "Settings label: manage the in-browser WebGPU speech model"
+  },
   "popup_engine_auto": {
     "message": "Auto — nativ, wenn aktiv, sonst Browser",
     "description": "Engine option"
@@ -1782,6 +1786,10 @@
   "welcome_remove": {
     "message": "Entfernen",
     "description": "Welcome / setup page (opened at install and from the popup's setup link): link button deleting the downloaded model"
+  },
+  "welcome_stop_remove": {
+    "message": "Stoppen & entfernen",
+    "description": "Button cancelling an in-progress browser model download and deleting any partial files"
   },
   "welcome_download_failed": {
     "message": "Download fehlgeschlagen.",

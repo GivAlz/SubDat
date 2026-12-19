@@ -679,3 +679,8 @@
 .words-bar-open { margin-inline-start: auto; color: var(--accent); white-space: nowrap; }
 .ai-bench-table { border-collapse: collapse; margin-top: 6px; font-size: 0.9em; }
 .ai-bench-table td { padding: 1px 8px 1px 0; vertical-align: top; }
+.browser-model-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.browser-model-progress { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.browser-model-progress progress { flex: 1; accent-color: var(--accent); }
+.browser-model-danger { color: #dc2626; border-color: color-mix(in srgb, #dc2626 45%, var(--border)); }
+.browser-model-error { color: #dc2626; }

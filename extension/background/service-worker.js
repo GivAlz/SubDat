@@ -357,6 +357,31 @@ async function ensureOffscreenDocument() {
   });
 }
 
+const EMPTY_BROWSER_MODEL = {
+  state: 'none',
+  progress: 0,
+  loadedBytes: 0,
+  totalBytes: 0,
+  modelId: '',
+  sizeLabel: '',
+  error: ''
+};
+let browserModelOpGen = 0;
+
+async function clearBrowserModelCaches() {
+  if (typeof caches === 'undefined') return;
+  try {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((k) => k.includes('transformers'))
+        .map((k) => caches.delete(k).catch(() => false))
+    );
+  } catch {
+    // Ignore Cache API errors
+  }
+}
+
 async function closeOffscreenDocument() {
   // The offscreen document also runs the browser-model download; closing it would kill it.
   const { browserModel } = await chrome.storage.local.get('browserModel');
@@ -2707,16 +2732,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'BROWSER_MODEL_DOWNLOAD': {
+          const downloadId = ++browserModelOpGen;
           await chrome.storage.local.set({
-            browserModel: { state: 'downloading', progress: 0, loadedBytes: 0, totalBytes: 0, modelId: '', sizeLabel: '', error: '' }
+            browserModel: { ...EMPTY_BROWSER_MODEL, state: 'downloading' }
           });
           await ensureOffscreenDocument();
-          await sendToOffscreen({ type: 'OFFSCREEN_MODEL_DOWNLOAD' });
+          await sendToOffscreen({ type: 'OFFSCREEN_MODEL_DOWNLOAD', downloadId });
           sendResponse({ ok: true });
           break;
         }
 
         case 'BROWSER_MODEL_PROGRESS': { // from the offscreen document
+          if (message.downloadId != null && message.downloadId !== browserModelOpGen) {
+            sendResponse({ ok: true, ignored: true });
+            break;
+          }
           await chrome.storage.local.set({ browserModel: message.browserModel });
           const done = message.browserModel?.state !== 'downloading';
           if (done && (await getSession()).captureState === 'idle') await closeOffscreenDocument();
@@ -2725,8 +2755,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'BROWSER_MODEL_DELETE': {
-          await caches.delete('transformers-cache'); // transformers.js Cache API bucket
-          await chrome.storage.local.set({ browserModel: { state: 'none', progress: 0, loadedBytes: 0, totalBytes: 0, modelId: '', sizeLabel: '', error: '' } });
+          browserModelOpGen += 1;
+          await chrome.storage.local.set({ browserModel: { ...EMPTY_BROWSER_MODEL } });
+          if (await hasOffscreenDocument()) {
+            if ((await getSession()).captureState === 'idle') {
+              // Closing the idle offscreen document immediately aborts every in-flight fetch
+              // and releases any loaded WASM/WebGPU memory before we wipe Cache Storage.
+              await closeOffscreenDocument();
+            } else {
+              await sendToOffscreen({ type: 'OFFSCREEN_MODEL_DELETE' });
+            }
+          }
+          await clearBrowserModelCaches();
           sendResponse({ ok: true });
           break;
         }

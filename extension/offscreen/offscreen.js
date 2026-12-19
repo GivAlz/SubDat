@@ -8,7 +8,7 @@
  * Without the native server, a BrowserEngine (in-browser model) stands in for the WebSocket.
  */
 
-import { BrowserEngine, downloadModel } from './browser-engine.js';
+import { BrowserEngine, deleteModel, downloadModel } from './browser-engine.js';
 
 let activeStream = null;
 let audioContext = null;
@@ -701,7 +701,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse({ ok: true });
         }
       } else if (message.type === 'OFFSCREEN_MODEL_DOWNLOAD') {
-        downloadModel((browserModel) => notifyServiceWorker({ type: 'BROWSER_MODEL_PROGRESS', browserModel }));
+        const downloadId = message.downloadId;
+        downloadModel((browserModel) =>
+          notifyServiceWorker({ type: 'BROWSER_MODEL_PROGRESS', downloadId, browserModel })
+        );
+        sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_MODEL_DELETE') {
+        await deleteModel();
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_STOP') {
         await stopCaptureInternal(false);
