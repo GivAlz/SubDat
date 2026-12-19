@@ -13,6 +13,8 @@ import { BrowserEngine, downloadModel } from './browser-engine.js';
 let activeStream = null;
 let audioContext = null;
 let sourceNode = null;
+let passthroughGainNode = null;
+let currentPassthroughGain = 1.0;
 let silentSinkNode = null;
 let workletNode = null;
 let ws = null;
@@ -473,6 +475,16 @@ async function stopCaptureInternal(notifyEnded = false) {
     workletNode = null;
   }
 
+  if (passthroughGainNode) {
+    try {
+      passthroughGainNode.disconnect();
+    } catch {
+      // Ignore
+    }
+    passthroughGainNode = null;
+  }
+  currentPassthroughGain = 1.0;
+
   if (silentSinkNode) {
     try {
       silentSinkNode.disconnect();
@@ -526,11 +538,31 @@ async function stopCaptureInternal(notifyEnded = false) {
   }
 }
 
+function clampGain(raw) {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 1.0;
+  return Math.max(0, Math.min(1, parsed));
+}
+
+function setPassthroughGain(rawGain, immediate = false) {
+  currentPassthroughGain = clampGain(rawGain);
+  if (!passthroughGainNode || !audioContext) return;
+  const now = audioContext.currentTime;
+  passthroughGainNode.gain.cancelScheduledValues(now);
+  if (immediate) {
+    passthroughGainNode.gain.setValueAtTime(currentPassthroughGain, now);
+  } else {
+    passthroughGainNode.gain.setValueAtTime(passthroughGainNode.gain.value, now);
+    passthroughGainNode.gain.linearRampToValueAtTime(currentPassthroughGain, now + 0.015);
+  }
+}
+
 async function startCapture({
   streamId,
   tabId,
   config,
   passthroughAudio = true,
+  passthroughGain = 1.0,
   captureSpeed = 1.0
 }) {
   await stopCaptureInternal(false);
@@ -571,7 +603,13 @@ async function startCapture({
   sourceNode = audioContext.createMediaStreamSource(stream);
   if (shouldPassthrough) {
     // Keep tab audio audible to the user — tabCapture mutes the tab unless routed back!
-    sourceNode.connect(audioContext.destination);
+    // Routing through a GainNode lets the tab play at a constant capture level (1.0)
+    // for stable ASR/VAD while honoring the user's volume/mute on speaker output.
+    passthroughGainNode = audioContext.createGain();
+    currentPassthroughGain = clampGain(passthroughGain);
+    passthroughGainNode.gain.value = currentPassthroughGain;
+    sourceNode.connect(passthroughGainNode);
+    passthroughGainNode.connect(audioContext.destination);
   } else {
     // Lookahead lead tab: mute to speakers while keeping the Web Audio graph actively pulled.
     silentSinkNode = audioContext.createGain();
@@ -745,6 +783,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           workletNode.port.postMessage({ type: 'SET_SPEED', speed: currentCaptureSpeed });
         }
         sendResponse({ ok: true });
+      } else if (message.type === 'OFFSCREEN_SET_PASSTHROUGH_GAIN') {
+        setPassthroughGain(message.gain, Boolean(message.immediate));
+        sendResponse({ ok: true, gain: currentPassthroughGain });
+      } else if (message.type === 'OFFSCREEN_GET_PASSTHROUGH_GAIN') {
+        sendResponse({ ok: true, gain: currentPassthroughGain });
       } else if (message.type === 'OFFSCREEN_MUTE_ASR') {
         asrMuted = Boolean(message.muted);
         if (ws && ws.readyState === WebSocket.OPEN) {

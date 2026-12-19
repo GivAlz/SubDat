@@ -532,9 +532,22 @@
   window.addEventListener('message', (event) => {
     if (!event.data) return;
     const fromPlayerFrame =
-      event.source !== window && event.data.source === 'subdat-mse' && isPageFrame(event.source);
+      event.source !== window &&
+      (event.data.source === 'subdat-mse' || event.data.source === 'subdat-volume') &&
+      isPageFrame(event.source);
     if (event.source !== window && !fromPlayerFrame) return;
     const msg = event.data;
+
+    if (msg.source === 'subdat-volume' && msg.type === 'VOLUME_CHANGED') {
+      const gain = Number(msg.gain);
+      if (Number.isFinite(gain)) {
+        sendRuntimeMessage({
+          type: 'AUDIO_VOLUME_CHANGE',
+          gain: Math.max(0, Math.min(1, gain))
+        });
+      }
+      return;
+    }
 
     if (msg.source === 'subdat-audio-lang') {
       if (msg.type === 'AUDIO_LANG_STATUS') {
