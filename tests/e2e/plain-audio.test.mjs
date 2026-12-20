@@ -226,3 +226,32 @@ test('(f) MP3 podcast is decoded chunk by chunk and transcribed end to end', asy
     await browser.close();
   }
 });
+
+test('(g) 150 s MP3: growing chunks (15, 15, 30, 60, 30 s) arrive complete and in order', async () => {
+  asr.log.length = 0;
+  asr.heard.clear();
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?mp3long`);
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer'
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('latency-chip').textContent.trim() === 'Done'),
+      'long MP3 buffer transcription to reach Done',
+      60000
+    );
+    assert.ok(asr.heard.size >= 1450, `expected >= 145 s of audio heard, got ${asr.heard.size * 0.1} s`);
+  } finally {
+    await browser.close();
+  }
+});

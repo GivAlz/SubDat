@@ -8,6 +8,7 @@
  * Without the native server, a BrowserEngine (in-browser model) stands in for the WebSocket.
  */
 
+import { chunkSecAt, splitMp3 } from './plain-file.js';
 import { BrowserEngine, deleteModel, downloadModel } from './browser-engine.js';
 
 let activeStream = null;
@@ -41,7 +42,6 @@ let mseTailOnly = false; // the run's head is committed, only its last <= 3 s ar
 let msePlayhead = null; // { sec, paused, rate, at }: the video position (OFFSCREEN_MEDIA_SYNC)
 let plainFileAbort = null;
 let plainFileEof = false;
-const PLAIN_FILE_CHUNK_SEC = 15;
 const MSE_CONTIGUOUS_SEC = 0.3;
 // Longest studio chunk (28 s) + the server's 3 s margin + time to transcribe it.
 const MSE_IDLE_FLUSH_LEAD_SEC = 34;
@@ -709,51 +709,6 @@ function downsampleAudioBufferSliceToPcm16(audioBuffer, startSample, endSample, 
   return new Uint8Array(pcm16.buffer);
 }
 
-// MP3 -> whole-frame groups of ~chunkSec with exact start times (frame headers give each frame's
-// length and duration), so each group decodes alone. Null if the file is not MPEG Layer III.
-function splitMp3(buf, chunkSec) {
-  const u8 = new Uint8Array(buf);
-  const BR1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-  const BR2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-  const SR = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
-  let pos = 0;
-  if (u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) {
-    pos = 10 + (((u8[6] & 0x7f) << 21) | ((u8[7] & 0x7f) << 14) | ((u8[8] & 0x7f) << 7) | (u8[9] & 0x7f));
-  }
-  const pieces = [];
-  let groupStart = -1;
-  let groupBeginSec = 0;
-  let t = 0;
-  let frames = 0;
-  while (pos + 4 <= u8.length) {
-    const ver = (u8[pos + 1] >> 3) & 3;
-    const bri = u8[pos + 2] >> 4;
-    const sri = (u8[pos + 2] >> 2) & 3;
-    if (u8[pos] !== 0xff || (u8[pos + 1] & 0xe0) !== 0xe0 || ver === 1 || ((u8[pos + 1] >> 1) & 3) !== 1 || bri === 0 || bri === 15 || sri === 3) {
-      pos += 1; // not a Layer III frame header: resync (skips tags, junk)
-      continue;
-    }
-    const rate = SR[ver][sri];
-    const kbps = (ver === 3 ? BR1 : BR2)[bri];
-    const samples = ver === 3 ? 1152 : 576;
-    const size = Math.floor(((ver === 3 ? 144 : 72) * kbps * 1000) / rate) + ((u8[pos + 2] >> 1) & 1);
-    if (pos + size > u8.length) break;
-    if (groupStart < 0) {
-      groupStart = pos;
-      groupBeginSec = t;
-    }
-    t += samples / rate;
-    pos += size;
-    frames += 1;
-    if (t - groupBeginSec >= chunkSec) {
-      pieces.push({ startSec: groupBeginSec, durationSec: t - groupBeginSec, bytes: u8.subarray(groupStart, pos) });
-      groupStart = -1;
-    }
-  }
-  if (groupStart >= 0) pieces.push({ startSec: groupBeginSec, durationSec: t - groupBeginSec, bytes: u8.subarray(groupStart, pos) });
-  return frames > 10 ? pieces : null;
-}
-
 function isPlainRangeCovered(startSec, durationSec, coveredRanges) {
   if (!Array.isArray(coveredRanges) || coveredRanges.length === 0 || durationSec <= 1.0) return false;
   const a = startSec + 0.4;
@@ -772,7 +727,7 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
     if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
 
     // Each piece decodes on demand, so memory stays at one chunk (a 1 h podcast fully decoded is >1 GB).
-    let pieces = splitMp3(buf, PLAIN_FILE_CHUNK_SEC);
+    let pieces = splitMp3(buf);
     if (pieces) {
       const ctx = new AudioContext({ sampleRate: 16000 });
       abort.signal.addEventListener('abort', () => ctx.close().catch(() => {}), { once: true });
@@ -793,8 +748,8 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
         decodeCtx.close().catch(() => {});
       }
       pieces = [];
-      for (let startSec = 0; startSec < audioBuffer.duration; startSec += PLAIN_FILE_CHUNK_SEC) {
-        const endSec = Math.min(audioBuffer.duration, startSec + PLAIN_FILE_CHUNK_SEC);
+      for (let startSec = 0, i = 0; startSec < audioBuffer.duration; startSec += chunkSecAt(i++)) {
+        const endSec = Math.min(audioBuffer.duration, startSec + chunkSecAt(i));
         pieces.push({
           startSec,
           durationSec: endSec - startSec,
@@ -816,24 +771,25 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
       notifyServiceWorker({ type: 'OFFSCREEN_MEDIA_DURATION', tabId: currentTabId, duration: totalDuration });
     }
 
+    const stopped = () => abort.signal.aborted || gen !== mseGeneration || intentionalStop;
+    pieces = pieces.filter((p) => !isPlainRangeCovered(p.startSec, p.durationSec, coveredRanges)); // cached: skip the decode too
     for (const piece of pieces) {
-      if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
+      if (stopped()) return;
       const { startSec, durationSec } = piece;
       if (durationSec < 0.05) break;
-      if (isPlainRangeCovered(startSec, durationSec, coveredRanges)) continue;
-
-      while (mseQueue.length >= 8 && !abort.signal.aborted && gen === mseGeneration && !intentionalStop) {
+      // The queue drains at ASR speed: wait before decoding so decoded audio never piles up.
+      while (mseQueue.length >= 2 && !stopped()) {
         await new Promise((r) => setTimeout(r, 50));
       }
-      if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
+      if (stopped()) return;
 
-      let pcmBytes;
+      let pcmBytes = null;
       try {
         pcmBytes = await piece.pcm();
       } catch {
-        continue; // one undecodable chunk (e.g. a corrupt frame) must not stop the episode
+        // one undecodable chunk (e.g. a corrupt frame) must not stop the episode
       }
-      if (pcmBytes.byteLength < 640) continue;
+      if (!pcmBytes || pcmBytes.byteLength < 640 || stopped()) continue;
 
       mseQueue.push({ startSec, durationSec, pcmBytes, gen });
       processMseQueue();
