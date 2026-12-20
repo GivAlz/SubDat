@@ -2188,5 +2188,129 @@
   "popup_page_dblclick_hint": {
     "message": "Chrome asks for access to all websites, only for this. Turning it off gives that access back; Buffer stays per site.",
     "description": "Hint under the Option + double-click checkbox"
+  },
+  "popup_transcribe_file_label": {
+    "message": "Transcribe audio / video file",
+    "description": "Popup bar button to open the file transcription page"
+  },
+  "popup_transcribe_file_title": {
+    "message": "Drop a local audio or video file to generate SRT subtitles or a transcript",
+    "description": "Tooltip for the popup file transcription button"
+  },
+  "transcribe_page_title": {
+    "message": "File Transcription",
+    "description": "Heading on the file transcription page"
+  },
+  "transcribe_tagline": {
+    "message": "Drop an audio or video file to generate SRT subtitles and transcripts locally.",
+    "description": "Subtitle under the file transcription page heading"
+  },
+  "transcribe_drop_heading": {
+    "message": "Select media file",
+    "description": "Screen-reader heading for the file drop area"
+  },
+  "transcribe_drop_prompt": {
+    "message": "Drop an audio or video file here, or click to choose",
+    "description": "Prompt inside the file dropzone"
+  },
+  "transcribe_drop_hint": {
+    "message": "MP3, WAV, M4A, MP4, WebM, OGG, FLAC, MOV — processed locally, nothing leaves your machine",
+    "description": "Supported formats hint under the drop prompt"
+  },
+  "transcribe_change_file": {
+    "message": "Change file",
+    "description": "Button to pick a different file"
+  },
+  "transcribe_options_heading": {
+    "message": "Options",
+    "description": "Heading for the transcription options card"
+  },
+  "transcribe_diarization": {
+    "message": "Speaker diarization",
+    "description": "Checkbox to enable speaker diarization"
+  },
+  "transcribe_diarization_unavailable": {
+    "message": "unavailable on server",
+    "description": "Note shown when the server has diarization disabled"
+  },
+  "transcribe_btn_start": {
+    "message": "Transcribe",
+    "description": "Primary button to start transcribing the selected file"
+  },
+  "transcribe_btn_stop": {
+    "message": "Stop",
+    "description": "Button to cancel an in-progress transcription"
+  },
+  "transcribe_btn_copy_srt": {
+    "message": "Copy SRT",
+    "description": "Button to copy the generated SRT subtitles"
+  },
+  "transcribe_copied": {
+    "message": "Copied",
+    "description": "Temporary button label after copying SRT"
+  },
+  "transcribe_output_empty": {
+    "message": "Transcribed lines will appear here as the file is processed.",
+    "description": "Placeholder text in the transcript output box"
+  },
+  "transcribe_server_online": {
+    "message": "Server online",
+    "description": "Badge when the local server is reachable"
+  },
+  "transcribe_server_offline": {
+    "message": "Server offline",
+    "description": "Badge when the local server is unreachable"
+  },
+  "transcribe_status_decoding": {
+    "message": "Decoding audio…",
+    "description": "Status while decoding the selected media file"
+  },
+  "transcribe_status_connecting": {
+    "message": "Connecting to server…",
+    "description": "Status while opening the WebSocket connection"
+  },
+  "transcribe_status_running": {
+    "message": "Transcribing…",
+    "description": "Status while streaming audio to the server"
+  },
+  "transcribe_status_finalizing": {
+    "message": "Finalizing…",
+    "description": "Status while flushing the last words from the server"
+  },
+  "transcribe_status_done_one": {
+    "message": "Done · $1 segment",
+    "description": "Status when finished; $1 = number of segments (singular)"
+  },
+  "transcribe_status_done_other": {
+    "message": "Done · $1 segments",
+    "description": "Status when finished; $1 = number of segments (plural)"
+  },
+  "transcribe_status_cancelled": {
+    "message": "Cancelled",
+    "description": "Status when the user stops transcription early"
+  },
+  "transcribe_err_empty_audio": {
+    "message": "Could not decode an audio track from this file.",
+    "description": "Error when the file has no decodable audio"
+  },
+  "transcribe_err_connect": {
+    "message": "Could not connect to the local transcription server.",
+    "description": "Error when WebSocket connection fails"
+  },
+  "transcribe_model_nano": {
+    "message": "Nano — fast",
+    "description": "File transcription model option: Nano"
+  },
+  "transcribe_model_2b": {
+    "message": "2B — best quality",
+    "description": "File transcription model option: 2B"
+  },
+  "transcribe_mode_clean": {
+    "message": "Cleanup heuristics",
+    "description": "File transcription mode option: clean"
+  },
+  "transcribe_mode_verbatim": {
+    "message": "Verbatim",
+    "description": "File transcription mode option: verbatim"
   }
 }
