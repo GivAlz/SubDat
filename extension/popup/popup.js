@@ -132,6 +132,7 @@ let currentState = {
     hasDrm: false,
     isAudioOnly: false,
     isPlainFile: false,
+    plainFileSrc: '',
     mseHookInstalled: false,
     mseAvailable: false,
     mseBufferedCount: 0
@@ -732,6 +733,7 @@ async function probeActiveTabCache() {
         hasDrm: false,
         isAudioOnly: false,
         isPlainFile: false,
+        plainFileSrc: '',
         mseHookInstalled: false,
         mseAvailable: false,
         mseBufferedCount: 0,
@@ -828,6 +830,7 @@ async function probeActiveTabCache() {
       hasDrm: tabIsDrm,
       isAudioOnly: Boolean(mediaInfo?.isAudioOnly),
       isPlainFile: Boolean(mediaInfo?.isPlainFile),
+      plainFileSrc: !tabIsDrm && typeof mediaInfo?.plainFileSrc === 'string' ? mediaInfo.plainFileSrc : '',
       mseHookInstalled: Boolean(mediaInfo?.mseHookInstalled),
       mseAvailable: Boolean(mediaInfo?.mseAvailable) && !tabIsDrm,
       mseBufferedCount: Number(mediaInfo?.mseBufferedCount) || 0,
@@ -872,6 +875,7 @@ function pollUntilMseAvailable(ticksLeft = 120) {
         Boolean(info.mseHookInstalled) !== probed.mseHookInstalled ||
         Boolean(info.isAudioOnly) !== probed.isAudioOnly ||
         Boolean(info.isPlainFile) !== probed.isPlainFile ||
+        (info.plainFileSrc || '') !== (probed.plainFileSrc || '') ||
         (Boolean(info.hasVideo) && info.currentTime > 0) !== probed.videoStarted)
     ) {
       await probeActiveTabCache();
@@ -1085,6 +1089,29 @@ function hasDownloadableTranscript() {
   return Boolean(probed?.mediaKey && probed?.cachedCueCount > 0);
 }
 
+function transcriptCompletionPct(session, probed) {
+  if (session?.captureState === 'capturing') {
+    if (session.liveDelayed) return null;
+    const total = Number(session.activeMediaDuration) || Number(probed?.duration);
+    if (!(Number.isFinite(total) && total > 0)) return null;
+    const done = Number(session.transcribedSec) || 0;
+    if (done >= total - 3) return 100;
+    return Math.min(99, Math.max(0, Math.floor((done / total) * 100)));
+  }
+  if (isWholeVideoCached(probed)) return 100;
+  const total = Number(probed?.duration);
+  if (!(Number.isFinite(total) && total > 0) || !Array.isArray(probed?.coveredRanges)) return null;
+  let covered = 0;
+  for (const pair of probed.coveredRanges) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const start = Math.max(0, Math.min(total, Number(pair[0])));
+    const end = Math.max(start, Math.min(total, Number(pair[1])));
+    if (Number.isFinite(start) && Number.isFinite(end)) covered += end - start;
+  }
+  if (covered >= total - 3) return 100;
+  return Math.min(99, Math.max(0, Math.floor((covered / total) * 100)));
+}
+
 function renderSession() {
   const session = currentState.session;
   if (!session) return;
@@ -1103,7 +1130,10 @@ function renderSession() {
   const wholeCached = isWholeVideoCached(probed);
   const showServerOff = !isCapturing && !isBusy && serverOffline && !wholeCached;
   const showOfflinePlayPrimary = !isCapturing && !isBusy && serverOffline && wholeCached;
-  const canUseMseBuffer = !drmContext && Boolean(probed.mseAvailable) && (!probed.isLive || isDelayedLive(probed));
+  const canUsePlainFileBuffer = !drmContext && Boolean(probed.plainFileSrc);
+  const canUseMseBuffer =
+    (!drmContext && Boolean(probed.mseAvailable) && (!probed.isLive || isDelayedLive(probed))) ||
+    canUsePlainFileBuffer;
   const canShowDrmLookahead = !isCapturing && !isBusy && !serverOffline && drmContext && !isNetflixContext();
   const needsSiteBufferGrant =
     !isCapturing &&
@@ -1111,7 +1141,7 @@ function renderSession() {
     !serverOffline &&
     !drmContext &&
     !probed.mseAvailable &&
-    !probed.isPlainFile &&
+    !canUsePlainFileBuffer &&
     Boolean(probed.originPattern) &&
     !probed.hasHostPermission &&
     !isYoutubeUrl(probed.url);
@@ -1121,7 +1151,7 @@ function renderSession() {
     !serverOffline &&
     !drmContext &&
     !probed.mseAvailable &&
-    !probed.isPlainFile &&
+    !canUsePlainFileBuffer &&
     Boolean(probed.originPattern) &&
     probed.hasHostPermission &&
     !probed.mseHookInstalled;
@@ -1196,6 +1226,12 @@ function renderSession() {
   els.downloadTranscriptBtn.hidden = !canDownloadTranscript;
   els.mdSpeakersField.hidden = !canDownloadTranscript;
   els.downloadTranscriptBtn.disabled = isBusy || !canDownloadTranscript;
+  if (canDownloadTranscript) {
+    const pct = transcriptCompletionPct(session, probed);
+    els.downloadTranscriptBtn.textContent = pct !== null && pct < 100
+      ? i18n.t('popup_btn_download_transcript_partial', pct)
+      : i18n.t('popup_btn_download_transcript');
+  }
 
   // Buffered modes show transcription progress in place of the tab-audio meter.
   const isBuffered = isMsePreload || isLookahead;
@@ -1315,12 +1351,13 @@ function renderSession() {
     !serverOffline &&
     !drmContext &&
     !probed.mseAvailable &&
+    !canUsePlainFileBuffer &&
     probed.mseHookInstalled &&
     probed.hasHostPermission &&
     !isYoutubeUrl(probed.url) &&
-    (probed.isPlainFile || !probed.videoStarted)
+    !probed.videoStarted
   ) {
-    els.statusBanner.textContent = i18n.t(probed.isPlainFile ? 'popup_status_plain_file' : 'popup_status_start_video');
+    els.statusBanner.textContent = i18n.t('popup_status_start_video');
   } else if (!isBusy && !drmContext && isDelayedLive(probed)) {
     els.statusBanner.textContent = i18n.t('popup_status_delayed_live', formatBehind(probed.liveBehindSec));
   } else if (!isBusy && !drmContext && probed.isLive) {
@@ -1598,8 +1635,10 @@ async function handleToggleCapture() {
   }
 
   const probed = currentState.probedTab;
+  const usePlainFileBuffer = !isCurrentContextDrm() && !probed?.mseAvailable && Boolean(probed?.plainFileSrc);
   const useMseBuffer =
-    !isCurrentContextDrm() && Boolean(probed?.mseAvailable) && (!probed?.isLive || isDelayedLive(probed));
+    (!isCurrentContextDrm() && Boolean(probed?.mseAvailable) && (!probed?.isLive || isDelayedLive(probed))) ||
+    usePlainFileBuffer;
 
   els.errorBanner.hidden = true;
   els.toggleBtn.disabled = true;
@@ -1615,6 +1654,13 @@ async function handleToggleCapture() {
     }
 
     if (useMseBuffer) {
+      if (usePlainFileBuffer && probed?.plainFileSrc) {
+        const audioOrigin = getOriginPattern(probed.plainFileSrc);
+        if (audioOrigin && !(await chrome.permissions.contains({ origins: [audioOrigin] }).catch(() => false))) {
+          await chrome.permissions.request({ origins: [audioOrigin] }).catch(() => false);
+        }
+      }
+
       let mediaInfo = await probeTabMediaInfo(tab.id);
       if (!mediaInfo) {
         try {
@@ -1649,6 +1695,7 @@ async function handleToggleCapture() {
         tabTitle: tab.title || '',
         mediaKey,
         isAudioOnly: Boolean(mediaInfo?.isAudioOnly || currentState.probedTab?.isAudioOnly),
+        plainFileUrl: usePlainFileBuffer ? (mediaInfo?.plainFileSrc || currentState.probedTab?.plainFileSrc || '') : '',
         ...(isAutoSetting && audioLanguage ? { audioLanguage, audioLanguageLabel } : {})
       });
       if (!resp?.ok) {

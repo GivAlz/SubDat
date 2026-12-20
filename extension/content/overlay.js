@@ -187,6 +187,7 @@
       this.mediaKeys = msg.drm ? {} : null;
       this.isAudioOnly = Boolean(msg.isAudioOnly);
       this.plainFile = Boolean(msg.plainFile);
+      this.mediaSrc = typeof msg.mediaSrc === 'string' ? msg.mediaSrc : '';
       if (msg.event && msg.event !== 'heartbeat') this.dispatchEvent(new Event(msg.event));
     }
   }
@@ -780,11 +781,17 @@
     return media.tagName === 'VIDEO' && media.readyState >= 1 && media.videoWidth === 0 && media.videoHeight === 0;
   }
 
-  // Played straight from a file URL (podcast <audio src="….mp3">): no MediaSource to buffer from.
+  // Played straight from a file URL (podcast <audio src="….mp3">): no MediaSource, can be fetched directly.
+  function plainFileMediaSrc(media) {
+    if (!media) return '';
+    if (media === remoteVideo) return remoteVideo.mediaSrc || '';
+    if (media.srcObject) return '';
+    const src = media.currentSrc || media.src || media.querySelector?.('source[src]')?.src || '';
+    return /^https?:/i.test(src) ? src : '';
+  }
+
   function isPlainFileMedia(media) {
-    if (!media) return false;
-    if (media === remoteVideo) return Boolean(remoteVideo.plainFile);
-    return !media.srcObject && /^https?:/i.test(media.currentSrc || '');
+    return Boolean(plainFileMediaSrc(media));
   }
 
   // YouTube plays its ads in the video's own <video>, under the video's URL, and marks them with
@@ -2409,6 +2416,7 @@
           state.audioLanguageSource = audioStatus.sourceName || '';
           state.audioLanguageTrackId = audioStatus.trackId || '';
         }
+        const plainFileSrc = !mseStatus.available && !hasDrm ? plainFileMediaSrc(video) : '';
         sendResponse({
           ok: true,
           mediaKey,
@@ -2416,7 +2424,8 @@
           duration,
           hasVideo,
           isAudioOnly,
-          isPlainFile: !mseStatus.available && isPlainFileMedia(video),
+          isPlainFile: Boolean(plainFileSrc),
+          plainFileSrc,
           hasDrm,
           mseHookInstalled: Boolean(mseStatus.hookInstalled),
           mseAvailable: Boolean(mseStatus.available) && !hasDrm,

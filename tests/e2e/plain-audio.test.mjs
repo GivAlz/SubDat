@@ -1,6 +1,9 @@
-// A podcast page embedding a hosted player whose <audio> plays a plain file (no MediaSource),
-// site already granted for Buffer. The popup must (a) not offer "Download transcript" for an
-// earlier capture's leftover transcript and (b) not promise Buffer Transcribe it cannot deliver.
+// A podcast page embedding a hosted player (like derStandard.at + Podigee) whose <audio> plays
+// a plain file (no MediaSource), site already granted for Buffer. The popup must:
+// (a) not offer "Download transcript" for an earlier capture's leftover transcript,
+// (b) offer "Buffer Transcribe" for the plain audio file (both paused and playing),
+// (c) actually buffer-transcribe the plain audio file to completion, and
+// (d) show "Download transcript (x% complete)" while partial and drop the percentage once done.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,6 +11,7 @@ import {
   SITE_HOST,
   PLAYER_HOST,
   startMockServer,
+  attachFakeAsr,
   extensionCopyGranting,
   launchWithExtension,
   patchSettings,
@@ -16,12 +20,15 @@ import {
 } from './helpers.mjs';
 
 let mock;
+let asr;
 let extDir;
 before(async () => {
   mock = await startMockServer();
+  asr = attachFakeAsr(mock.server);
   extDir = extensionCopyGranting([SITE_HOST, PLAYER_HOST]);
 });
 after(async () => {
+  await asr.close();
   await mock.close();
   fs.rmSync(extDir, { recursive: true, force: true });
 });
@@ -50,6 +57,7 @@ async function popupOverPodcast({ play = false, session = {} } = {}) {
         return {
           audioOnly: shown('download-md-btn'),
           downloadTranscript: shown('download-transcript-btn'),
+          downloadTranscriptText: document.getElementById('download-transcript-btn').textContent.trim(),
           toggle: document.getElementById('toggle-btn').textContent.trim(),
           enableBuffer: shown('enable-buffer-btn') ? document.getElementById('enable-buffer-btn').textContent.trim() : null,
           status: document.getElementById('status-banner').textContent.trim()
@@ -71,11 +79,93 @@ test('(a) leftover transcript of an earlier capture -> no "Download transcript"'
 });
 
 for (const play of [false, true]) {
-  test(`(b) plain audio file, granted, ${play ? 'playing' : 'not started'} -> Live Transcribe, no Buffer promise`, async () => {
+  test(`(b) plain audio file, granted, ${play ? 'playing' : 'not started'} -> offers Buffer Transcribe`, async () => {
     const r = await popupOverPodcast({ play });
-    assert.equal(r.toggle, 'Live Transcribe', `popup showed: ${JSON.stringify(r)}`);
+    assert.equal(r.toggle, 'Buffer Transcribe', `popup showed: ${JSON.stringify(r)}`);
     assert.equal(r.enableBuffer, null, `popup showed: ${JSON.stringify(r)}`);
-    assert.doesNotMatch(r.status, /Start the video/, `popup showed: ${JSON.stringify(r)}`);
-    assert.match(r.status, /plain audio file/, `popup showed: ${JSON.stringify(r)}`);
   });
 }
+
+test('(c) clicking Buffer Transcribe on plain-file podcast transcribes full audio to Done', async () => {
+  asr.log.length = 0;
+  asr.heard.clear();
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast`);
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer'
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('latency-chip').textContent.trim() === 'Done'),
+      'plain-file buffer transcription to reach Done',
+      20000
+    );
+
+    const state = await popup.evaluate(() => ({
+      toggle: document.getElementById('toggle-btn').textContent.trim(),
+      chip: document.getElementById('latency-chip').textContent.trim(),
+      downloadShown: !document.getElementById('download-transcript-btn').hidden,
+      downloadText: document.getElementById('download-transcript-btn').textContent.trim()
+    }));
+    assert.equal(state.toggle, 'Stop Buffer Transcribe', `state: ${JSON.stringify(state)}`);
+    assert.equal(state.chip, 'Done', `state: ${JSON.stringify(state)}`);
+    assert.equal(state.downloadShown, true, `state: ${JSON.stringify(state)}`);
+    assert.equal(state.downloadText, 'Download transcript', `state: ${JSON.stringify(state)}`);
+    assert.ok(asr.heard.size >= 180, `expected >= 18 s of audio heard, got ${asr.heard.size * 0.1} s`);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('(d) partial transcript shows "(x% complete)" and drops percentage once done', async () => {
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast`);
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => !document.getElementById('download-md-btn').hidden),
+      'popup to detect audio-only player'
+    );
+
+    // Seed an active partial capture (25% of 20 s)
+    await worker.evaluate(() =>
+      chrome.storage.session.set({
+        captureState: 'capturing',
+        captureMode: 'mse-preload',
+        activeIsAudioOnly: true,
+        activeMediaDuration: 20,
+        transcribedSec: 5,
+        transcript: [{ text: 'Partial line', startSec: 1, endSec: 5 }]
+      })
+    );
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('download-transcript-btn').textContent.trim() === 'Download transcript (25% complete)'),
+      'partial download label (25% complete)'
+    );
+
+    // Advance to completion (within 3 s of duration)
+    await worker.evaluate(() => chrome.storage.session.set({ transcribedSec: 18 }));
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('download-transcript-btn').textContent.trim() === 'Download transcript'),
+      'complete download label without percentage'
+    );
+  } finally {
+    await browser.close();
+  }
+});
