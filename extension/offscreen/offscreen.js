@@ -709,6 +709,51 @@ function downsampleAudioBufferSliceToPcm16(audioBuffer, startSample, endSample, 
   return new Uint8Array(pcm16.buffer);
 }
 
+// MP3 -> whole-frame groups of ~chunkSec with exact start times (frame headers give each frame's
+// length and duration), so each group decodes alone. Null if the file is not MPEG Layer III.
+function splitMp3(buf, chunkSec) {
+  const u8 = new Uint8Array(buf);
+  const BR1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+  const BR2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+  const SR = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+  let pos = 0;
+  if (u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) {
+    pos = 10 + (((u8[6] & 0x7f) << 21) | ((u8[7] & 0x7f) << 14) | ((u8[8] & 0x7f) << 7) | (u8[9] & 0x7f));
+  }
+  const pieces = [];
+  let groupStart = -1;
+  let groupBeginSec = 0;
+  let t = 0;
+  let frames = 0;
+  while (pos + 4 <= u8.length) {
+    const ver = (u8[pos + 1] >> 3) & 3;
+    const bri = u8[pos + 2] >> 4;
+    const sri = (u8[pos + 2] >> 2) & 3;
+    if (u8[pos] !== 0xff || (u8[pos + 1] & 0xe0) !== 0xe0 || ver === 1 || ((u8[pos + 1] >> 1) & 3) !== 1 || bri === 0 || bri === 15 || sri === 3) {
+      pos += 1; // not a Layer III frame header: resync (skips tags, junk)
+      continue;
+    }
+    const rate = SR[ver][sri];
+    const kbps = (ver === 3 ? BR1 : BR2)[bri];
+    const samples = ver === 3 ? 1152 : 576;
+    const size = Math.floor(((ver === 3 ? 144 : 72) * kbps * 1000) / rate) + ((u8[pos + 2] >> 1) & 1);
+    if (pos + size > u8.length) break;
+    if (groupStart < 0) {
+      groupStart = pos;
+      groupBeginSec = t;
+    }
+    t += samples / rate;
+    pos += size;
+    frames += 1;
+    if (t - groupBeginSec >= chunkSec) {
+      pieces.push({ startSec: groupBeginSec, durationSec: t - groupBeginSec, bytes: u8.subarray(groupStart, pos) });
+      groupStart = -1;
+    }
+  }
+  if (groupStart >= 0) pieces.push({ startSec: groupBeginSec, durationSec: t - groupBeginSec, bytes: u8.subarray(groupStart, pos) });
+  return frames > 10 ? pieces : null;
+}
+
 function isPlainRangeCovered(startSec, durationSec, coveredRanges) {
   if (!Array.isArray(coveredRanges) || coveredRanges.length === 0 || durationSec <= 1.0) return false;
   const a = startSec + 0.4;
@@ -726,28 +771,54 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
     const buf = await resp.arrayBuffer();
     if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
 
-    const decodeCtx = new AudioContext();
-    let audioBuffer;
-    try {
-      audioBuffer = await decodeCtx.decodeAudioData(buf);
-    } finally {
-      decodeCtx.close().catch(() => {});
+    // Each piece decodes on demand, so memory stays at one chunk (a 1 h podcast fully decoded is >1 GB).
+    let pieces = splitMp3(buf, PLAIN_FILE_CHUNK_SEC);
+    if (pieces) {
+      const ctx = new AudioContext({ sampleRate: 16000 });
+      abort.signal.addEventListener('abort', () => ctx.close().catch(() => {}), { once: true });
+      pieces = pieces.map((p) => ({
+        ...p,
+        pcm: async () => {
+          const ab = await ctx.decodeAudioData(p.bytes.slice().buffer);
+          return downsampleAudioBufferSliceToPcm16(ab, 0, ab.length, 16000);
+        }
+      }));
+    } else {
+      // ponytail: non-MP3 (m4a, wav, ogg) is still decoded whole; split per container if long ones matter.
+      const decodeCtx = new AudioContext({ sampleRate: 16000 });
+      let audioBuffer;
+      try {
+        audioBuffer = await decodeCtx.decodeAudioData(buf);
+      } finally {
+        decodeCtx.close().catch(() => {});
+      }
+      pieces = [];
+      for (let startSec = 0; startSec < audioBuffer.duration; startSec += PLAIN_FILE_CHUNK_SEC) {
+        const endSec = Math.min(audioBuffer.duration, startSec + PLAIN_FILE_CHUNK_SEC);
+        pieces.push({
+          startSec,
+          durationSec: endSec - startSec,
+          pcm: async () =>
+            downsampleAudioBufferSliceToPcm16(
+              audioBuffer,
+              Math.floor(startSec * audioBuffer.sampleRate),
+              Math.min(audioBuffer.length, Math.ceil(endSec * audioBuffer.sampleRate)),
+              16000
+            )
+        });
+      }
     }
     if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
 
-    const totalDuration = Number.isFinite(audioBuffer.duration) ? audioBuffer.duration : 0;
+    const last = pieces[pieces.length - 1];
+    const totalDuration = last ? last.startSec + last.durationSec : 0;
     if (totalDuration > 0) {
-      notifyServiceWorker({
-        type: 'OFFSCREEN_MEDIA_DURATION',
-        tabId: currentTabId,
-        duration: totalDuration
-      });
+      notifyServiceWorker({ type: 'OFFSCREEN_MEDIA_DURATION', tabId: currentTabId, duration: totalDuration });
     }
 
-    for (let startSec = 0; startSec < totalDuration; startSec += PLAIN_FILE_CHUNK_SEC) {
+    for (const piece of pieces) {
       if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
-      const endSec = Math.min(totalDuration, startSec + PLAIN_FILE_CHUNK_SEC);
-      const durationSec = endSec - startSec;
+      const { startSec, durationSec } = piece;
       if (durationSec < 0.05) break;
       if (isPlainRangeCovered(startSec, durationSec, coveredRanges)) continue;
 
@@ -756,9 +827,12 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
       }
       if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
 
-      const startSample = Math.floor(startSec * audioBuffer.sampleRate);
-      const endSample = Math.min(audioBuffer.length, Math.ceil(endSec * audioBuffer.sampleRate));
-      const pcmBytes = downsampleAudioBufferSliceToPcm16(audioBuffer, startSample, endSample, 16000);
+      let pcmBytes;
+      try {
+        pcmBytes = await piece.pcm();
+      } catch {
+        continue; // one undecodable chunk (e.g. a corrupt frame) must not stop the episode
+      }
       if (pcmBytes.byteLength < 640) continue;
 
       mseQueue.push({ startSec, durationSec, pcmBytes, gen });

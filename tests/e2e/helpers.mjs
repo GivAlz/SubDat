@@ -198,10 +198,10 @@ const embedPage = (port) => `<!doctype html><html><head><meta charset="utf-8"><t
 // Like a podcast page embedding a hosted podcast player (cross-origin iframe, checked 2026-12-15):
 // a plain <audio preload="metadata" src="…mp3"> fed straight from a file URL, no MediaSource.
 const podcastPage = (port, cdn) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast episode</title></head>
-<body><iframe src="http://${PLAYER_HOST}:${port}/podcast-player${cdn ? '?cdn' : ''}" width="700" height="250" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
+<body><iframe src="http://${PLAYER_HOST}:${port}/podcast-player${cdn ? `?${cdn}` : ''}" width="700" height="250" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
 </body></html>`;
-const podcastPlayerPage = (cdnPort) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast player</title></head>
-<body><audio controls preload="metadata" src="${cdnPort ? '/episode-redirect' : '/episode.wav'}"></audio></body></html>`;
+const podcastPlayerPage = (cdnPort, mp3) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast player</title></head>
+<body><audio controls preload="metadata" src="${cdnPort ? '/episode-redirect' : mp3 ? '/episode.mp3' : '/episode.wav'}"></audio></body></html>`;
 
 // 20 s of a 440 Hz tone, 16 kHz mono 16-bit WAV: the plain audio file behind /podcast-player.
 function toneWav(sec = 20, rate = 16000) {
@@ -233,8 +233,8 @@ export async function startMockServer() {
     if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
-    if (url.pathname === '/podcast') return send(200, 'text/html', podcastPage(server.address().port, url.searchParams.has('cdn')));
-    if (url.pathname === '/podcast-player') return send(200, 'text/html', podcastPlayerPage(url.searchParams.has('cdn') ? server.address().port : 0));
+    if (url.pathname === '/podcast') return send(200, 'text/html', podcastPage(server.address().port, url.searchParams.has('cdn') ? 'cdn' : url.searchParams.has('mp3') ? 'mp3' : ''));
+    if (url.pathname === '/podcast-player') return send(200, 'text/html', podcastPlayerPage(url.searchParams.has('cdn') ? server.address().port : 0, url.searchParams.has('mp3')));
     if (url.pathname === '/episode-redirect') {
       res.writeHead(302, { location: `http://${AUDIO_HOST}:${server.address().port}/episode-nocors.wav` });
       return res.end();
@@ -243,6 +243,7 @@ export async function startMockServer() {
       res.writeHead(200, { 'content-type': 'audio/wav' });
       return res.end(toneWav());
     }
+    if (url.pathname === '/episode.mp3') return send(200, 'audio/mpeg', fs.readFileSync(path.join(FIXTURES, 'podcast.mp3')));
     if (url.pathname === '/episode.wav') return send(200, 'audio/wav', toneWav());
     if (url.pathname.startsWith('/fixtures/')) {
       const file = path.join(FIXTURES, path.normalize(url.pathname.slice('/fixtures/'.length)));

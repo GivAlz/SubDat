@@ -196,3 +196,33 @@ test('(e) audio file on a CDN origin out of reach -> falls back to live capture 
     await browser.close();
   }
 });
+
+test('(f) MP3 podcast is decoded chunk by chunk and transcribed end to end', async () => {
+  asr.log.length = 0;
+  asr.heard.clear();
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?mp3`);
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer'
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('latency-chip').textContent.trim() === 'Done'),
+      'MP3 buffer transcription to reach Done',
+      30000
+    );
+    // 40 s file: every chunk (15 s each) must have reached the server, not just the first.
+    assert.ok(asr.heard.size >= 370, `expected >= 37 s of audio heard, got ${asr.heard.size * 0.1} s`);
+  } finally {
+    await browser.close();
+  }
+});
