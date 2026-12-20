@@ -1759,6 +1759,7 @@ async function startMseLookahead({
       tabId,
       plainFileUrl: resolvedPlainFileUrl,
       coveredRanges: initialCache.coveredRanges,
+      startSec: Number.isFinite(probe?.currentTime) ? probe.currentTime : 0,
       config: await buildOffscreenConfig(settings, true, false, initialLangState.effectiveAsrLanguage)
     });
 

@@ -243,8 +243,21 @@ export async function startMockServer() {
       res.writeHead(200, { 'content-type': 'audio/wav' });
       return res.end(toneWav());
     }
-    if (url.pathname === '/episode-long.mp3') return send(200, 'audio/mpeg', fs.readFileSync(path.join(FIXTURES, 'podcast-long.mp3')));
-    if (url.pathname === '/episode.mp3') return send(200, 'audio/mpeg', fs.readFileSync(path.join(FIXTURES, 'podcast.mp3')));
+    // Like a real podcast host: honours Range, so the <audio> element is seekable.
+    const sendRanged = (file) => {
+      const body = fs.readFileSync(path.join(FIXTURES, file));
+      const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+      if (!m) {
+        res.writeHead(200, { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes', 'content-length': body.length, 'access-control-allow-origin': '*' });
+        return res.end(body);
+      }
+      const start = m[1] ? Number(m[1]) : Math.max(0, body.length - Number(m[2]));
+      const end = m[1] && m[2] ? Math.min(Number(m[2]), body.length - 1) : body.length - 1;
+      res.writeHead(206, { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes', 'content-range': `bytes ${start}-${end}/${body.length}`, 'content-length': end - start + 1, 'access-control-allow-origin': '*' });
+      return res.end(body.subarray(start, end + 1));
+    };
+    if (url.pathname === '/episode-long.mp3') return sendRanged('podcast-long.mp3');
+    if (url.pathname === '/episode.mp3') return sendRanged('podcast.mp3');
     if (url.pathname === '/episode.wav') return send(200, 'audio/wav', toneWav());
     if (url.pathname.startsWith('/fixtures/')) {
       const file = path.join(FIXTURES, path.normalize(url.pathname.slice('/fixtures/'.length)));

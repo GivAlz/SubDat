@@ -255,3 +255,55 @@ test('(g) 150 s MP3: growing chunks (15, 15, 30, 60, 30 s) arrive complete and i
     await browser.close();
   }
 });
+
+test('(h) skipping ahead: transcribes from the playhead first, then the skipped start; no word lost, in order', async () => {
+  asr.log.length = 0;
+  asr.heard.clear();
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?mp3long`); // 1 s beep at 5 s, 15 s ... 145 s
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await frame.evaluate(async () => {
+      const a = document.querySelector('audio');
+      a.pause();
+      a.currentTime = 100; // the listener skipped the first 100 s
+      await new Promise((r) => (a.seeking ? a.addEventListener('seeked', r, { once: true }) : r()));
+    });
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer'
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('latency-chip').textContent.trim() === 'Done'),
+      'transcription of the whole file to reach Done',
+      60000
+    );
+
+    // Order the server got the audio in: the playhead first, then the skipped start.
+    const seeks = asr.log.filter((m) => m.type === 'seek').map((m) => m.currentTime);
+    assert.ok(Math.abs(seeks[0] - 100) < 1, `first seek at the playhead, got ${JSON.stringify(seeks)}`);
+    const wrap = seeks.findIndex((t) => t < 1);
+    assert.ok(wrap > 0, `then back to the start, seeks ${JSON.stringify(seeks)}`);
+    const beeps = asr.log.filter((m) => m.heard);
+    const firstEarly = beeps.findIndex((b) => b.startSec < 100);
+    assert.ok(beeps.slice(0, firstEarly).every((b) => b.startSec >= 100) && firstEarly > 0,
+      `words from 100 s on come first: ${JSON.stringify(beeps.map((b) => b.startSec))}`);
+
+    // The transcript: every beep exactly once, at its real time, in time order.
+    const { transcript } = await worker.evaluate(() => chrome.storage.session.get('transcript'));
+    const starts = transcript.map((c) => c.startSec);
+    assert.equal(transcript.length, 15, `cues: ${JSON.stringify(starts)}`);
+    assert.deepEqual(starts, [...starts].sort((a, b) => a - b), 'cues in time order');
+    starts.forEach((t, i) => assert.ok(Math.abs(t - (5 + 10 * i)) < 0.6, `cue ${i} at ${t}, expected ~${5 + 10 * i}`));
+    assert.ok(asr.heard.size >= 1450, `expected >= 145 s of audio heard, got ${asr.heard.size * 0.1} s`);
+  } finally {
+    await browser.close();
+  }
+});

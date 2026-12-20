@@ -8,7 +8,7 @@
  * Without the native server, a BrowserEngine (in-browser model) stands in for the WebSocket.
  */
 
-import { chunkSecAt, splitMp3 } from './plain-file.js';
+import { addRange, indexMp3, nextSlice, sliceMp3 } from './plain-file.js';
 import { BrowserEngine, deleteModel, downloadModel } from './browser-engine.js';
 
 let activeStream = null;
@@ -709,11 +709,12 @@ function downsampleAudioBufferSliceToPcm16(audioBuffer, startSample, endSample, 
   return new Uint8Array(pcm16.buffer);
 }
 
-function isPlainRangeCovered(startSec, durationSec, coveredRanges) {
-  if (!Array.isArray(coveredRanges) || coveredRanges.length === 0 || durationSec <= 1.0) return false;
-  const a = startSec + 0.4;
-  const b = startSec + durationSec - 0.4;
-  return coveredRanges.some((r) => Array.isArray(r) && r.length >= 2 && a >= r[0] && b <= r[1]);
+
+// Where the viewer is now (media time), extrapolated from the last OFFSCREEN_MEDIA_SYNC.
+function currentPlayheadSec() {
+  if (!msePlayhead) return 0;
+  const elapsed = msePlayhead.paused ? 0 : ((performance.now() - msePlayhead.at) / 1000) * msePlayhead.rate;
+  return msePlayhead.sec + elapsed;
 }
 
 async function preloadPlainFile(url, gen, coveredRanges = []) {
@@ -726,20 +727,23 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
     const buf = await resp.arrayBuffer();
     if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
 
-    // Each piece decodes on demand, so memory stays at one chunk (a 1 h podcast fully decoded is >1 GB).
-    let pieces = splitMp3(buf);
-    if (pieces) {
+    const stopped = () => abort.signal.aborted || gen !== mseGeneration || intentionalStop;
+    // One decoder per file kind: (startSec, endSec) -> { startSec, durationSec, pcm } with the exact range.
+    let totalDuration;
+    let decodeSlice;
+    const index = indexMp3(buf);
+    if (index) {
+      // Frame-exact slices, decoded one at a time (a 1 h episode decoded whole is >1 GB).
+      totalDuration = index.duration;
       const ctx = new AudioContext({ sampleRate: 16000 });
       abort.signal.addEventListener('abort', () => ctx.close().catch(() => {}), { once: true });
-      pieces = pieces.map((p) => ({
-        ...p,
-        pcm: async () => {
-          const ab = await ctx.decodeAudioData(p.bytes.slice().buffer);
-          return downsampleAudioBufferSliceToPcm16(ab, 0, ab.length, 16000);
-        }
-      }));
+      decodeSlice = async (startSec, endSec) => {
+        const piece = sliceMp3(buf, index, startSec, endSec);
+        const ab = await ctx.decodeAudioData(piece.bytes.slice().buffer);
+        return { startSec: piece.startSec, durationSec: piece.durationSec, pcm: downsampleAudioBufferSliceToPcm16(ab, 0, ab.length, 16000) };
+      };
     } else {
-      // ponytail: non-MP3 (m4a, wav, ogg) is still decoded whole; split per container if long ones matter.
+      // ponytail: non-MP3 (m4a, wav, ogg) is still decoded whole; index per container if long ones matter.
       const decodeCtx = new AudioContext({ sampleRate: 16000 });
       let audioBuffer;
       try {
@@ -747,51 +751,52 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
       } finally {
         decodeCtx.close().catch(() => {});
       }
-      pieces = [];
-      for (let startSec = 0, i = 0; startSec < audioBuffer.duration; startSec += chunkSecAt(i++)) {
-        const endSec = Math.min(audioBuffer.duration, startSec + chunkSecAt(i));
-        pieces.push({
-          startSec,
-          durationSec: endSec - startSec,
-          pcm: async () =>
-            downsampleAudioBufferSliceToPcm16(
-              audioBuffer,
-              Math.floor(startSec * audioBuffer.sampleRate),
-              Math.min(audioBuffer.length, Math.ceil(endSec * audioBuffer.sampleRate)),
-              16000
-            )
-        });
-      }
+      totalDuration = audioBuffer.duration;
+      decodeSlice = async (startSec, endSec) => ({
+        startSec,
+        durationSec: endSec - startSec,
+        pcm: downsampleAudioBufferSliceToPcm16(
+          audioBuffer,
+          Math.floor(startSec * audioBuffer.sampleRate),
+          Math.min(audioBuffer.length, Math.ceil(endSec * audioBuffer.sampleRate)),
+          16000
+        )
+      });
     }
-    if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
-
-    const last = pieces[pieces.length - 1];
-    const totalDuration = last ? last.startSec + last.durationSec : 0;
+    if (stopped()) return;
     if (totalDuration > 0) {
       notifyServiceWorker({ type: 'OFFSCREEN_MEDIA_DURATION', tabId: currentTabId, duration: totalDuration });
     }
 
-    const stopped = () => abort.signal.aborted || gen !== mseGeneration || intentionalStop;
-    pieces = pieces.filter((p) => !isPlainRangeCovered(p.startSec, p.durationSec, coveredRanges)); // cached: skip the decode too
-    for (const piece of pieces) {
+    // Cached ranges count as done (nothing to decode); the rest is taken from the playhead forward,
+    // then the part before the playhead (a skipped intro), so the whole file ends up transcribed.
+    let done = [];
+    for (const r of coveredRanges) if (Array.isArray(r) && r.length >= 2 && r[1] > r[0]) done = addRange(done, r[0], r[1]);
+    for (;;) {
       if (stopped()) return;
-      const { startSec, durationSec } = piece;
-      if (durationSec < 0.05) break;
-      // The queue drains at ASR speed: wait before decoding so decoded audio never piles up.
-      while (mseQueue.length >= 2 && !stopped()) {
+      const next = nextSlice({ playheadSec: currentPlayheadSec(), durationSec: totalDuration, done });
+      if (!next) break;
+
+      // The queue drains at ASR speed: wait before decoding so decoded audio never piles up, and so
+      // the next slice is chosen from where the playhead is by then.
+      while (mseQueue.length >= 1 && !stopped()) {
         await new Promise((r) => setTimeout(r, 50));
       }
       if (stopped()) return;
+      const again = nextSlice({ playheadSec: currentPlayheadSec(), durationSec: totalDuration, done });
+      if (!again) break;
 
-      let pcmBytes = null;
+      let slice = null;
       try {
-        pcmBytes = await piece.pcm();
+        slice = await decodeSlice(again.startSec, again.endSec);
       } catch {
-        // one undecodable chunk (e.g. a corrupt frame) must not stop the episode
+        // one undecodable slice (e.g. a corrupt frame) must not stop the episode: count it as done
       }
-      if (!pcmBytes || pcmBytes.byteLength < 640 || stopped()) continue;
+      const doneEnd = slice ? slice.startSec + slice.durationSec : again.endSec;
+      done = addRange(done, slice ? slice.startSec : again.startSec, doneEnd);
+      if (!slice || slice.pcm.byteLength < 640 || stopped()) continue;
 
-      mseQueue.push({ startSec, durationSec, pcmBytes, gen });
+      mseQueue.push({ startSec: slice.startSec, durationSec: slice.durationSec, pcmBytes: slice.pcm, gen });
       processMseQueue();
     }
 
@@ -823,7 +828,7 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
   }
 }
 
-async function startMseSession({ tabId, config, plainFileUrl = '', coveredRanges = [] }) {
+async function startMseSession({ tabId, config, plainFileUrl = '', coveredRanges = [], startSec = 0 }) {
   await stopCaptureInternal(false);
 
   intentionalStop = false;
@@ -831,6 +836,8 @@ async function startMseSession({ tabId, config, plainFileUrl = '', coveredRanges
   mseQueue = [];
   mseGeneration += 1;
   plainFileEof = false;
+  // Until the first OFFSCREEN_MEDIA_SYNC: the position the user pressed the button at (paused: no drift).
+  msePlayhead = Number.isFinite(startSec) && startSec > 0 ? { sec: startSec, paused: true, rate: 1, at: performance.now() } : null;
   resetMseRun();
   currentTabId = tabId;
   currentConfig = { ...config, studioMode: true };
