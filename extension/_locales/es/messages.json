@@ -308,7 +308,7 @@
     "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"
   },
   "popup_status_live_tip": {
-    "message": "Emisión en directo. Consejo: retrocede 5–10 min en el reproductor para usar Transcribir con búfer (subtítulos más precisos; sigue el ritmo mientras continúa la emisión).",
+    "message": "Emisión en directo. Consejo: retrocede 1 min en el reproductor para usar Transcribir con búfer (subtítulos más precisos; sigue el ritmo mientras continúa la emisión).",
     "description": "Status on a live stream"
   },
   "popup_status_reloading_for_buffer": {
@@ -1914,7 +1914,7 @@
     "description": "Error banner: nothing saved yet for this video"
   },
   "err_live_edge_no_buffer": {
-    "message": "Emisión en directo: no hay nada en el búfer por delante del borde del directo. Retrocede 5–10 min en el reproductor para usar Transcribir con búfer, o usa Transcribir en vivo.",
+    "message": "Emisión en directo: no hay nada en el búfer por delante del borde del directo. Retrocede 1 min en el reproductor para usar Transcribir con búfer, o usa Transcribir en vivo.",
     "description": "Error banner. 'Buffer Transcribe' and 'Live Transcribe' are the names of the popup's buttons: use the same translation as those buttons"
   },
   "err_model_download_interrupted": {

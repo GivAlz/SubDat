@@ -308,7 +308,7 @@
     "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"
   },
   "popup_status_live_tip": {
-    "message": "Live stream. Tip: go back 5–10 min in the player to use Buffer Transcribe (more accurate subtitles; it keeps up as the stream continues).",
+    "message": "Live stream. Tip: go back 1 min in the player to use Buffer Transcribe (more accurate subtitles; it keeps up as the stream continues).",
     "description": "Status on a live stream"
   },
   "popup_status_reloading_for_buffer": {
@@ -1914,7 +1914,7 @@
     "description": "Error banner: nothing saved yet for this video"
   },
   "err_live_edge_no_buffer": {
-    "message": "Live stream: nothing is buffered ahead at the live edge. Go back 5–10 min in the player for Buffer Transcribe, or use Live Transcribe.",
+    "message": "Live stream: nothing is buffered ahead at the live edge. Go back 1 min in the player for Buffer Transcribe, or use Live Transcribe.",
     "description": "Error banner. 'Buffer Transcribe' and 'Live Transcribe' are the names of the popup's buttons: use the same translation as those buttons"
   },
   "err_model_download_interrupted": {

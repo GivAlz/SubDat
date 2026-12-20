@@ -1,6 +1,6 @@
 // Live streams (ardmediathek.de/live, YouTube live). At the live edge only a few seconds are
 // buffered ahead of the playhead, so Buffer Transcribe cannot run ahead: the popup offers Live
-// Transcribe, with a tip to go back 5-10 min. Seeked back into the DVR window the player buffers
+// Transcribe, with a tip to go back 1 min. Seeked back into the DVR window the player buffers
 // well ahead again, so the popup offers Buffer Transcribe ("delayed live"); that session keeps
 // transcribing the audio that keeps arriving, never "Done".
 import { test, before, after } from 'node:test';
@@ -118,7 +118,7 @@ for (const mode of ['growing', 'infinity']) {
       assert.equal(info.isLive, true, `probe must report a live stream: ${detail}`);
       assert.ok(info.liveBehindSec >= 0 && info.liveBehindSec < 15, `near the edge: ${detail}`);
       assert.equal(edge.enableBuffer, null, detail);
-      assert.match(edge.status, /go back 5–10 min/, detail);
+      assert.match(edge.status, /go back 1 min/, detail);
 
       // (2) The user goes back 5 min in the player: the open popup switches to Buffer.
       await seekBy(page, -300);

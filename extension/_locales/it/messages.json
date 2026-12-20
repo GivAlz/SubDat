@@ -308,7 +308,7 @@
     "description": "Status for a live stream watched with a delay. $1 = duration like '5 min'"
   },
   "popup_status_live_tip": {
-    "message": "Diretta. Suggerimento: torna indietro di 5–10 min nel player per usare Trascrivi con buffer (sottotitoli più precisi; resta al passo mentre la diretta prosegue).",
+    "message": "Diretta. Suggerimento: torna indietro di 1 min nel player per usare Trascrivi con buffer (sottotitoli più precisi; resta al passo mentre la diretta prosegue).",
     "description": "Status on a live stream"
   },
   "popup_status_reloading_for_buffer": {
@@ -1914,7 +1914,7 @@
     "description": "Error banner: nothing saved yet for this video"
   },
   "err_live_edge_no_buffer": {
-    "message": "Diretta: al limite della diretta non c'è nulla in buffer in anticipo. Torna indietro di 5–10 min nel player per Trascrivi con buffer, oppure usa Trascrivi in diretta.",
+    "message": "Diretta: al limite della diretta non c'è nulla in buffer in anticipo. Torna indietro di 1 min nel player per Trascrivi con buffer, oppure usa Trascrivi in diretta.",
     "description": "Error banner. 'Buffer Transcribe' and 'Live Transcribe' are the names of the popup's buttons: use the same translation as those buttons"
   },
   "err_model_download_interrupted": {
