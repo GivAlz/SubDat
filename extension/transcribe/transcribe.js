@@ -220,6 +220,17 @@ function selectFile(file) {
   els.fileName.textContent = file.name;
   els.fileDetails.textContent = `${formatBytes(file.size)}${file.type ? ` · ${file.type}` : ''}`;
   updateButtons();
+  startNativeServer();
+}
+
+// Dropping a file launches the native server (via the service worker) if it is down.
+async function startNativeServer() {
+  if (!isExtension || state.health?.ok || els.engineSelect.value === 'browser') return;
+  els.serverBadge.className = 'badge neutral';
+  els.serverBadge.textContent = i18n.t('popup_pill_starting_server');
+  const res = await chrome.runtime.sendMessage({ type: 'ENSURE_SERVER' }).catch(() => null);
+  if (res?.ok && res.url) state.serverUrl = res.url; // ephemeral-port fallback
+  await checkServerHealth();
 }
 
 function clearFile() {
