@@ -123,8 +123,10 @@ final class LocalWebSocketServer {
 
     private let host: String
     private let port: UInt16
+    private var actualPort: UInt16
     private let fallbackToEphemeral: Bool
     private let authToken: String?
+    private let webRoot: URL?
     private let healthProvider: HealthProvider
     private let onListening: ((UInt16) -> Void)?
     private let onConnect: (WebSocketConnection) -> (
@@ -138,6 +140,7 @@ final class LocalWebSocketServer {
         port: UInt16,
         fallbackToEphemeral: Bool = false,
         authToken: String? = nil,
+        webRoot: URL? = nil,
         healthProvider: @escaping HealthProvider,
         onListening: ((UInt16) -> Void)? = nil,
         onConnect: @escaping (WebSocketConnection) -> (
@@ -148,8 +151,10 @@ final class LocalWebSocketServer {
     ) {
         self.host = host
         self.port = port
+        self.actualPort = port
         self.fallbackToEphemeral = fallbackToEphemeral
         self.authToken = authToken
+        self.webRoot = webRoot?.standardizedFileURL
         self.healthProvider = healthProvider
         self.onListening = onListening
         self.onConnect = onConnect
@@ -214,6 +219,7 @@ final class LocalWebSocketServer {
                 Darwin.getsockname(listenFD, $0, &boundLen)
             }
         } == 0 ? UInt16(bigEndian: boundAddr.sin_port) : port
+        actualPort = boundPort
         onListening?(boundPort)
 
         while true {
@@ -292,7 +298,7 @@ final class LocalWebSocketServer {
 
         // WebSocket upgrade?
         if headers["upgrade"]?.lowercased() == "websocket", let wsKey = headers["sec-websocket-key"] {
-            let badOrigin = headers["origin"].map { !$0.hasPrefix("chrome-extension://") } ?? false
+            let badOrigin = headers["origin"].map { !isAllowedOrigin($0) } ?? false
             let badToken: Bool = {
                 guard let expected = authToken else { return false }
                 let query = path.split(separator: "?", maxSplits: 1).dropFirst().first ?? ""
@@ -331,8 +337,10 @@ final class LocalWebSocketServer {
             return
         }
 
-        // HTTP /health endpoint
-        if method == "GET" && (path == "/health" || path == "/") {
+        let cleanPath = String(path.split(separator: "?", maxSplits: 1).first ?? Substring(path))
+
+        // HTTP /health endpoint (and / when standalone transcribe UI is disabled)
+        if method == "GET" && (cleanPath == "/health" || (webRoot == nil && cleanPath == "/")) {
             let body = healthProvider()
             let bodyData = Data(body.utf8)
             let resp = "HTTP/1.1 200 OK\r\n" +
@@ -346,10 +354,72 @@ final class LocalWebSocketServer {
             return
         }
 
+        // Standalone transcribe web UI (--transcribe)
+        if method == "GET", let root = webRoot {
+            if cleanPath == "/" {
+                let redir = "HTTP/1.1 302 Found\r\nLocation: /transcribe/transcribe.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let rBytes = Array(redir.utf8)
+                _ = rBytes.withUnsafeBytes { writeAll(fd: fd, ptr: $0.baseAddress!, count: $0.count) }
+                Darwin.close(fd)
+                return
+            }
+            if serveStaticFile(fd: fd, root: root, requestPath: cleanPath) {
+                Darwin.close(fd)
+                return
+            }
+        }
+
         let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         let nfBytes = Array(notFound.utf8)
         _ = nfBytes.withUnsafeBytes { writeAll(fd: fd, ptr: $0.baseAddress!, count: $0.count) }
         Darwin.close(fd)
+    }
+
+    private func isAllowedOrigin(_ origin: String) -> Bool {
+        if origin.hasPrefix("chrome-extension://") { return true }
+        guard webRoot != nil else { return false }
+        let p = actualPort
+        return origin == "http://127.0.0.1:\(p)"
+            || origin == "http://localhost:\(p)"
+            || origin == "http://\(host):\(p)"
+    }
+
+    private func serveStaticFile(fd: Int32, root: URL, requestPath: String) -> Bool {
+        guard let decoded = requestPath.removingPercentEncoding else { return false }
+        let trimmed = decoded.hasPrefix("/") ? String(decoded.dropFirst()) : decoded
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return false }
+        let candidate = root.appendingPathComponent(trimmed).standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        guard candidate.path.hasPrefix(rootPrefix) else { return false }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue,
+              let fileData = try? Data(contentsOf: candidate)
+        else { return false }
+
+        let mime = Self.mimeType(for: candidate.pathExtension.lowercased())
+        let hdr = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: \(mime)\r\n" +
+            "Content-Length: \(fileData.count)\r\n" +
+            "Cache-Control: no-cache\r\n" +
+            "Connection: close\r\n\r\n"
+        var out = Data(hdr.utf8)
+        out.append(fileData)
+        _ = out.withUnsafeBytes { writeAll(fd: fd, ptr: $0.baseAddress!, count: $0.count) }
+        return true
+    }
+
+    private static func mimeType(for ext: String) -> String {
+        switch ext {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "js", "mjs": return "text/javascript; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        case "json": return "application/json; charset=utf-8"
+        case "png": return "image/png"
+        case "svg": return "image/svg+xml"
+        case "ico": return "image/x-icon"
+        case "wasm": return "application/wasm"
+        default: return "application/octet-stream"
+        }
     }
 
     private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {

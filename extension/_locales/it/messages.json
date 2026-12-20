@@ -2164,5 +2164,98 @@
   },
   "popup_page_dblclick_hint": {
     "message": "Chrome chiede l’accesso a tutti i siti web, solo per questo. Disattivandolo l’accesso viene revocato; il buffer resta per sito."
+  },
+  "popup_transcribe_file_label": {
+    "message": "Trascrivi file audio / video"
+  },
+  "popup_transcribe_file_title": {
+    "message": "Trascina un file audio o video locale per generare sottotitoli SRT o una trascrizione"
+  },
+  "transcribe_page_title": {
+    "message": "Trascrizione file"
+  },
+  "transcribe_tagline": {
+    "message": "Trascina un file audio o video per generare sottotitoli SRT e trascrizioni in locale."
+  },
+  "transcribe_drop_heading": {
+    "message": "Seleziona file multimediale"
+  },
+  "transcribe_drop_prompt": {
+    "message": "Trascina qui un file audio o video, oppure clicca per scegliere"
+  },
+  "transcribe_drop_hint": {
+    "message": "MP3, WAV, M4A, MP4, WebM, OGG, FLAC, MOV — elaborato in locale, nulla lascia il tuo dispositivo"
+  },
+  "transcribe_change_file": {
+    "message": "Cambia file"
+  },
+  "transcribe_options_heading": {
+    "message": "Opzioni"
+  },
+  "transcribe_diarization": {
+    "message": "Riconoscimento parlanti"
+  },
+  "transcribe_diarization_unavailable": {
+    "message": "non disponibile sul server"
+  },
+  "transcribe_btn_start": {
+    "message": "Trascrivi"
+  },
+  "transcribe_btn_stop": {
+    "message": "Ferma"
+  },
+  "transcribe_btn_copy_srt": {
+    "message": "Copia SRT"
+  },
+  "transcribe_copied": {
+    "message": "Copiato"
+  },
+  "transcribe_output_empty": {
+    "message": "Le righe trascritte appariranno qui durante l'elaborazione."
+  },
+  "transcribe_server_online": {
+    "message": "Server online"
+  },
+  "transcribe_server_offline": {
+    "message": "Server offline"
+  },
+  "transcribe_status_decoding": {
+    "message": "Decodifica audio…"
+  },
+  "transcribe_status_connecting": {
+    "message": "Connessione al server…"
+  },
+  "transcribe_status_running": {
+    "message": "Trascrizione in corso…"
+  },
+  "transcribe_status_finalizing": {
+    "message": "Finalizzazione…"
+  },
+  "transcribe_status_done_one": {
+    "message": "Completato · $1 segmento"
+  },
+  "transcribe_status_done_other": {
+    "message": "Completato · $1 segmenti"
+  },
+  "transcribe_status_cancelled": {
+    "message": "Annullato"
+  },
+  "transcribe_err_empty_audio": {
+    "message": "Impossibile decodificare una traccia audio da questo file."
+  },
+  "transcribe_err_connect": {
+    "message": "Impossibile connettersi al server di trascrizione locale."
+  },
+  "transcribe_model_nano": {
+    "message": "Nano — veloce"
+  },
+  "transcribe_model_2b": {
+    "message": "2B — qualità massima"
+  },
+  "transcribe_mode_clean": {
+    "message": "Euristiche di pulizia"
+  },
+  "transcribe_mode_verbatim": {
+    "message": "Letterale"
   }
 }

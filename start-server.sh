@@ -8,6 +8,8 @@ ARCH="$(uname -m)"
 HAS_NANO_ONLY=0
 HAS_MODEL_2B=0
 HAS_MODEL_DIR=0
+HAS_TRANSCRIBE=0
+HAS_WEB_DIR=0
 for arg in "$@"; do
   case "${arg}" in
     --nano-only)
@@ -19,8 +21,19 @@ for arg in "$@"; do
     -d|--model-dir|--model-dir=*)
       HAS_MODEL_DIR=1
       ;;
+    --transcribe)
+      HAS_TRANSCRIBE=1
+      ;;
+    --web-dir|--web-dir=*)
+      HAS_WEB_DIR=1
+      ;;
   esac
 done
+
+WEB_ARGS=()
+if [[ "${HAS_TRANSCRIBE}" -eq 1 && "${HAS_WEB_DIR}" -eq 0 ]]; then
+  WEB_ARGS=(--web-dir "${ROOT_DIR}/extension")
+fi
 
 MODEL_2B_DIR="${ROOT_DIR}/models/cohere-transcribe-2.0"
 NANO_DIR="${ROOT_DIR}/models/cohere-transcribe-2.0-nano"
@@ -33,9 +46,9 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && "${SUBDAT_FORCE_C:-0}" != "
     exit 1
   fi
   if [[ "${HAS_NANO_ONLY}" -eq 0 && "${HAS_MODEL_2B}" -eq 0 && -f "${MODEL_2B_DIR}/config.json" ]]; then
-    exec "${BIN}" --model-2b "${MODEL_2B_DIR}" "$@"
+    exec "${BIN}" --model-2b "${MODEL_2B_DIR}" "${WEB_ARGS[@]}" "$@"
   else
-    exec "${BIN}" "$@"
+    exec "${BIN}" "${WEB_ARGS[@]}" "$@"
   fi
 else
   BIN=""
@@ -76,6 +89,10 @@ else
     if [[ "${MODEL_DIR}" != "${MODEL_2B_DIR}" ]]; then
       EXTRA_ARGS+=(--model-2b "${MODEL_2B_DIR}")
     fi
+  fi
+
+  if [[ ${#WEB_ARGS[@]} -gt 0 ]]; then
+    EXTRA_ARGS+=("${WEB_ARGS[@]}")
   fi
 
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then

@@ -23,7 +23,11 @@
   let dict = null; // messages.json of an explicit uiLang (or set by tests); null: chrome.i18n
 
   const resolve = (pref) => {
-    const code = pref && pref !== 'auto' ? pref : hasChrome ? chrome.i18n.getUILanguage() : 'en';
+    const code = pref && pref !== 'auto'
+      ? pref
+      : hasChrome
+        ? chrome.i18n.getUILanguage()
+        : (globalThis.navigator?.language || 'en');
     const base = String(code).slice(0, 2).toLowerCase();
     return UI_LANGS.includes(base) ? base : 'en';
   };
@@ -83,15 +87,22 @@
     }
   }
 
-  const fetchMessages = (code) =>
-    globalThis.location?.protocol === 'chrome-extension:'
-      ? fetch(chrome.runtime.getURL(`_locales/${code}/messages.json`)).then((r) => r.json())
-      : chrome.runtime.sendMessage({ type: 'I18N_MESSAGES', lang: code });
+  const isHttpPage = () => /^https?:$/.test(globalThis.location?.protocol || '');
+
+  const fetchMessages = (code) => {
+    if (globalThis.location?.protocol === 'chrome-extension:') {
+      return fetch(chrome.runtime.getURL(`_locales/${code}/messages.json`)).then((r) => r.json());
+    }
+    if (isHttpPage()) {
+      return fetch(`/_locales/${code}/messages.json`).then((r) => r.json());
+    }
+    return chrome.runtime.sendMessage({ type: 'I18N_MESSAGES', lang: code });
+  };
 
   async function load(pref) {
     const next = resolve(pref);
     const explicit = Boolean(pref) && pref !== 'auto';
-    dict = explicit ? await fetchMessages(next).catch(() => null) : null;
+    dict = (explicit || (!hasChrome && isHttpPage())) ? await fetchMessages(next).catch(() => null) : null;
     lang = next;
     for (const fn of listeners) {
       try {
@@ -108,6 +119,11 @@
       const next = changes.settings.newValue?.uiLang;
       if (next !== changes.settings.oldValue?.uiLang) load(next);
     });
+  } else if (!hasChrome && isHttpPage()) {
+    const saved = (() => {
+      try { return globalThis.localStorage?.getItem('subdat.uiLang') || 'auto'; } catch { return 'auto'; }
+    })();
+    ready = load(saved);
   }
 
   globalThis.__subdatI18n = {
@@ -119,6 +135,12 @@
     apply,
     ready,
     lang: () => lang,
+    setLang: (pref) => {
+      if (!hasChrome) {
+        try { globalThis.localStorage?.setItem('subdat.uiLang', pref); } catch {}
+      }
+      return load(pref);
+    },
     onChange: (fn) => listeners.add(fn),
     // Node tests: serve strings from a parsed messages.json.
     useMessages: (messages, code = 'en') => {

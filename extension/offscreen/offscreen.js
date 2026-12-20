@@ -8,7 +8,7 @@
  * Without the native server, a BrowserEngine (in-browser model) stands in for the WebSocket.
  */
 
-import { addRange, indexMp3, nextSlice, sliceMp3 } from './plain-file.js';
+import { addRange, downsampleAudioBufferSliceToPcm16, indexMp3, nextSlice, sliceMp3 } from './plain-file.js';
 import { BrowserEngine, deleteModel, downloadModel } from './browser-engine.js';
 
 let activeStream = null;
@@ -663,50 +663,6 @@ async function startCapture({
 
   sourceNode.connect(workletNode);
   connectWebSocket();
-}
-
-function downsampleAudioBufferSliceToPcm16(audioBuffer, startSample, endSample, targetRate = 16000) {
-  const srcRate = audioBuffer.sampleRate;
-  const numChannels = audioBuffer.numberOfChannels;
-  const srcLen = Math.max(0, endSample - startSample);
-  if (!srcLen || !numChannels || !Number.isFinite(srcRate) || srcRate <= 0) {
-    return new Uint8Array(0);
-  }
-
-  const mono = new Float32Array(srcLen);
-  const invCh = 1 / numChannels;
-  for (let ch = 0; ch < numChannels; ch += 1) {
-    const data = audioBuffer.getChannelData(ch);
-    for (let i = 0; i < srcLen; i += 1) {
-      mono[i] += data[startSample + i] * invCh;
-    }
-  }
-
-  const ratio = srcRate / targetRate;
-  const outLen = Math.max(1, Math.floor(srcLen / ratio));
-  const pcm16 = new Int16Array(outLen);
-
-  if (ratio >= 1) {
-    for (let i = 0; i < outLen; i += 1) {
-      const s0 = Math.floor(i * ratio);
-      const s1 = Math.min(srcLen, Math.max(s0 + 1, Math.floor((i + 1) * ratio)));
-      let sum = 0;
-      for (let j = s0; j < s1; j += 1) sum += mono[j];
-      const v = Math.max(-1, Math.min(1, sum / (s1 - s0)));
-      pcm16[i] = v < 0 ? Math.round(v * 0x8000) : Math.round(v * 0x7fff);
-    }
-  } else {
-    for (let i = 0; i < outLen; i += 1) {
-      const pos = i * ratio;
-      const idx = Math.min(srcLen - 1, Math.floor(pos));
-      const nextIdx = Math.min(srcLen - 1, idx + 1);
-      const frac = pos - idx;
-      const v = Math.max(-1, Math.min(1, mono[idx] + (mono[nextIdx] - mono[idx]) * frac));
-      pcm16[i] = v < 0 ? Math.round(v * 0x8000) : Math.round(v * 0x7fff);
-    }
-  }
-
-  return new Uint8Array(pcm16.buffer);
 }
 
 

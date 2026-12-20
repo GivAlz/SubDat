@@ -6,7 +6,7 @@ let cliUsage = """
 subdat-mac: Real-time local subtitle WebSocket server powered by cohere-metal (Apple Silicon GPU / ANE) with optional Cohere Transcribe 2.0 (2B).
 
 Usage:
-  subdat-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--model-2b PATH] [--nano-only] [--preload-2b] [--diarizer-model PATH] [--diarizer-seg-model PATH] [--ort-lib PATH] [--no-segmentation] [--no-diarization] [--verbose|-v]
+  subdat-mac [--host 127.0.0.1] [--port 8765] [--model-dir PATH] [--encoder gpu|ane] [--no-keep-warm] [--model-2b PATH] [--nano-only] [--preload-2b] [--diarizer-model PATH] [--diarizer-seg-model PATH] [--ort-lib PATH] [--no-segmentation] [--no-diarization] [--transcribe] [--web-dir PATH] [--verbose|-v]
 
 Environment:
   COHERE_METAL_DIR      Nano model bundle directory (default: ~/.cache/cohere-metal/nano)
@@ -57,6 +57,30 @@ let segmentationDisabled = args.contains("--no-segmentation")
 let diarizerModelPath: String? = parseArg("--diarizer-model", in: args).map { ($0 as NSString).expandingTildeInPath }
 let diarizerSegModelPath: String? = parseArg("--diarizer-seg-model", in: args).map { ($0 as NSString).expandingTildeInPath }
 let ortLibPath: String? = parseArg("--ort-lib", in: args).map { ($0 as NSString).expandingTildeInPath }
+let webDirArg: String? = parseArg("--web-dir", in: args).map { ($0 as NSString).expandingTildeInPath }
+let transcribeUIEnabled = args.contains("--transcribe") || webDirArg != nil
+let webRootURL: URL? = {
+    guard transcribeUIEnabled else { return nil }
+    let fm = FileManager.default
+    var candidates: [URL] = []
+    if let explicit = webDirArg {
+        candidates.append(URL(fileURLWithPath: explicit, isDirectory: true))
+    } else {
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        candidates.append(cwd.appendingPathComponent("extension", isDirectory: true))
+        let binDir = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.deletingLastPathComponent()
+        candidates.append(binDir.appendingPathComponent("../../../../extension", isDirectory: true).standardizedFileURL)
+        candidates.append(binDir.appendingPathComponent("../../../extension", isDirectory: true).standardizedFileURL)
+    }
+    for dir in candidates {
+        let page = dir.appendingPathComponent("transcribe/transcribe.html")
+        if fm.fileExists(atPath: page.path) {
+            return dir.standardizedFileURL
+        }
+    }
+    stderrPrint("[subdat-mac] ERROR: --transcribe could not find extension/transcribe/transcribe.html (pass --web-dir PATH)")
+    exit(1)
+}()
 let verboseEnabled: Bool = {
     if args.contains("--verbose") || args.contains("-v") { return true }
     let envVal = ProcessInfo.processInfo.environment["SUBDAT_VERBOSE"]?.lowercased() ?? ""
@@ -162,6 +186,7 @@ let server = LocalWebSocketServer(
     port: port,
     fallbackToEphemeral: portFile != nil,
     authToken: authToken,
+    webRoot: webRootURL,
     healthProvider: makeHealthJSON,
     onListening: { actualPort in
         if actualPort != port {
@@ -169,6 +194,9 @@ let server = LocalWebSocketServer(
         }
         stderrPrint(String(format: "[subdat-mac] Ready on %@ (%.0f ms). Listening on http://%@:%u (ws://%@:%u/ws)",
                            engine.device.name, loadMs, host, actualPort, host, actualPort))
+        if webRootURL != nil {
+            stderrPrint("[subdat-mac] Transcribe UI: http://\(host):\(actualPort)/")
+        }
         if let portFile {
             try? "\(actualPort)\n".write(toFile: portFile, atomically: true, encoding: .utf8)
         }
