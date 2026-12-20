@@ -1039,6 +1039,9 @@ typedef struct {
     subdat_diarizer *diarizer;
     const char *diarization_backend;
     char auth_token[128];
+    char web_root[PATH_MAX];
+    char bind_host[64];
+    int listen_port;
     int verbose;
 } shared_asr;
 
@@ -1148,6 +1151,7 @@ typedef struct {
     char language[32];
     int clean;
     int script_filter;       /* Language-aware UTF-8 script/noise filter (default 1) */
+    int diarization;         /* Per-session diarization toggle (default 1) */
     int quality_mode;        /* 0 = nano, 1 = hybrid, 2 = 2b */
     int studio_mode;         /* Long-chunk studio mode: zero partials, commit on pause/chunk (default 0) */
     double studio_chunk_sec; /* Studio chunk duration in seconds (default 10.0, clamped 5.0..30.0) */
@@ -1245,6 +1249,7 @@ static void session_init(ws_session *s, int fd) {
     snprintf(s->language, sizeof(s->language), "auto");
     s->clean = 1;
     s->script_filter = 1;
+    s->diarization = 1;
     s->quality_mode =
         (g_asr.variant && strcmp(g_asr.variant, "2b") == 0) ? QUALITY_2B : QUALITY_NANO;
     s->studio_mode = 0;
@@ -1926,7 +1931,7 @@ static void stamp_words_speaker(word_list *words, int speaker_id) {
 
 /* Read-only debounced live speaker prediction on the active audio tail (no centroid mutation). */
 static int session_update_live_speaker(ws_session *s) {
-    if (!s->diarizer_session || !s->audio || s->audio_len < LIVE_DIAR_MIN_SAMPLES) {
+    if (!s->diarization || !s->diarizer_session || !s->audio || s->audio_len < LIVE_DIAR_MIN_SAMPLES) {
         return s->live_speaker_id;
     }
     if (s->last_live_diar_samples != 0 &&
@@ -2040,7 +2045,7 @@ static int preserved_earlier_speaker(const ws_session *s, const timed_word *word
 static void session_predict_live_speakers(ws_session *s, word_list *words, const float *audio,
                                           size_t audio_len, double window_start_sec) {
     if (!words || words->len == 0) return;
-    if (!s->diarizer_session) {
+    if (!s->diarization || !s->diarizer_session) {
         stamp_words_speaker(words, 0);
         return;
     }
@@ -2121,7 +2126,7 @@ static void session_assign_speakers(ws_session *s, word_list *words, const float
     if (out_sim) *out_sim = 0.0f;
     if (out_has_sim) *out_has_sim = false;
     if (!words || words->len == 0) return;
-    if (!s->diarizer_session) {
+    if (!s->diarization || !s->diarizer_session) {
         stamp_words_speaker(words, 0);
         s->last_speaker_id = 0;
         return;
@@ -3148,6 +3153,9 @@ static void session_handle_text(ws_session *s, const char *text) {
                         s->studio_mode ? "enabled" : "disabled", s->studio_chunk_sec);
             }
         }
+        if (json_get_bool(text, "diarization", &flag)) {
+            s->diarization = flag ? 1 : 0;
+        }
         if (json_get_bool(text, "drm", &flag)) {
             s->drm = flag ? 1 : 0;
             if (g_asr.verbose) {
@@ -3427,6 +3435,74 @@ static const char *find_header_value(const char *headers, const char *name, char
     return NULL;
 }
 
+static bool is_allowed_ws_origin(const char *origin) {
+    if (strncmp(origin, "chrome-extension://", 19) == 0) return true;
+    if (!g_asr.web_root[0]) return false;
+    char allowed[128];
+    snprintf(allowed, sizeof(allowed), "http://127.0.0.1:%d", g_asr.listen_port);
+    if (strcmp(origin, allowed) == 0) return true;
+    snprintf(allowed, sizeof(allowed), "http://localhost:%d", g_asr.listen_port);
+    if (strcmp(origin, allowed) == 0) return true;
+    if (g_asr.bind_host[0]) {
+        snprintf(allowed, sizeof(allowed), "http://%s:%d", g_asr.bind_host, g_asr.listen_port);
+        if (strcmp(origin, allowed) == 0) return true;
+    }
+    return false;
+}
+
+static const char *mime_type_for_path(const char *p) {
+    const char *dot = strrchr(p, '.');
+    if (!dot) return "application/octet-stream";
+    if (strcasecmp(dot, ".html") == 0 || strcasecmp(dot, ".htm") == 0) return "text/html; charset=utf-8";
+    if (strcasecmp(dot, ".js") == 0 || strcasecmp(dot, ".mjs") == 0) return "text/javascript; charset=utf-8";
+    if (strcasecmp(dot, ".css") == 0) return "text/css; charset=utf-8";
+    if (strcasecmp(dot, ".json") == 0) return "application/json; charset=utf-8";
+    if (strcasecmp(dot, ".png") == 0) return "image/png";
+    if (strcasecmp(dot, ".svg") == 0) return "image/svg+xml";
+    if (strcasecmp(dot, ".ico") == 0) return "image/x-icon";
+    if (strcasecmp(dot, ".wasm") == 0) return "application/wasm";
+    return "application/octet-stream";
+}
+
+static bool serve_static_file(int fd, const char *req_path) {
+    if (!g_asr.web_root[0] || !req_path || req_path[0] != '/') return false;
+    const char *rel = req_path + 1;
+    if (!rel[0] || strstr(rel, "..") != NULL) return false;
+    char joined[PATH_MAX];
+    int jn = snprintf(joined, sizeof(joined), "%s/%s", g_asr.web_root, rel);
+    if (jn <= 0 || (size_t)jn >= sizeof(joined)) return false;
+    char resolved[PATH_MAX];
+    if (!realpath(joined, resolved)) return false;
+    size_t rlen = strlen(g_asr.web_root);
+    if (strncmp(resolved, g_asr.web_root, rlen) != 0 || resolved[rlen] != '/') return false;
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    FILE *fp = fopen(resolved, "rb");
+    if (!fp) return false;
+    size_t fsize = (size_t)st.st_size;
+    uint8_t *buf = fsize > 0 ? malloc(fsize) : NULL;
+    if (fsize > 0 && (!buf || fread(buf, 1, fsize, fp) != fsize)) {
+        free(buf);
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+    char hdr[512];
+    int hlen = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n\r\n",
+        mime_type_for_path(resolved), fsize
+    );
+    write_all(fd, hdr, (size_t)hlen);
+    if (fsize > 0) write_all(fd, buf, fsize);
+    free(buf);
+    return true;
+}
+
 static void *client_thread(void *arg) {
     int fd = *(int *)arg;
     free(arg);
@@ -3474,7 +3550,7 @@ static void *client_thread(void *arg) {
 
         char origin[256] = {0};
         bool bad_origin = find_header_value((const char *)req_buf, "Origin", origin, sizeof(origin)) &&
-                          strncmp(origin, "chrome-extension://", 19) != 0;
+                          !is_allowed_ws_origin(origin);
         bool bad_token = false;
         if (g_asr.auth_token[0] != '\0') {
             const char *q = strchr(path, '?');
@@ -3628,7 +3704,12 @@ static void *client_thread(void *arg) {
         return NULL;
     }
 
-    if (strcmp(method, "GET") == 0 && (strcmp(path, "/health") == 0 || strcmp(path, "/") == 0)) {
+    char clean_path[256];
+    snprintf(clean_path, sizeof(clean_path), "%s", path);
+    char *qmark = strchr(clean_path, '?');
+    if (qmark) *qmark = '\0';
+
+    if (strcmp(method, "GET") == 0 && (strcmp(clean_path, "/health") == 0 || (!g_asr.web_root[0] && strcmp(clean_path, "/") == 0))) {
         strbuf health_sb;
         sb_init(&health_sb);
         format_health_json(&health_sb);
@@ -3650,6 +3731,23 @@ static void *client_thread(void *arg) {
         return NULL;
     }
 
+    if (strcmp(method, "GET") == 0 && g_asr.web_root[0]) {
+        if (strcmp(clean_path, "/") == 0) {
+            const char *redir =
+                "HTTP/1.1 302 Found\r\n"
+                "Location: /transcribe/transcribe.html\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            write_all(fd, redir, strlen(redir));
+            close(fd);
+            return NULL;
+        }
+        if (serve_static_file(fd, clean_path)) {
+            close(fd);
+            return NULL;
+        }
+    }
+
     const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     write_all(fd, nf, strlen(nf));
     close(fd);
@@ -3663,7 +3761,7 @@ static void print_usage(const char *prog) {
         "  %s -d MODEL_DIR [--model-2b PATH] [--nano-only] [--preload-2b]\n"
         "     [--host 127.0.0.1] [--port 8765] [-t THREADS]\n"
         "     [--diarizer-model PATH] [--diarizer-seg-model PATH] [--ort-lib PATH]\n"
-        "     [--no-segmentation] [--no-diarization] [-v|--verbose]\n\n"
+        "     [--no-segmentation] [--no-diarization] [--transcribe] [--web-dir PATH] [-v|--verbose]\n\n"
         "Options:\n"
         "  -d, --model-dir PATH       Path to primary Cohere Transcribe 2.0 model directory (required)\n"
         "  --model-2b PATH            Path to Cohere Transcribe 2.0 2B directory for hybrid/2b modes\n"
@@ -3678,6 +3776,8 @@ static void print_usage(const char *prog) {
         "  --ort-lib PATH             Path to libonnxruntime shared library (default: auto-discover)\n"
         "  --no-segmentation          Disable Pyannote Segmentation 3.0 (embedding-only mode)\n"
         "  --no-diarization           Disable local speaker diarization\n"
+        "  --transcribe               Serve the standalone file transcription web UI on http://HOST:PORT/\n"
+        "  --web-dir PATH             Path to extension/ directory for --transcribe (default: auto-discover)\n"
         "  -v, --verbose              Enable verbose ASR/diarizer/filter diagnostics (or SUBDAT_VERBOSE=1)\n",
         prog
     );
@@ -3690,6 +3790,8 @@ int main(int argc, char **argv) {
     const char *diarizer_model = NULL;
     const char *diarizer_seg_model = NULL;
     const char *ort_lib = NULL;
+    const char *web_dir = NULL;
+    bool transcribe_ui = false;
     bool disable_segmentation = false;
     bool disable_diarization = false;
     bool nano_only = false;
@@ -3732,6 +3834,11 @@ int main(int argc, char **argv) {
             disable_segmentation = true;
         } else if (strcmp(argv[i], "--no-diarization") == 0) {
             disable_diarization = true;
+        } else if (strcmp(argv[i], "--transcribe") == 0) {
+            transcribe_ui = true;
+        } else if (strcmp(argv[i], "--web-dir") == 0 && i + 1 < argc) {
+            web_dir = argv[++i];
+            transcribe_ui = true;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
             g_asr.verbose = 1;
         }
@@ -3744,6 +3851,44 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: -d MODEL_DIR (or COHERE_ASR_MODEL_DIR) is required.\n\n");
         print_usage(argv[0]);
         return 1;
+    }
+
+    if (transcribe_ui) {
+        const char *candidates[4];
+        int nc = 0;
+        char bin_ext[PATH_MAX];
+        if (web_dir && web_dir[0]) {
+            candidates[nc++] = web_dir;
+        } else {
+            candidates[nc++] = "extension";
+            char bin_real[PATH_MAX];
+            if (realpath(argv[0], bin_real)) {
+                char *slash = strrchr(bin_real, '/');
+                if (slash) {
+                    *slash = '\0';
+                    if (snprintf(bin_ext, sizeof(bin_ext), "%s/../../extension", bin_real) < (int)sizeof(bin_ext)) {
+                        candidates[nc++] = bin_ext;
+                    }
+                }
+            }
+        }
+        bool found = false;
+        for (int c = 0; c < nc; c++) {
+            char resolved[PATH_MAX];
+            if (!realpath(candidates[c], resolved)) continue;
+            char probe[PATH_MAX];
+            if (snprintf(probe, sizeof(probe), "%s/transcribe/transcribe.html", resolved) >= (int)sizeof(probe)) continue;
+            struct stat st;
+            if (stat(probe, &st) == 0 && S_ISREG(st.st_mode)) {
+                snprintf(g_asr.web_root, sizeof(g_asr.web_root), "%s", resolved);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            fprintf(stderr, "[subdat-server] ERROR: --transcribe could not find extension/transcribe/transcribe.html (pass --web-dir PATH)\n");
+            return 1;
+        }
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -3914,6 +4059,8 @@ int main(int argc, char **argv) {
     int actual_port = (getsockname(listen_fd, (struct sockaddr *)&bound, &bound_len) == 0)
         ? (int)ntohs(bound.sin_port)
         : port;
+    g_asr.listen_port = actual_port;
+    snprintf(g_asr.bind_host, sizeof(g_asr.bind_host), "%s", host);
 
     if (actual_port != port) {
         fprintf(stderr, "[subdat-server] Port %d unavailable; bound ephemeral port %d\n", port, actual_port);
@@ -3923,6 +4070,9 @@ int main(int argc, char **argv) {
             g_asr.backend, g_asr.variant, g_asr.has_timed ? "timed" : "untimed",
             status_2b, g_asr.diarization_backend,
             now_ms() - t0, host, actual_port, host, actual_port);
+    if (g_asr.web_root[0]) {
+        fprintf(stderr, "[subdat-server] Transcribe UI: http://%s:%d/\n", host, actual_port);
+    }
 
     if (port_file) {
         char tmp_path[PATH_MAX];

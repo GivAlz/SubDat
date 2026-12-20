@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>SubDat — Transcribe</title>
+  <link rel="icon" href="../icons/icon-48.png">
+  <link rel="stylesheet" href="transcribe.css">
+</head>
+<body>
+  <main>
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon-48.png" alt="" width="36" height="36">
+        <div>
+          <h1 data-i18n="transcribe_page_title"></h1>
+          <p class="muted subtitle" data-i18n="transcribe_tagline"></p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="server-badge" class="badge neutral" role="status" aria-live="polite" data-i18n="popup_server_checking"></span>
+        <div class="lang-picker">
+          <label for="ui-lang-select" class="visually-hidden" data-i18n="settings_ui_lang"></label>
+          <select id="ui-lang-select" data-i18n-langs="native" data-i18n-aria-label="settings_ui_lang">
+            <option value="en"></option>
+            <option value="de"></option>
+            <option value="fr"></option>
+            <option value="it"></option>
+            <option value="es"></option>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <section class="card drop-card" aria-labelledby="drop-heading">
+      <h2 id="drop-heading" class="visually-hidden" data-i18n="transcribe_drop_heading"></h2>
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="drop-hint">
+        <input id="file-input" type="file" accept="audio/*,video/*,.mp3,.wav,.m4a,.mp4,.webm,.ogg,.flac,.aac,.mov,.mkv" hidden>
+        <p class="drop-title" id="drop-title" data-i18n="transcribe_drop_prompt"></p>
+        <p class="muted small" id="drop-hint" data-i18n="transcribe_drop_hint"></p>
+      </div>
+      <div id="file-info" class="file-info" hidden>
+        <div class="file-meta">
+          <strong id="file-name"></strong>
+          <span id="file-details" class="muted small"></span>
+        </div>
+        <button id="clear-file-btn" type="button" class="ghost-btn" data-i18n="transcribe_change_file"></button>
+      </div>
+    </section>
+
+    <section class="card options-card" aria-labelledby="options-heading">
+      <h2 id="options-heading" class="section-title" data-i18n="transcribe_options_heading"></h2>
+      <div class="options-grid">
+        <div class="field">
+          <label for="language-select" data-i18n="popup_language"></label>
+          <select id="language-select" data-i18n-langs>
+            <option value="auto" data-i18n="popup_language_auto"></option>
+            <option value="en"></option>
+            <option value="it"></option>
+            <option value="es"></option>
+            <option value="fr"></option>
+            <option value="de"></option>
+            <option value="pt"></option>
+            <option value="nl"></option>
+            <option value="pl"></option>
+            <option value="el"></option>
+            <option value="ar"></option>
+            <option value="zh"></option>
+            <option value="ja"></option>
+            <option value="ko"></option>
+            <option value="vi"></option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="quality-select" data-i18n="popup_quality"></label>
+          <select id="quality-select">
+            <option value="nano" data-i18n="transcribe_model_nano"></option>
+            <option value="2b" data-i18n="transcribe_model_2b"></option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="mode-select" data-i18n="popup_mode"></label>
+          <select id="mode-select">
+            <option value="clean" data-i18n="transcribe_mode_clean"></option>
+            <option value="verbatim" data-i18n="transcribe_mode_verbatim"></option>
+          </select>
+        </div>
+
+        <div class="field" id="engine-field" hidden>
+          <label for="engine-select" data-i18n="welcome_engine_h"></label>
+          <select id="engine-select">
+            <option value="auto" data-i18n="welcome_engine_auto"></option>
+            <option value="native" data-i18n="welcome_engine_native"></option>
+            <option value="browser" data-i18n="welcome_engine_browser"></option>
+          </select>
+        </div>
+      </div>
+
+      <div class="toggles-row">
+        <label class="checkbox-field" for="diarization-toggle">
+          <input id="diarization-toggle" type="checkbox" checked>
+          <span data-i18n="transcribe_diarization"></span>
+          <span id="diarization-note" class="muted small"></span>
+        </label>
+        <label class="checkbox-field" for="script-filter-toggle">
+          <input id="script-filter-toggle" type="checkbox" checked>
+          <span data-i18n="popup_script_filter"></span>
+        </label>
+      </div>
+
+      <div class="actions-row">
+        <button id="start-btn" type="button" class="primary-btn" disabled data-i18n="transcribe_btn_start"></button>
+        <button id="stop-btn" type="button" class="danger-btn" hidden data-i18n="transcribe_btn_stop"></button>
+        <span id="status-text" class="muted small" role="status" aria-live="polite"></span>
+      </div>
+
+      <div id="progress-wrap" class="progress-wrap" hidden>
+        <progress id="progress" max="1" value="0"></progress>
+        <div class="progress-meta small muted">
+          <span id="progress-pct">0%</span>
+          <span id="progress-detail"></span>
+        </div>
+      </div>
+
+      <p id="error-banner" class="error" role="alert" hidden></p>
+    </section>
+
+    <section class="card output-card" aria-labelledby="output-heading">
+      <div class="output-header">
+        <h2 id="output-heading" class="section-title" data-i18n="popup_transcript_heading"></h2>
+        <div class="output-actions">
+          <button id="download-srt-btn" type="button" class="primary-btn" disabled data-i18n="popup_btn_save_srt"></button>
+          <button id="download-md-btn" type="button" class="ghost-btn" disabled data-i18n="popup_btn_download_transcript"></button>
+          <button id="download-txt-btn" type="button" class="ghost-btn" disabled data-i18n="popup_btn_save_txt"></button>
+          <button id="copy-srt-btn" type="button" class="ghost-btn" disabled data-i18n="transcribe_btn_copy_srt"></button>
+        </div>
+      </div>
+      <div id="transcript-box" class="transcript-box" aria-live="off">
+        <p class="muted empty" data-i18n="transcribe_output_empty"></p>
+      </div>
+    </section>
+  </main>
+
+  <script src="../i18n.js"></script>
+  <script src="transcribe.js" type="module"></script>
+</body>
+</html>

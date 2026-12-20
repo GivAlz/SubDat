@@ -21,6 +21,7 @@ struct SessionConfig {
     var maxWindowSec: Double = 22.0
     var silenceThreshold: Float = 0.008
     var scriptFilter: Bool = true
+    var diarization: Bool = true
     var studioMode: Bool = false
     var studioChunkSec: Double = 10.0
     var drm: Bool = false
@@ -430,6 +431,11 @@ final class TranscriberSession {
                     self.config.scriptFilter = sf
                 } else if let sfNum = obj["scriptFilter"] as? NSNumber {
                     self.config.scriptFilter = sfNum.boolValue
+                }
+                if let diar = obj["diarization"] as? Bool {
+                    self.config.diarization = diar
+                } else if let diarNum = obj["diarization"] as? NSNumber {
+                    self.config.diarization = diarNum.boolValue
                 }
                 if let studio = obj["studioMode"] as? Bool {
                     self.config.studioMode = studio
@@ -1450,7 +1456,7 @@ final class TranscriberSession {
     }
 
     private func updateLiveSpeaker(audio: [Float]) -> Int {
-        guard let ds = diarizerSession, audio.count >= Self.minLiveDiarSamples else {
+        guard config.diarization, let ds = diarizerSession, audio.count >= Self.minLiveDiarSamples else {
             return liveSpeakerId
         }
         if lastLiveDiarSampleCount != 0 &&
@@ -1498,7 +1504,7 @@ final class TranscriberSession {
 
     private func predictWordsReadOnly(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> [TimedWord] {
         guard !words.isEmpty else { return [] }
-        guard let ds = diarizerSession, audio.count >= Self.minLiveDiarSamples else {
+        guard config.diarization, let ds = diarizerSession, audio.count >= Self.minLiveDiarSamples else {
             return stampSpeaker(words, speakerId: liveSpeakerId)
         }
 
@@ -1579,7 +1585,7 @@ final class TranscriberSession {
     }
 
     private func diarizeWords(_ words: [TimedWord], audio: [Float], windowStartSec: Double) -> (words: [TimedWord], sim: Float?) {
-        guard let ds = diarizerSession, !words.isEmpty, !audio.isEmpty else {
+        guard config.diarization, let ds = diarizerSession, !words.isEmpty, !audio.isEmpty else {
             return (stampSpeaker(words, speakerId: lastSpeakerId), nil)
         }
 

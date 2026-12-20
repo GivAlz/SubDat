@@ -36,6 +36,7 @@ SubDat transcribes on your own computer (no account, no subscription, audio neve
 2. Pick the language (or leave **Auto-detect**) and press **Buffer Transcribe** (or **Live Transcribe**).
 3. If a non-DRM site embeds its player from another domain, click **Enable Buffer for this site** in the popup to grant permission and reload.
 4. Hover the subtitles to move or resize them, and double-click any word to look it up or save it.
+5. **Local audio/video files (with or without Chrome):** Open **Transcribe audio / video file** from the popup, or run `./start-server.sh --transcribe` and open `http://127.0.0.1:8765/` in any browser to drop a file and export `.srt`, `.md`, or `.txt`.
 
 ## Documentation
 
