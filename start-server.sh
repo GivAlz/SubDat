@@ -46,9 +46,9 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && "${SUBDAT_FORCE_C:-0}" != "
     exit 1
   fi
   if [[ "${HAS_NANO_ONLY}" -eq 0 && "${HAS_MODEL_2B}" -eq 0 && -f "${MODEL_2B_DIR}/config.json" ]]; then
-    exec "${BIN}" --model-2b "${MODEL_2B_DIR}" "${WEB_ARGS[@]}" "$@"
+    exec "${BIN}" --model-2b "${MODEL_2B_DIR}" ${WEB_ARGS[@]+"${WEB_ARGS[@]}"} "$@"
   else
-    exec "${BIN}" "${WEB_ARGS[@]}" "$@"
+    exec "${BIN}" ${WEB_ARGS[@]+"${WEB_ARGS[@]}"} "$@"
   fi
 else
   BIN=""
@@ -92,7 +92,7 @@ else
   fi
 
   if [[ ${#WEB_ARGS[@]} -gt 0 ]]; then
-    EXTRA_ARGS+=("${WEB_ARGS[@]}")
+    EXTRA_ARGS+=(${WEB_ARGS[@]+"${WEB_ARGS[@]}"})
   fi
 
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
