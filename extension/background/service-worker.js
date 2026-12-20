@@ -1677,6 +1677,7 @@ async function startMseLookahead({
   tabTitle,
   mediaKey,
   isAudioOnly = false,
+  plainFileUrl = '',
   audioLanguage = null,
   audioLanguageLabel = ''
 }) {
@@ -1715,7 +1716,7 @@ async function startMseLookahead({
     activeTabUrl: (await chrome.tabs.get(tabId).catch(() => null))?.url || '',
     activeMediaKey: normalizedMediaKey,
     activeMediaTime: null,
-    activeMediaDuration: null,
+    activeMediaDuration: Number.isFinite(probe?.duration) && probe.duration > 0 ? probe.duration : null,
     activeIsDrm: false,
     activeIsAudioOnly: Boolean(isAudioOnly || probe?.isAudioOnly),
     lastDrmWindowCenter: null,
@@ -1748,10 +1749,17 @@ async function startMseLookahead({
 
     await ensureOffscreenDocument();
 
+    const resolvedPlainFileUrl =
+      (typeof plainFileUrl === 'string' && /^https?:/i.test(plainFileUrl) ? plainFileUrl : '') ||
+      (typeof probe?.plainFileSrc === 'string' && /^https?:/i.test(probe.plainFileSrc) ? probe.plainFileSrc : '');
+
     const offscreenResp = await chrome.runtime.sendMessage({
       target: 'offscreen',
       type: 'OFFSCREEN_START_MSE',
       tabId,
+      plainFileUrl: resolvedPlainFileUrl,
+      coveredRanges: initialCache.coveredRanges,
+      startSec: Number.isFinite(probe?.currentTime) ? probe.currentTime : 0,
       config: await buildOffscreenConfig(settings, true, false, initialLangState.effectiveAsrLanguage)
     });
 
@@ -2432,6 +2440,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             durationSec: message.durationSec,
             pcmBase64: message.pcmBase64
           });
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'OFFSCREEN_MEDIA_DURATION': {
+          const session = await getSession();
+          const duration = Number(message.duration);
+          if (
+            session.captureState === 'capturing' &&
+            session.activeTabId === message.tabId &&
+            Number.isFinite(duration) &&
+            duration > 0 &&
+            !(Number.isFinite(session.activeMediaDuration) && session.activeMediaDuration > 0)
+          ) {
+            await chrome.storage.session.set({ activeMediaDuration: duration });
+          }
           sendResponse({ ok: true });
           break;
         }

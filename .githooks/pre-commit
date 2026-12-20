@@ -1,0 +1,11 @@
+#!/bin/sh
+# Enable once per clone: git config core.hooksPath .githooks
+# Fast checks only (syntax of staged JS/JSON); run the e2e suite from tests/e2e before pushing.
+set -e
+for f in $(git diff --cached --name-only --diff-filter=ACM); do
+  case "$f" in
+    extension/*.js|extension/*/*.js|extension/*/*/*.js|tests/e2e/*.mjs) node --check "$f" ;;
+    extension/*.json|extension/*/*.json|extension/*/*/*.json) node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$f" || { echo "invalid JSON: $f" >&2; exit 1; } ;;
+    debug/*) echo "debug/ must never be committed: $f" >&2; exit 1 ;;
+  esac
+done

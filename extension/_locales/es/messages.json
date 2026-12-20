@@ -459,6 +459,14 @@
     "message": "Descargar transcripción",
     "description": "Button: download the transcript as Markdown for audio-only/radio programs"
   },
+  "popup_btn_download_transcript_partial": {
+    "message": "Descargar transcripción ($1% completo)",
+    "description": "Button: download the partial transcript as Markdown while transcription is still incomplete. $1 = integer percentage 0-99"
+  },
+  "err_plain_file_fetch": {
+    "message": "No se pudo descargar el audio para la transcripción en búfer ($1)",
+    "description": "Error when fetching a plain audio/video file for buffer transcription fails. $1 = error detail"
+  },
   "popup_btn_clear_film_cache": {
     "message": "Borrar caché de la película",
     "description": "Button: delete this film's cached subtitles"

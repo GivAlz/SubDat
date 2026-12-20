@@ -1121,6 +1121,8 @@
     const post = (event) => {
       const v = relayed;
       if (!v) return;
+      const src = v.currentSrc || v.src || v.querySelector?.('source[src]')?.src || '';
+      const plainUrl = !v.srcObject && /^https?:/i.test(src) ? src : '';
       overlayWindow.postMessage(
         {
           source: 'subdat-mse',
@@ -1136,7 +1138,8 @@
             v.tagName === 'AUDIO' ||
             (v.tagName === 'VIDEO' && v.readyState >= 1 && v.videoWidth === 0 && v.videoHeight === 0)
           ),
-          plainFile: !v.srcObject && /^https?:/i.test(v.currentSrc || '')
+          plainFile: Boolean(plainUrl),
+          mediaSrc: plainUrl
         },
         '*'
       );

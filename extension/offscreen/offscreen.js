@@ -8,6 +8,7 @@
  * Without the native server, a BrowserEngine (in-browser model) stands in for the WebSocket.
  */
 
+import { addRange, indexMp3, nextSlice, sliceMp3 } from './plain-file.js';
 import { BrowserEngine, deleteModel, downloadModel } from './browser-engine.js';
 
 let activeStream = null;
@@ -39,6 +40,8 @@ let mseRunEndSec = null; // media time where the streamed run ends
 let mseIdleTimer = null;
 let mseTailOnly = false; // the run's head is committed, only its last <= 3 s are open
 let msePlayhead = null; // { sec, paused, rate, at }: the video position (OFFSCREEN_MEDIA_SYNC)
+let plainFileAbort = null;
+let plainFileEof = false;
 const MSE_CONTIGUOUS_SEC = 0.3;
 // Longest studio chunk (28 s) + the server's 3 s margin + time to transcribe it.
 const MSE_IDLE_FLUSH_LEAD_SEC = 34;
@@ -208,6 +211,16 @@ async function processMseQueue() {
     mseProcessing = false;
     if (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
       processMseQueue();
+    } else if (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseRun.length > 0 && plainFileEof) {
+      mseProcessing = true;
+      try {
+        await flushMseRun();
+      } finally {
+        mseProcessing = false;
+        if (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
+          processMseQueue();
+        }
+      }
     } else if (!intentionalStop && mseMode && mseRun.length > 0) {
       // Still quiet after a head commit: watch for playback nearing the tail every second.
       armMseIdleFlush(mseRun[mseRun.length - 1].durationSec, mseTailOnly ? 1000 : undefined);
@@ -528,6 +541,9 @@ async function stopCaptureInternal(notifyEnded = false) {
   mseMode = false;
   mseQueue = [];
   mseGeneration += 1;
+  plainFileAbort?.abort();
+  plainFileAbort = null;
+  plainFileEof = false;
   resetMseRun();
 
   if (notifyEnded && endedTabId != null) {
@@ -649,17 +665,186 @@ async function startCapture({
   connectWebSocket();
 }
 
-async function startMseSession({ tabId, config }) {
+function downsampleAudioBufferSliceToPcm16(audioBuffer, startSample, endSample, targetRate = 16000) {
+  const srcRate = audioBuffer.sampleRate;
+  const numChannels = audioBuffer.numberOfChannels;
+  const srcLen = Math.max(0, endSample - startSample);
+  if (!srcLen || !numChannels || !Number.isFinite(srcRate) || srcRate <= 0) {
+    return new Uint8Array(0);
+  }
+
+  const mono = new Float32Array(srcLen);
+  const invCh = 1 / numChannels;
+  for (let ch = 0; ch < numChannels; ch += 1) {
+    const data = audioBuffer.getChannelData(ch);
+    for (let i = 0; i < srcLen; i += 1) {
+      mono[i] += data[startSample + i] * invCh;
+    }
+  }
+
+  const ratio = srcRate / targetRate;
+  const outLen = Math.max(1, Math.floor(srcLen / ratio));
+  const pcm16 = new Int16Array(outLen);
+
+  if (ratio >= 1) {
+    for (let i = 0; i < outLen; i += 1) {
+      const s0 = Math.floor(i * ratio);
+      const s1 = Math.min(srcLen, Math.max(s0 + 1, Math.floor((i + 1) * ratio)));
+      let sum = 0;
+      for (let j = s0; j < s1; j += 1) sum += mono[j];
+      const v = Math.max(-1, Math.min(1, sum / (s1 - s0)));
+      pcm16[i] = v < 0 ? Math.round(v * 0x8000) : Math.round(v * 0x7fff);
+    }
+  } else {
+    for (let i = 0; i < outLen; i += 1) {
+      const pos = i * ratio;
+      const idx = Math.min(srcLen - 1, Math.floor(pos));
+      const nextIdx = Math.min(srcLen - 1, idx + 1);
+      const frac = pos - idx;
+      const v = Math.max(-1, Math.min(1, mono[idx] + (mono[nextIdx] - mono[idx]) * frac));
+      pcm16[i] = v < 0 ? Math.round(v * 0x8000) : Math.round(v * 0x7fff);
+    }
+  }
+
+  return new Uint8Array(pcm16.buffer);
+}
+
+
+// Where the viewer is now (media time), extrapolated from the last OFFSCREEN_MEDIA_SYNC.
+function currentPlayheadSec() {
+  if (!msePlayhead) return 0;
+  const elapsed = msePlayhead.paused ? 0 : ((performance.now() - msePlayhead.at) / 1000) * msePlayhead.rate;
+  return msePlayhead.sec + elapsed;
+}
+
+async function preloadPlainFile(url, gen, coveredRanges = []) {
+  const abort = new AbortController();
+  plainFileAbort = abort;
+  plainFileEof = false;
+  try {
+    const resp = await fetch(url, { signal: abort.signal });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
+
+    const stopped = () => abort.signal.aborted || gen !== mseGeneration || intentionalStop;
+    // One decoder per file kind: (startSec, endSec) -> { startSec, durationSec, pcm } with the exact range.
+    let totalDuration;
+    let decodeSlice;
+    const index = indexMp3(buf);
+    if (index) {
+      // Frame-exact slices, decoded one at a time (a 1 h episode decoded whole is >1 GB).
+      totalDuration = index.duration;
+      const ctx = new AudioContext({ sampleRate: 16000 });
+      abort.signal.addEventListener('abort', () => ctx.close().catch(() => {}), { once: true });
+      decodeSlice = async (startSec, endSec) => {
+        const piece = sliceMp3(buf, index, startSec, endSec);
+        const ab = await ctx.decodeAudioData(piece.bytes.slice().buffer);
+        return { startSec: piece.startSec, durationSec: piece.durationSec, pcm: downsampleAudioBufferSliceToPcm16(ab, 0, ab.length, 16000) };
+      };
+    } else {
+      // ponytail: non-MP3 (m4a, wav, ogg) is still decoded whole; index per container if long ones matter.
+      const decodeCtx = new AudioContext({ sampleRate: 16000 });
+      let audioBuffer;
+      try {
+        audioBuffer = await decodeCtx.decodeAudioData(buf);
+      } finally {
+        decodeCtx.close().catch(() => {});
+      }
+      totalDuration = audioBuffer.duration;
+      decodeSlice = async (startSec, endSec) => ({
+        startSec,
+        durationSec: endSec - startSec,
+        pcm: downsampleAudioBufferSliceToPcm16(
+          audioBuffer,
+          Math.floor(startSec * audioBuffer.sampleRate),
+          Math.min(audioBuffer.length, Math.ceil(endSec * audioBuffer.sampleRate)),
+          16000
+        )
+      });
+    }
+    if (stopped()) return;
+    if (totalDuration > 0) {
+      notifyServiceWorker({ type: 'OFFSCREEN_MEDIA_DURATION', tabId: currentTabId, duration: totalDuration });
+    }
+
+    // Cached ranges count as done (nothing to decode); the rest is taken from the playhead forward,
+    // then the part before the playhead (a skipped intro), so the whole file ends up transcribed.
+    let done = [];
+    for (const r of coveredRanges) if (Array.isArray(r) && r.length >= 2 && r[1] > r[0]) done = addRange(done, r[0], r[1]);
+    for (;;) {
+      if (stopped()) return;
+      const next = nextSlice({ playheadSec: currentPlayheadSec(), durationSec: totalDuration, done });
+      if (!next) break;
+
+      // The queue drains at ASR speed: wait before decoding so decoded audio never piles up, and so
+      // the next slice is chosen from where the playhead is by then.
+      while (mseQueue.length >= 1 && !stopped()) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (stopped()) return;
+      const again = nextSlice({ playheadSec: currentPlayheadSec(), durationSec: totalDuration, done });
+      if (!again) break;
+
+      let slice = null;
+      try {
+        slice = await decodeSlice(again.startSec, again.endSec);
+      } catch {
+        // one undecodable slice (e.g. a corrupt frame) must not stop the episode: count it as done
+      }
+      const doneEnd = slice ? slice.startSec + slice.durationSec : again.endSec;
+      done = addRange(done, slice ? slice.startSec : again.startSec, doneEnd);
+      if (!slice || slice.pcm.byteLength < 640 || stopped()) continue;
+
+      mseQueue.push({ startSec: slice.startSec, durationSec: slice.durationSec, pcmBytes: slice.pcm, gen });
+      processMseQueue();
+    }
+
+    if (!abort.signal.aborted && gen === mseGeneration && !intentionalStop) {
+      plainFileEof = true;
+      if (!mseProcessing && ws && ws.readyState === WebSocket.OPEN) {
+        if (mseQueue.length > 0) {
+          processMseQueue();
+        } else if (mseRun.length > 0) {
+          mseProcessing = true;
+          try {
+            await flushMseRun();
+          } finally {
+            mseProcessing = false;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (abort.signal.aborted || gen !== mseGeneration || intentionalStop) return;
+    notifyServiceWorker({
+      type: 'OFFSCREEN_WS_STATE',
+      tabId: currentTabId,
+      state: 'error',
+      error: { key: 'err_plain_file_fetch', subs: [err?.message || String(err)] }
+    });
+  } finally {
+    if (plainFileAbort === abort) plainFileAbort = null;
+  }
+}
+
+async function startMseSession({ tabId, config, plainFileUrl = '', coveredRanges = [], startSec = 0 }) {
   await stopCaptureInternal(false);
 
   intentionalStop = false;
   mseMode = true;
   mseQueue = [];
   mseGeneration += 1;
+  plainFileEof = false;
+  // Until the first OFFSCREEN_MEDIA_SYNC: the position the user pressed the button at (paused: no drift).
+  msePlayhead = Number.isFinite(startSec) && startSec > 0 ? { sec: startSec, paused: true, rate: 1, at: performance.now() } : null;
   resetMseRun();
   currentTabId = tabId;
   currentConfig = { ...config, studioMode: true };
   connectWebSocket();
+  if (typeof plainFileUrl === 'string' && /^https?:/i.test(plainFileUrl)) {
+    preloadPlainFile(plainFileUrl, mseGeneration, coveredRanges);
+  }
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -726,6 +911,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (mseMode) console.debug('[subdat] mse reset: dropped', mseQueue.length, 'queued segments');
         mseQueue = [];
         mseGeneration += 1;
+        plainFileAbort?.abort();
+        plainFileAbort = null;
+        plainFileEof = false;
         resetMseRun();
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({
