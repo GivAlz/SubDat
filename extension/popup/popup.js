@@ -1635,8 +1635,8 @@ async function handleToggleCapture() {
   }
 
   const probed = currentState.probedTab;
-  const usePlainFileBuffer = !isCurrentContextDrm() && !probed?.mseAvailable && Boolean(probed?.plainFileSrc);
-  const useMseBuffer =
+  let usePlainFileBuffer = !isCurrentContextDrm() && !probed?.mseAvailable && Boolean(probed?.plainFileSrc);
+  let useMseBuffer =
     (!isCurrentContextDrm() && Boolean(probed?.mseAvailable) && (!probed?.isLive || isDelayedLive(probed))) ||
     usePlainFileBuffer;
 
@@ -1653,13 +1653,23 @@ async function handleToggleCapture() {
       throw new Error(i18n.t('popup_err_internal_page'));
     }
 
-    if (useMseBuffer) {
-      if (usePlainFileBuffer && probed?.plainFileSrc) {
-        const audioOrigin = getOriginPattern(probed.plainFileSrc);
-        if (audioOrigin && !(await chrome.permissions.contains({ origins: [audioOrigin] }).catch(() => false))) {
-          await chrome.permissions.request({ origins: [audioOrigin] }).catch(() => false);
-        }
+    if (usePlainFileBuffer) {
+      const audioOrigin = getOriginPattern(probed.plainFileSrc);
+      if (audioOrigin && !(await chrome.permissions.contains({ origins: [audioOrigin] }).catch(() => false))) {
+        await chrome.permissions.request({ origins: [audioOrigin] }).catch(() => false);
       }
+      // Audio file out of reach (CDN origin not granted, no CORS): the offscreen fetch would fail
+      // and the session would sit idle. Fall back to live capture of the tab audio instead.
+      const reachable = await fetch(probed.plainFileSrc, { headers: { Range: 'bytes=0-0' } })
+        .then((r) => r.ok)
+        .catch(() => false);
+      if (!reachable) {
+        usePlainFileBuffer = false;
+        useMseBuffer = false;
+      }
+    }
+
+    if (useMseBuffer) {
 
       let mediaInfo = await probeTabMediaInfo(tab.id);
       if (!mediaInfo) {

@@ -169,3 +169,30 @@ test('(d) partial transcript shows "(x% complete)" and drops percentage once don
     await browser.close();
   }
 });
+
+test('(e) audio file on a CDN origin out of reach -> falls back to live capture instead of a dead buffer session', async () => {
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?cdn`); // audio redirects to an ungranted, CORS-less origin
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer'
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    // Headless Chrome can't tabCapture without an allowlisted id (live-volume.test.mjs does that),
+    // so the live start may error; what matters is that no dead buffer session was started.
+    await new Promise((r) => setTimeout(r, 5000));
+    const session = await worker.evaluate(() => chrome.storage.session.get(['captureMode', 'lastError']));
+    assert.notEqual(session.captureMode, 'mse-preload', `session: ${JSON.stringify(session)}`);
+    assert.doesNotMatch(session.lastError || '', /Could not fetch audio file/, `session: ${JSON.stringify(session)}`);
+  } finally {
+    await browser.close();
+  }
+});
