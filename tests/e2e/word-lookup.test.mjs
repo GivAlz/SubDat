@@ -20,17 +20,19 @@ async function startFakeLlm() {
   const fill = (s, key) => (s.type === 'object'
     ? Object.fromEntries(Object.entries(s.properties || {}).map(([k, v]) => [k, fill(v, k)]))
     : s.type === 'array' ? [] : s.type === 'integer' ? s.minimum ?? 1 : s.type === 'boolean' ? true : `mock ${key}`);
+  const prompts = [];
   const server = http.createServer(async (req, res) => {
     let body = '';
     for await (const c of req) body += c;
     const send = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
     if (req.url === '/api/tags') return send(200, { models: [{ name: 'mock' }] });
     const { messages, format } = JSON.parse(body);
+    prompts.push(messages.at(-1).content);
     if (messages.some((m) => m.content.includes('guasto'))) return send(500, { error: 'model exploded' });
     send(200, { message: { role: 'assistant', content: JSON.stringify(fill(format)) } });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { port: server.address().port, close: () => new Promise((r) => server.close(r)) };
+  return { port: server.address().port, prompts, close: () => new Promise((r) => server.close(r)) };
 }
 const llmSettings = () => ({
   wordAiEnabled: true, wordAiEngine: 'local', wordAiLocalApi: 'ollama', wordAiLocalUrl: `http://127.0.0.1:${llm.port}`, wordAiLocalModel: 'mock'
@@ -255,7 +257,8 @@ test('separable verb across cues: anrufen, Also: rufen, saved as anrufen', { tim
 
 // Saved first (on an earlier card), then "Explain with AI": the store gets the notes and the Words page shows them.
 test('saved word, then Explain with AI: notes stored and shown on the Words page', { timeout: 120000 }, async () => {
-  const { browser, worker, page, popup, dir } = await setup({ wordLookupEnabled: true, ...llmSettings() });
+  const { browser, worker, page, popup, dir } = await setup({ wordLookupEnabled: true, ...llmSettings() },
+    `1\n00:00:00,000 --> 00:01:00,000\n${SENTENCE}\n\n2\n00:01:00,000 --> 00:01:10,000\nNon ricordo.\n`);
   try {
     const { x, y } = await wordRect(page, 'parlavo');
     await page.mouse.click(x, y, { count: 2 });
@@ -270,6 +273,9 @@ test('saved word, then Explain with AI: notes stored and shown on the Words page
     await waitFor(() => inOverlay(page, `(box, root) => Boolean(root.querySelector('.word-card .wc-explain'))`), 'Explain button', 10000);
     await clickInCard(page, '.wc-explain');
     await waitFor(async () => /mock explanation/.test((await cardState(page)).text), 'explanation on the card', 10000);
+    const prompt = llm.prompts.findLast((p) => p.includes('Fill these fields'));
+    assert.match(prompt, /Context after[^\n]*\nNon ricordo\.\n/, 'the next cue is the context');
+    assert.ok(!prompt.includes('Context before'), 'nothing before the first cue');
     const ai = await waitFor(async () => {
       const [w] = (await worker.evaluate(async () => (await chrome.storage.local.get('savedWords')).savedWords)) || [];
       return w?.ai?.status === 'ready' ? w.ai : null;
@@ -282,6 +288,47 @@ test('saved word, then Explain with AI: notes stored and shown on the Words page
       'AI meaning in the list', 5000);
     await (await waitFor(() => words.$('.word-link'), 'word in the list')).click(); // the explanation is shown in the study view
     await waitFor(async () => (await contentText(words)).includes('mock explanation'), 'explanation on the Words page', 5000);
+  } finally {
+    await browser.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The context sent with "Explain with AI" belongs to the clicked line, not to the cue on screen (cue 1 here).
+test('Explain with AI context: a transcript row, and a web page\'s own text', { timeout: 120000 }, async () => {
+  const { browser, worker, page, dir } = await setup({ wordLookupEnabled: true, ...llmSettings() },
+    ['00:00:00,000 --> 00:01:00,000\n' + SENTENCE, '00:01:00,000 --> 00:01:10,000\nNon ricordo.', '00:01:10,000 --> 00:01:20,000\nPeccato davvero.']
+      .map((c, i) => `${i + 1}\n${c}\n`).join('\n'));
+  const toPage = (message) => worker.evaluate(async (m) => {
+    const tab = (await chrome.tabs.query({})).find((t) => t.url.endsWith('/page'));
+    await chrome.tabs.sendMessage(tab.id, m, { frameId: 0 });
+  }, message);
+  const explainPrompt = async (word) => {
+    const seen = llm.prompts.length;
+    await waitFor(() => inOverlay(page, `(box, root, w) => { const c = root.querySelector('.word-card'); return c && c.innerText.includes(w) && Boolean(c.querySelector('.wc-explain')); }`, word), `Explain button for ${word}`, 30000);
+    await clickInCard(page, '.wc-explain');
+    return waitFor(() => llm.prompts.slice(seen).find((p) => p.includes('Fill these fields')), 'explain prompt', 10000);
+  };
+  try {
+    // What the transcript panel sends for a double-clicked row (time: the row's start).
+    await toPage({ type: 'RENDERER_ACTION', action: { type: 'wordLookup', word: 'ricordo', sentence: 'Non ricordo.', time: 60 } });
+    const row = await explainPrompt('ricordo');
+    assert.ok(row.includes(`Context before (for nuance only, do NOT translate):\n${SENTENCE}\n`), row.slice(0, 400));
+    assert.ok(row.includes('Context after (for nuance only, do NOT translate):\nPeccato davvero.\n'), row.slice(0, 400));
+
+    await page.evaluate(() => {
+      const p = document.createElement('p');
+      p.textContent = 'Il gatto dorme.';
+      document.body.append(p);
+      const r = document.createRange();
+      r.setStart(p.firstChild, 3);
+      r.setEnd(p.firstChild, 8);
+      getSelection().removeAllRanges();
+      getSelection().addRange(r);
+    });
+    await toPage({ type: 'PAGE_WORD_LOOKUP' });
+    const web = await explainPrompt('gatto');
+    assert.ok(web.includes('Subtitle line: "Il gatto dorme."') && !web.includes('Context '), web.slice(0, 400));
   } finally {
     await browser.close();
     fs.rmSync(dir, { recursive: true, force: true });

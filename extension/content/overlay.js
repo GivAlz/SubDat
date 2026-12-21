@@ -112,6 +112,7 @@
     findActiveWordIndex,
     pickWord,
     sentenceInCues,
+    contextAround,
     frameLooksOk
   } = globalThis.__subdatOverlayLayout;
   const renderer = globalThis.__subdatCreateRenderer({ onAction: handleRendererAction, mode: 'windowed' });
@@ -2145,6 +2146,7 @@
   let wordCardSeq = 0; // drops lookup and AI replies for a card that was closed or replaced
   let pausedForWordCard = null;
   let wordAiAbort = null;
+  let cardContext = { before: '', after: '' }; // subtitles around the open card's sentence (not in state: rendered)
   let savedWord = null; // { seq, entry, sent }: the WORD_SAVE payload, re-sent once "Explain with AI" answers
 
   // ponytail: Netflix tab titles are just "Netflix", so the name comes from the player DOM, only
@@ -2364,19 +2366,17 @@
     return sentenceInCues(shown.map((s) => cues[indexOf(s)]?.text || s.confirmedText || ''), last >= 0 ? cues[last + 1]?.text : '', sentence, word);
   }
 
-  // Up to 2 subtitle cues before and after the currently shown cues, for AI nuance context.
-  function wordContext(radius = 2) {
+  // The subtitles around the clicked sentence, for "Explain with AI". rowTime: the start of the transcript
+  // row it was clicked in (any line of the video), else null: the cues on screen.
+  function wordContext(sentence, rowTime) {
     const cues = state.cachedCues;
+    if (Number.isFinite(rowTime)) {
+      const row = cues.findIndex((c) => c.startSec === rowTime);
+      return contextAround(cues, row, row, sentence);
+    }
     const shown = computeDisplaySegments();
     const indexOf = (s) => (s?.id == null ? -1 : cues.findIndex((c) => c.id === s.id));
-    const first = indexOf(shown[0]);
-    const last = indexOf(shown.at(-1));
-    if (first < 0 || last < 0) return { before: '', after: '' };
-    const textOf = (list) => list.map((c) => String(c?.text || '').trim()).filter(Boolean).join('\n');
-    return {
-      before: textOf(cues.slice(Math.max(0, first - radius), first)),
-      after: textOf(cues.slice(last + 1, last + 1 + radius))
-    };
+    return contextAround(cues, indexOf(shown[0]), indexOf(shown.at(-1)), sentence);
   }
 
   // "Explain with AI" (on demand: the video is already paused).
@@ -2385,7 +2385,7 @@
     if (!aiOn() || card?.status !== 'ready' || card.ai) return;
     const seq = wordCardSeq;
     const { lang, target, entries } = card.result;
-    const { before, after } = wordContext();
+    const { before, after } = cardContext;
     const experimental = wordAi.isExperimental(lang, target);
     patchWordCard(seq, { ai: { status: 'loading', experimental, note: '' } });
     const ai = await wordAi.explain({ word: card.word, lemma: entries[0]?.lemma || '', sentence: card.sentence, before, after, lang, target, dict: entries[0], signal: wordAiAbort?.signal },
@@ -2485,6 +2485,8 @@
       word, sentence: (page || Number.isFinite(overrideTime)) ? sentence : wordSentence(word, sentence || ''), time, status: 'loading', error: null, result: null, saveState: 'idle',
       canExplain: false, picking: '', saved: null, ai: null, page
     };
+    // A web page's own text has nothing to do with the subtitles that may be running on it.
+    cardContext = page ? { before: '', after: '' } : wordContext(state.wordCard.sentence, overrideTime);
     scheduleRender();
     markSavedWord(seq, { word });
     const result = await requestWordLookup(seq);
