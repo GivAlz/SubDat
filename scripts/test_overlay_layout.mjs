@@ -351,6 +351,28 @@ const checks = {
       ],
       'marks word 1 active'
     );
+
+    // Multi-speaker cue with word-level speaker switches preserves dialogue dashes across word ticks.
+    const multiWords = [
+      { text: 'Hi', start: 5.0, end: 5.3, speakerId: 0, isLive: false },
+      { text: 'there.', start: 5.35, end: 5.7, speakerId: 0, isLive: false },
+      { text: 'Hey!', start: 5.8, end: 6.2, speakerId: 1, isLive: false }
+    ];
+    const multiSeg = {
+      id: 's2',
+      speakerId: 0,
+      confirmedText: 'Hi there. Hey!',
+      liveText: '',
+      words: multiWords,
+      timedWords: null,
+      isFinal: true
+    };
+    const tick1 = L.computeDisplayLines([multiSeg], { ...base, balanced: true, wordHighlightTime: 5.1 }, 1, measure);
+    const tick2 = L.computeDisplayLines([multiSeg], { ...base, balanced: true, wordHighlightTime: 5.9 }, 1, measure);
+    assert.equal(tick1.showDialogueDashes, true);
+    assert.equal(tick2.showDialogueDashes, true);
+    assert.equal(tick1.visibleLines[0].activeConfirmedTokens[0].isActive, true);
+    assert.equal(tick2.visibleLines[1].activeConfirmedTokens[0].isActive, true);
   },
 };
 

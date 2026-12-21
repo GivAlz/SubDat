@@ -952,11 +952,15 @@
 
   function cueHasTimedWords(cue) {
     if (!cue || (typeof cue.id === 'string' && cue.id.startsWith('srt-'))) return false;
-    return (
-      Array.isArray(cue.words) &&
-      cue.words.length > 0 &&
-      cue.words.every((w) => typeof w?.start === 'number' && Number.isFinite(w.start))
-    );
+    if (
+      !Array.isArray(cue.words) ||
+      cue.words.length === 0 ||
+      !cue.words.every((w) => typeof w?.start === 'number' && Number.isFinite(w.start))
+    ) {
+      return false;
+    }
+    const textTokens = tokenizeText(cleanText(cue.text || ''));
+    return textTokens.length === 0 || cue.words.length === textTokens.length;
   }
 
   function setCachedCues(cues) {
@@ -1167,7 +1171,7 @@
         ? findActiveTranscriptIndex(state.cachedCues, t)
         : -1;
       let activeWordKey = '';
-      if (state.settings.wordHighlightEnabled && Number.isFinite(t)) {
+      if (state.settings.wordHighlightEnabled && state.hasCachedTimedWords && Number.isFinite(t)) {
         if (state.transcriptMode) {
           const cue = activeTranscriptIdx >= 0 ? state.cachedCues[activeTranscriptIdx] : null;
           activeWordKey = `#wh:${cue ? findActiveWordIndex(cue.words, t) : -1}`;
@@ -1227,7 +1231,7 @@
       ? findActiveTranscriptIndex(state.cachedCues, t)
       : -1;
     let activeWordKey = '';
-    if (state.settings.wordHighlightEnabled && Number.isFinite(t)) {
+    if (state.settings.wordHighlightEnabled && state.hasCachedTimedWords && Number.isFinite(t)) {
       if (state.transcriptMode) {
         const cue = activeTranscriptIdx >= 0 ? state.cachedCues[activeTranscriptIdx] : null;
         activeWordKey = `#wh:${cue ? findActiveWordIndex(cue.words, t) : -1}`;
