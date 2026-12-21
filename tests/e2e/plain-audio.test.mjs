@@ -448,6 +448,48 @@ test('(i) podcast transcript mode: button appears once done, scrolls cues, doubl
       })) === 0,
       'row 0 to become active'
     );
+
+    // Optional word-level highlight: off by default, toggles on in both transcript mode and subtitle mode.
+    const whInitial = await withOverlayShadow(page, (sr) => {
+      const btn = sr.querySelector('button[data-action="wordHighlight"]');
+      return {
+        shown: Boolean(btn && !btn.hidden),
+        pressed: btn?.getAttribute('aria-pressed'),
+        activeWord: sr.querySelector('.transcript-panel .word-active')?.textContent || null
+      };
+    });
+    assert.equal(whInitial.shown, true, 'Word highlight button should appear when timed words exist');
+    assert.equal(whInitial.pressed, 'false', 'Word highlight must be off by default');
+    assert.equal(whInitial.activeWord, null, 'no word highlighted when off');
+
+    // Toggle Word highlight ON in transcript mode.
+    await withOverlayShadow(page, (sr) => {
+      sr.querySelector('button[data-action="wordHighlight"]').click();
+    });
+    const transcriptWord = await waitFor(
+      () => withOverlayShadow(page, (sr) => sr.querySelector('.transcript-panel .word-active')?.textContent || null),
+      'active word highlight in transcript mode'
+    );
+    assert.ok(transcriptWord && transcriptWord.length > 0, `expected highlighted word in transcript, got ${transcriptWord}`);
+
+    // Exit transcript mode back to normal subtitle box -> word highlight works there too.
+    await withOverlayShadow(page, (sr) => {
+      sr.querySelector('button[data-action="transcript"]').click();
+    });
+    const captionWord = await waitFor(
+      () => withOverlayShadow(page, (sr) => sr.querySelector('.caption-box .word-active')?.textContent || null),
+      'active word highlight in subtitle box'
+    );
+    assert.ok(captionWord && captionWord.length > 0, `expected highlighted word in caption box, got ${captionWord}`);
+
+    // Toggle Word highlight OFF -> clears .word-active.
+    await withOverlayShadow(page, (sr) => {
+      sr.querySelector('button[data-action="wordHighlight"]').click();
+    });
+    await waitFor(
+      async () => (await withOverlayShadow(page, (sr) => sr.querySelector('.word-active') === null)),
+      'word highlight to clear when toggled off'
+    );
   } finally {
     await browser.close();
   }

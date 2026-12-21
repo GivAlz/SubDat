@@ -82,6 +82,7 @@ const DEFAULT_SETTINGS = {
   fullscreenFontSize: null,
   fullscreenCaptionWidth: null,
   wordLookupEnabled: true,
+  wordHighlightEnabled: false,
   pageDblclickLookup: false, // Option/Alt + double-click on any web page (popup asks for access to all websites)
   wordAiEnabled: true, // meaning pick, "Explain with AI", popup "Add AI notes"
   wordAiEngine: 'builtin', // 'builtin' (Chrome's Prompt API) | 'local' | 'gemini' (llm.js; the Gemini key is storage geminiKey)

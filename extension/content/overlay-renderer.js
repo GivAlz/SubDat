@@ -210,8 +210,36 @@
     return '';
   }
 
-  function buildSpeakerRuns(segments) {
+  function findActiveWordIndex(words, t) {
+    if (!Number.isFinite(t) || !Array.isArray(words) || words.length === 0) return -1;
+    const tol = 0.04;
+    let firstStart = Infinity;
+    let lastEnd = -Infinity;
+    let containing = -1;
+    let latestStarted = -1;
+    for (let i = 0; i < words.length; i += 1) {
+      const w = words[i];
+      if (!w || !Number.isFinite(w.start)) continue;
+      if (w.start < firstStart) firstStart = w.start;
+      const wEnd = Number.isFinite(w.end) && w.end >= w.start ? w.end : w.start;
+      if (wEnd > lastEnd) lastEnd = wEnd;
+      if (w.start <= t + tol) {
+        latestStarted = i;
+        if (Number.isFinite(w.end) && t <= w.end + tol) {
+          containing = i;
+        }
+      }
+    }
+    if (containing >= 0) return containing;
+    if (latestStarted >= 0 && t >= firstStart - tol && t <= lastEnd + 0.35) {
+      return latestStarted;
+    }
+    return -1;
+  }
+
+  function buildSpeakerRuns(segments, activeTime = null) {
     const runs = [];
+    const highlightOn = Number.isFinite(activeTime);
 
     function appendToken(speakerId, token) {
       const lastRun = runs[runs.length - 1];
@@ -224,18 +252,32 @@
 
     for (const seg of segments) {
       if (seg.words && seg.words.length > 0) {
-        for (const w of seg.words) {
-          appendToken(w.speakerId, { text: w.text, isLive: seg.isFinal ? false : w.isLive });
+        const activeIdx = highlightOn && seg.isFinal ? findActiveWordIndex(seg.words, activeTime) : -1;
+        for (let i = 0; i < seg.words.length; i += 1) {
+          const w = seg.words[i];
+          appendToken(w.speakerId, {
+            text: w.text,
+            isLive: seg.isFinal ? false : w.isLive,
+            isActive: i === activeIdx
+          });
         }
       } else {
         const confirmedTokens = tokenizeText(seg.confirmedText);
-        for (const text of confirmedTokens) {
-          appendToken(seg.speakerId, { text, isLive: false });
+        const timed = highlightOn && seg.isFinal && Array.isArray(seg.timedWords) && seg.timedWords.length === confirmedTokens.length
+          ? seg.timedWords
+          : null;
+        const activeIdx = timed ? findActiveWordIndex(timed, activeTime) : -1;
+        for (let i = 0; i < confirmedTokens.length; i += 1) {
+          appendToken(seg.speakerId, {
+            text: confirmedTokens[i],
+            isLive: false,
+            isActive: i === activeIdx
+          });
         }
         if (!seg.isFinal) {
           const liveTokens = tokenizeText(seg.liveText);
           for (const text of liveTokens) {
-            appendToken(seg.speakerId, { text, isLive: true });
+            appendToken(seg.speakerId, { text, isLive: true, isActive: false });
           }
         }
       }
@@ -254,7 +296,8 @@
         for (let i = 0; i < tok.text.length; i += limit) {
           out.push({
             text: tok.text.slice(i, i + limit),
-            isLive: tok.isLive
+            isLive: tok.isLive,
+            isActive: Boolean(tok.isActive)
           });
         }
       }
@@ -265,14 +308,16 @@
   function tokensToLineObject(tokensSlice, speakerId, runIndex, isRunStart) {
     const confirmedTokens = [];
     const liveTokens = [];
+    let hasActive = false;
     for (const tok of tokensSlice) {
       if (tok.isLive) {
         liveTokens.push(tok.text);
       } else {
-        confirmedTokens.push(tok.text);
+        confirmedTokens.push(tok);
+        if (tok.isActive) hasActive = true;
       }
     }
-    const confirmedPart = confirmedTokens.join(' ');
+    const confirmedPart = confirmedTokens.map((t) => t.text).join(' ');
     const livePart = liveTokens.join(' ');
     const fullText =
       confirmedPart && livePart
@@ -284,6 +329,9 @@
       runIndex,
       isRunStart,
       confirmedPart,
+      activeConfirmedTokens: hasActive
+        ? confirmedTokens.map((t) => ({ text: t.text, isActive: Boolean(t.isActive) }))
+        : null,
       livePart,
       charCount: fullText.length,
       showDash: false
@@ -504,9 +552,10 @@
     // Balanced (cached cues): every segment starts on a fresh line, so a cue page never
     // shares a line with the cue before it.
     const balanced = Boolean(settings.balanced);
+    const activeTime = Number.isFinite(settings.wordHighlightTime) ? settings.wordHighlightTime : null;
     const runs = balanced
-      ? segments.flatMap((seg) => buildSpeakerRuns([seg]))
-      : buildSpeakerRuns(segments);
+      ? segments.flatMap((seg) => buildSpeakerRuns([seg], activeTime))
+      : buildSpeakerRuns(segments, activeTime);
     if (runs.length === 0) {
       return { visibleLines: [], showDialogueDashes: false };
     }
@@ -675,6 +724,7 @@
     cuePageAt,
     formatTranscriptTime,
     findActiveTranscriptIndex,
+    findActiveWordIndex,
     BOX_HIDE_DELAY_MS,
     createBoxHold
   };
@@ -691,9 +741,15 @@
     let transcriptListEl = null;
     let transcriptFollowEl = null;
     let transcriptBtnEl = null;
+    let wordHighlightBtnEl = null;
     let transcriptRenderKey = '';
     let transcriptRowEls = [];
+    let transcriptRowTexts = [];
     let transcriptActiveIdx = -1;
+    let transcriptActiveWordKey = '';
+    let transcriptHighlightedRow = -1;
+    let transcriptWordSpans = [];
+    let transcriptActiveWordSpanIdx = -1;
     let transcriptUserScrolled = false;
     let transcriptProgrammaticUntil = 0;
     let liveRegionEl = null;
@@ -706,6 +762,8 @@
     let model = { visible: false }; // last model rendered (a hidden one keeps the last settings)
     let position = null; // { x, y } once user drags; renderer-local, not persisted
     let lastRenderedSpeakerId = null;
+    let prevCueSpeakerId = null;
+    let lastCueKey = '';
     let speakerEpoch = 0;
     const boxHold = createBoxHold((holding) => {
       if (linesEl) linesEl.classList.toggle('is-holding', holding);
@@ -810,7 +868,10 @@
 
             .toolbar {
               display: flex;
+              flex-wrap: wrap;
               align-items: center;
+              justify-content: center;
+              max-inline-size: 100%;
               gap: 6px;
               padding-block: 4px;
               padding-inline: 10px;
@@ -1159,6 +1220,13 @@
               opacity: 1;
             }
 
+            .word-active {
+              background: rgba(45, 212, 191, 0.28);
+              box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.28);
+              border-radius: 2px;
+              color: #ccfbf1;
+            }
+
             .part-live {
               opacity: 0.78;
             }
@@ -1337,6 +1405,7 @@
             <span class="status-text">SubDat</span>
             <span class="latency"></span>
             <button type="button" class="tool-btn tool-btn-text" data-action="transcript" data-i18n="overlay_transcript_mode" data-i18n-aria-label="overlay_transcript_mode" aria-pressed="false" hidden>Transcript mode</button>
+            <button type="button" class="tool-btn tool-btn-text" data-action="wordHighlight" data-i18n="overlay_word_highlight" data-i18n-aria-label="overlay_word_highlight" aria-pressed="false" hidden>Word highlight</button>
             <button type="button" class="tool-btn" data-action="smaller" data-i18n-aria-label="overlay_font_smaller">A-</button>
             <button type="button" class="tool-btn" data-action="larger" data-i18n-aria-label="overlay_font_larger">A+</button>
             <button type="button" class="tool-btn" data-action="stop" data-i18n-aria-label="overlay_stop">&times;</button>
@@ -1370,9 +1439,15 @@
       transcriptListEl = shadowRoot.querySelector('.transcript-list');
       transcriptFollowEl = shadowRoot.querySelector('.transcript-follow');
       transcriptBtnEl = shadowRoot.querySelector('button[data-action="transcript"]');
+      wordHighlightBtnEl = shadowRoot.querySelector('button[data-action="wordHighlight"]');
       transcriptRenderKey = '';
       transcriptRowEls = [];
+      transcriptRowTexts = [];
       transcriptActiveIdx = -1;
+      transcriptActiveWordKey = '';
+      transcriptHighlightedRow = -1;
+      transcriptWordSpans = [];
+      transcriptActiveWordSpanIdx = -1;
       transcriptUserScrolled = false;
       liveRegionEl = shadowRoot.querySelector('.sr-only');
       statusBadgeEl = shadowRoot.querySelector('.status-text');
@@ -1463,6 +1538,8 @@
         const action = btn.dataset.action;
         if (action === 'transcript') {
           onAction({ type: 'toggleTranscript' });
+        } else if (action === 'wordHighlight') {
+          onAction({ type: 'toggleWordHighlight' });
         } else if (action === 'smaller') {
           onAction({ type: 'setFontSize', value: clampFontSize((model.settings.fontSize || 22) - 2) });
         } else if (action === 'larger') {
@@ -1722,7 +1799,78 @@
       });
     }
 
-    function renderTranscript(cues, activeIndex, version, instant = false) {
+    function clearTranscriptWordHighlight() {
+      if (transcriptHighlightedRow >= 0 && transcriptRowEls[transcriptHighlightedRow]) {
+        const prevTextEl = transcriptRowEls[transcriptHighlightedRow].querySelector('.transcript-text');
+        if (prevTextEl) prevTextEl.textContent = transcriptRowTexts[transcriptHighlightedRow] || '';
+      }
+      transcriptHighlightedRow = -1;
+      transcriptWordSpans = [];
+      transcriptActiveWordSpanIdx = -1;
+      transcriptActiveWordKey = '';
+    }
+
+    function renderTranscriptWordHighlight(cues, activeIdx, wordHighlightTime) {
+      const highlightOn = Number.isFinite(wordHighlightTime) && activeIdx >= 0 && activeIdx < cues.length;
+      let activeWordIdx = -1;
+      let tokens = null;
+      if (highlightOn) {
+        const cue = cues[activeIdx];
+        const isSrt = typeof cue?.id === 'string' && cue.id.startsWith('srt-');
+        const rawText = transcriptRowTexts[activeIdx] || '';
+        const toks = tokenizeText(rawText);
+        if (!isSrt && Array.isArray(cue?.words) && cue.words.length === toks.length && cue.words.every((w) => typeof w?.start === 'number' && Number.isFinite(w.start))) {
+          activeWordIdx = findActiveWordIndex(cue.words, wordHighlightTime);
+          if (activeWordIdx >= 0) tokens = toks;
+        }
+      }
+
+      const nextKey = `${activeIdx}:${activeWordIdx}`;
+      if (nextKey === transcriptActiveWordKey && (activeWordIdx < 0 ? transcriptHighlightedRow < 0 : transcriptHighlightedRow === activeIdx)) {
+        return;
+      }
+
+      if (transcriptHighlightedRow >= 0 && transcriptHighlightedRow !== activeIdx) {
+        clearTranscriptWordHighlight();
+      }
+
+      if (!tokens || activeWordIdx < 0 || !transcriptRowEls[activeIdx]) {
+        if (transcriptHighlightedRow >= 0) clearTranscriptWordHighlight();
+        transcriptActiveWordKey = nextKey;
+        return;
+      }
+
+      // Wrap the row's words into spans once per active row, then toggle only classList on word ticks.
+      if (transcriptHighlightedRow !== activeIdx) {
+        const textEl = transcriptRowEls[activeIdx].querySelector('.transcript-text');
+        if (!textEl) return;
+        const frag = document.createDocumentFragment();
+        const spans = [];
+        for (let i = 0; i < tokens.length; i += 1) {
+          if (i > 0) frag.appendChild(document.createTextNode(' '));
+          const span = document.createElement('span');
+          span.textContent = tokens[i];
+          frag.appendChild(span);
+          spans.push(span);
+        }
+        textEl.textContent = '';
+        textEl.appendChild(frag);
+        transcriptHighlightedRow = activeIdx;
+        transcriptWordSpans = spans;
+        transcriptActiveWordSpanIdx = -1;
+      }
+
+      if (transcriptActiveWordSpanIdx >= 0 && transcriptWordSpans[transcriptActiveWordSpanIdx]) {
+        transcriptWordSpans[transcriptActiveWordSpanIdx].classList.remove('word-active');
+      }
+      if (transcriptWordSpans[activeWordIdx]) {
+        transcriptWordSpans[activeWordIdx].classList.add('word-active');
+      }
+      transcriptActiveWordSpanIdx = activeWordIdx;
+      transcriptActiveWordKey = nextKey;
+    }
+
+    function renderTranscript(cues, activeIndex, version, instant = false, wordHighlightTime = null) {
       const list = Array.isArray(cues) ? cues : [];
       const speakers = [...new Set(list.map((c) => (Number.isInteger(c?.speakerId) ? c.speakerId : 0)))];
       const multiSpeaker = speakers.length > 1;
@@ -1732,7 +1880,12 @@
         transcriptRenderKey = key;
         transcriptListEl.textContent = '';
         transcriptRowEls = [];
+        transcriptRowTexts = [];
         transcriptActiveIdx = -1;
+        transcriptActiveWordKey = '';
+        transcriptHighlightedRow = -1;
+        transcriptWordSpans = [];
+        transcriptActiveWordSpanIdx = -1;
         const seekTip = i18n.t('overlay_transcript_seek_tip');
         const frag = document.createDocumentFragment();
         let prevSpeaker = null;
@@ -1757,11 +1910,12 @@
           }
           prevSpeaker = spk;
 
+          const cleanedText = cleanText(cue.text || '');
           const textEl = document.createElement('div');
           textEl.className = 'transcript-text';
           textEl.setAttribute('dir', 'auto');
           if (multiSpeaker) textEl.style.color = speakerColor(spk);
-          textEl.textContent = cleanText(cue.text || '');
+          textEl.textContent = cleanedText;
           bodyEl.appendChild(textEl);
 
           const formattedTime = formatTranscriptTime(cue.startSec);
@@ -1777,6 +1931,7 @@
           row.appendChild(timeBtn);
           frag.appendChild(row);
           transcriptRowEls.push(row);
+          transcriptRowTexts.push(cleanedText);
         }
         transcriptListEl.appendChild(frag);
       }
@@ -1802,6 +1957,8 @@
           transcriptListEl.scrollTop = 0;
         }
       }
+
+      renderTranscriptWordHighlight(list, transcriptActiveIdx, wordHighlightTime);
     }
 
     function captionTextAt(x, y) {
@@ -1991,6 +2148,8 @@
       if (next.speakerEpoch !== undefined && next.speakerEpoch !== speakerEpoch) {
         speakerEpoch = next.speakerEpoch;
         lastRenderedSpeakerId = null;
+        prevCueSpeakerId = null;
+        lastCueKey = '';
       }
 
       if (!model.visible) {
@@ -2020,6 +2179,10 @@
       if (transcriptBtnEl) {
         transcriptBtnEl.hidden = !model.transcriptAvailable || Boolean(model.cardOnly);
         transcriptBtnEl.setAttribute('aria-pressed', inTranscript ? 'true' : 'false');
+      }
+      if (wordHighlightBtnEl) {
+        wordHighlightBtnEl.hidden = !model.wordHighlightAvailable || Boolean(model.cardOnly);
+        wordHighlightBtnEl.setAttribute('aria-pressed', model.wordHighlight ? 'true' : 'false');
       }
       if (transcriptPanelEl) {
         transcriptPanelEl.hidden = !inTranscript;
@@ -2053,6 +2216,10 @@
 
       flushAnnouncements(model.announcements);
 
+      if (!model.wordHighlight && transcriptHighlightedRow >= 0) {
+        clearTranscriptWordHighlight();
+      }
+
       if (inTranscript) {
         boxHold.clear();
         containerEl.classList.toggle('show-toolbar', true);
@@ -2060,11 +2227,29 @@
           transcriptUserScrolled = false;
           if (transcriptFollowEl) transcriptFollowEl.hidden = true;
         }
-        renderTranscript(model.transcriptCues, model.transcriptActiveIndex ?? -1, model.transcriptVersion, !wasInTranscript);
+        renderTranscript(
+          model.transcriptCues,
+          model.transcriptActiveIndex ?? -1,
+          model.transcriptVersion,
+          !wasInTranscript,
+          model.wordHighlight ? model.wordHighlightTime : null
+        );
         return;
       }
 
-      const { visibleLines } = computeDisplayLines(model.segments, settings, lastRenderedSpeakerId);
+      // Keep speaker-switch dash stable across word-highlight re-renders of the same cue.
+      const cueKey = (model.segments || [])
+        .map((s) => `${s.id}:${s.speakerId}:${s.confirmedText}:${s.liveText}`)
+        .join('|');
+      if (cueKey !== lastCueKey) {
+        prevCueSpeakerId = lastRenderedSpeakerId;
+        lastCueKey = cueKey;
+      }
+
+      const layoutSettings = model.wordHighlight
+        ? { ...settings, wordHighlightTime: model.wordHighlightTime }
+        : settings;
+      const { visibleLines } = computeDisplayLines(model.segments, layoutSettings, prevCueSpeakerId);
       const hasSubtitles = visibleLines.length > 0;
       const showInitialWaitingState = !hasSubtitles && model.idleText != null;
 
@@ -2116,7 +2301,22 @@
         if (line.confirmedPart) {
           const confirmedSpan = document.createElement('span');
           confirmedSpan.className = 'part-confirmed';
-          confirmedSpan.textContent = line.confirmedPart;
+          if (line.activeConfirmedTokens) {
+            for (let ti = 0; ti < line.activeConfirmedTokens.length; ti += 1) {
+              if (ti > 0) confirmedSpan.appendChild(document.createTextNode(' '));
+              const tok = line.activeConfirmedTokens[ti];
+              if (tok.isActive) {
+                const wSpan = document.createElement('span');
+                wSpan.className = 'word-active';
+                wSpan.textContent = tok.text;
+                confirmedSpan.appendChild(wSpan);
+              } else {
+                confirmedSpan.appendChild(document.createTextNode(tok.text));
+              }
+            }
+          } else {
+            confirmedSpan.textContent = line.confirmedPart;
+          }
           lineDiv.appendChild(confirmedSpan);
         }
 
@@ -2153,10 +2353,17 @@
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('click', onOutsideClick, true);
       if (hostEl) hostEl.remove();
-      hostEl = shadowRoot = containerEl = linesEl = transcriptPanelEl = transcriptListEl = transcriptFollowEl = transcriptBtnEl = liveRegionEl = statusBadgeEl = latencyEl = cardEl = null;
+      hostEl = shadowRoot = containerEl = linesEl = transcriptPanelEl = transcriptListEl = transcriptFollowEl = transcriptBtnEl = wordHighlightBtnEl = liveRegionEl = statusBadgeEl = latencyEl = cardEl = null;
       transcriptRowEls = [];
+      transcriptRowTexts = [];
       transcriptRenderKey = '';
       transcriptActiveIdx = -1;
+      transcriptActiveWordKey = '';
+      transcriptHighlightedRow = -1;
+      transcriptWordSpans = [];
+      transcriptActiveWordSpanIdx = -1;
+      prevCueSpeakerId = null;
+      lastCueKey = '';
     }
 
     return { render, destroy };

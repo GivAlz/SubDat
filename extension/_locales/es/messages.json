@@ -1023,6 +1023,10 @@
     "message": "Doble clic para ir aquí (o Alt+clic en el texto)",
     "description": "Tooltip on a timestamp in transcript mode explaining how to seek playback"
   },
+  "overlay_word_highlight": {
+    "message": "Resaltar palabra",
+    "description": "Toggle button on the subtitle toolbar to highlight the currently spoken word"
+  },
   "overlay_drag_resize": {
     "message": "Arrastra para cambiar el tamaño de los subtítulos (doble clic para restablecer)",
     "description": "Tooltip of the side and corner handles of the subtitle box"
