@@ -652,6 +652,19 @@
     return pickWord(text, at + Math.max(0, sentence.indexOf(word)))?.sentence || sentence;
   }
 
+  // The text around a clicked sentence, for the AI prompt: up to `radius` cues before cues[first] and after
+  // cues[last] (the cues it was picked from), plus what those cues say besides the sentence itself.
+  function contextAround(cues, first, last, sentence, radius = 2) {
+    if (first < 0 || last < first) return { before: '', after: '' };
+    const join = (from, to) => cues.slice(Math.max(0, from), to).map((c) => cleanText(c?.text || '')).filter(Boolean).join(' ');
+    const before = join(first - radius, first);
+    const text = [before, join(first, last + 1 + radius)].filter(Boolean).join(' ');
+    const line = cleanText(sentence);
+    const at = line ? text.indexOf(line, before.length) : -1;
+    if (at < 0) return { before, after: join(last + 1, last + 1 + radius) };
+    return { before: text.slice(0, at).trim(), after: text.slice(at + line.length).trim() };
+  }
+
   // A video frame worth offering as a title's image (rgba: a small getImageData of it): not black (also
   // what a DRM-protected video draws), not blown out, not one flat colour. Thresholds: luma 0-255.
   const FRAME_MIN_MEAN = 20;
@@ -699,6 +712,7 @@
     frameLooksOk,
     pickWord,
     sentenceInCues,
+    contextAround,
     clampMaxLines,
     clampMaxCharsPerLine,
     clampFontSize,

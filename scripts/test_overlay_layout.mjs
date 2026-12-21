@@ -239,6 +239,17 @@ const checks = {
     assert.equal(L.sentenceInCues(['Erst das.', 'Ich rufe dich'], 'morgen an.', 'Ich rufe dich', 'rufe'), 'Ich rufe dich morgen an.');
     assert.equal(L.sentenceInCues(['Other text.'], '', 'Not there', 'there'), 'Not there', 'not found: as picked');
   },
+  'AI context: the text around the sentence, never the sentence itself'() {
+    const cues = ['Uno.', 'Due.', 'Tre.', 'Ich rufe dich', 'morgen an. Gut.', 'Sei.', 'Sette.'].map((text) => ({ text }));
+    const ctx = (...a) => ({ ...L.contextAround(cues, ...a) }); // spread: L's objects come from another realm
+    assert.deepEqual(ctx(2, 2, 'Tre.'), { before: 'Uno. Due.', after: 'Ich rufe dich morgen an. Gut.' });
+    assert.deepEqual(ctx(3, 3, 'Ich rufe dich morgen an.'), { before: 'Due. Tre.', after: 'Gut. Sei.' }, 'sentence runs into the next cue');
+    assert.deepEqual(ctx(4, 4, 'Gut.'), { before: 'Tre. Ich rufe dich morgen an.', after: 'Sei. Sette.' }, 'rest of the same cue kept');
+    assert.deepEqual(ctx(0, 0, 'Uno.'), { before: '', after: 'Due. Tre.' }, 'first cue');
+    assert.deepEqual(ctx(2, 2, 'Not there'), { before: 'Uno. Due.', after: 'Ich rufe dich morgen an. Gut.' }, 'not found: whole cues');
+    assert.deepEqual(ctx(-1, -1, 'Uno.'), { before: '', after: '' }, 'live, no cues');
+    assert.deepEqual({ ...L.contextAround([{ text: 'No.' }, { text: 'No.' }, { text: 'Sì.' }], 1, 1, 'No.') }, { before: 'No.', after: 'Sì.' }, 'repeated line');
+  },
   'title image: black, flat and blown-out frames are rejected, a real one passes'() {
     const frame = (px) => { const d = new Uint8ClampedArray(32 * 18 * 4); for (let i = 0; i < 32 * 18; i++) d.set([...px(i), 255], i * 4); return d; };
     assert.equal(L.frameLooksOk(frame(() => [0, 0, 0])), false, 'black (also DRM)');
