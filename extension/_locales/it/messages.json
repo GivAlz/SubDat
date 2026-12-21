@@ -1011,6 +1011,18 @@
     "message": "Ferma i sottotitoli in diretta",
     "description": "Screen-reader label of the '×' button on the subtitle toolbar"
   },
+  "overlay_transcript_mode": {
+    "message": "Modalità trascrizione",
+    "description": "Toggle button on the subtitle toolbar for podcasts once fully transcribed"
+  },
+  "overlay_transcript_follow": {
+    "message": "Segui",
+    "description": "Button in transcript mode to scroll back to the currently spoken line"
+  },
+  "overlay_transcript_seek_tip": {
+    "message": "Doppio clic per saltare qui (o Alt+clic sul testo)",
+    "description": "Tooltip on a timestamp in transcript mode explaining how to seek playback"
+  },
   "overlay_drag_resize": {
     "message": "Trascina per ridimensionare i sottotitoli (doppio clic per reimpostare)",
     "description": "Tooltip of the side and corner handles of the subtitle box"

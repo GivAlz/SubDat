@@ -622,6 +622,30 @@
     return n > 0 && mean > FRAME_MIN_MEAN && mean < FRAME_MAX_MEAN && sd > FRAME_MIN_SD;
   }
 
+  function formatTranscriptTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0:00';
+    const total = Math.floor(sec);
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const ss = String(secs).padStart(2, '0');
+    if (hrs > 0) return `${hrs}:${String(mins).padStart(2, '0')}:${ss}`;
+    return `${mins}:${ss}`;
+  }
+
+  function findActiveTranscriptIndex(cues, t) {
+    if (!Number.isFinite(t) || !Array.isArray(cues) || cues.length === 0) return -1;
+    const tol = 0.05;
+    let active = -1;
+    for (let i = 0; i < cues.length; i += 1) {
+      const cue = cues[i];
+      if (!cue || !Number.isFinite(cue.startSec)) continue;
+      if (cue.startSec > t + tol) break;
+      active = i;
+    }
+    return active;
+  }
+
   globalThis.__subdatOverlayLayout = {
     frameLooksOk,
     pickWord,
@@ -649,6 +673,8 @@
     layoutCaptionLines,
     computeDisplayLines,
     cuePageAt,
+    formatTranscriptTime,
+    findActiveTranscriptIndex,
     BOX_HIDE_DELAY_MS,
     createBoxHold
   };
@@ -661,6 +687,15 @@
     let shadowRoot = null;
     let containerEl = null;
     let linesEl = null;
+    let transcriptPanelEl = null;
+    let transcriptListEl = null;
+    let transcriptFollowEl = null;
+    let transcriptBtnEl = null;
+    let transcriptRenderKey = '';
+    let transcriptRowEls = [];
+    let transcriptActiveIdx = -1;
+    let transcriptUserScrolled = false;
+    let transcriptProgrammaticUntil = 0;
     let liveRegionEl = null;
     let statusBadgeEl = null;
     let latencyEl = null;
@@ -743,8 +778,25 @@
 
             .overlay.is-card-only .toolbar,
             .overlay.is-card-only .caption-box,
+            .overlay.is-card-only .transcript-panel,
             .overlay.is-card-only .resize-handle {
               display: none;
+            }
+
+            .overlay.is-transcript .caption-box {
+              display: none;
+            }
+
+            .overlay.is-transcript .resize-handle[data-edge="top"],
+            .overlay.is-transcript .resize-handle[data-edge="bottom"],
+            .overlay.is-transcript .resize-handle.corner {
+              display: none;
+            }
+
+            .overlay.is-transcript .word-card {
+              inset-block-start: 8px;
+              inset-block-end: auto;
+              max-block-size: calc(100% - 16px);
             }
 
             .overlay.is-card-only .word-card {
@@ -839,6 +891,153 @@
               outline-offset: 2px;
             }
 
+            .tool-btn[hidden] {
+              display: none;
+            }
+
+            .tool-btn-text {
+              padding-inline: 8px;
+              white-space: nowrap;
+            }
+
+            .tool-btn[aria-pressed="true"] {
+              background: rgba(45, 212, 191, 0.28);
+              color: #5eead4;
+            }
+
+            .transcript-panel {
+              position: relative;
+              inline-size: var(--subdat-caption-width);
+              max-inline-size: 100%;
+              block-size: min(46vh, 420px);
+              min-block-size: 180px;
+              box-sizing: border-box;
+              border-radius: 12px;
+              background: rgba(8, 12, 20, max(0.78, var(--subdat-bg-alpha)));
+              box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+              border: 1px solid rgba(255, 255, 255, 0.12);
+              color: #f8fafc;
+              display: flex;
+              flex-direction: column;
+              overflow: hidden;
+            }
+
+            .transcript-panel[hidden] {
+              display: none;
+            }
+
+            .transcript-list {
+              flex: 1 1 auto;
+              overflow-y: auto;
+              overscroll-behavior: contain;
+              padding-block: 10px;
+              padding-inline: 14px;
+              display: flex;
+              flex-direction: column;
+              gap: 4px;
+              font-size: calc(var(--subdat-font-size) * 0.78);
+              line-height: 1.48;
+              font-weight: 450;
+              text-align: start;
+              user-select: text;
+              scrollbar-width: thin;
+              scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+            }
+
+            .transcript-row {
+              display: flex;
+              align-items: baseline;
+              justify-content: space-between;
+              gap: 14px;
+              padding-block: 6px;
+              padding-inline: 10px;
+              border-radius: 8px;
+              border-inline-start: 2px solid transparent;
+              transition: background 140ms ease, border-color 140ms ease;
+            }
+
+            .transcript-row:hover {
+              background: rgba(255, 255, 255, 0.05);
+            }
+
+            .transcript-row.is-active {
+              background: rgba(45, 212, 191, 0.16);
+              border-inline-start-color: #2dd4bf;
+            }
+
+            .transcript-body {
+              flex: 1 1 auto;
+              min-inline-size: 0;
+              display: flex;
+              flex-direction: column;
+              gap: 2px;
+            }
+
+            .transcript-text {
+              overflow-wrap: break-word;
+            }
+
+            .transcript-speaker {
+              font-size: 0.78em;
+              font-weight: 700;
+              opacity: 0.85;
+              user-select: none;
+            }
+
+            .transcript-time {
+              appearance: none;
+              border: 0;
+              background: transparent;
+              padding: 2px 6px;
+              border-radius: 6px;
+              flex-shrink: 0;
+              font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+              font-size: 0.78em;
+              font-variant-numeric: tabular-nums;
+              color: #94a3b8;
+              cursor: pointer;
+              user-select: none;
+            }
+
+            .transcript-time:hover {
+              background: rgba(255, 255, 255, 0.14);
+              color: #e2e8f0;
+            }
+
+            .transcript-time:focus-visible,
+            .transcript-follow:focus-visible {
+              outline: 2px solid #5eead4;
+              outline-offset: 2px;
+            }
+
+            .transcript-row.is-active .transcript-time {
+              color: #5eead4;
+            }
+
+            .transcript-follow {
+              position: absolute;
+              inset-block-end: 10px;
+              inset-inline-end: 16px;
+              appearance: none;
+              border: 1px solid rgba(94, 234, 212, 0.35);
+              background: rgba(15, 23, 42, 0.92);
+              color: #5eead4;
+              border-radius: 999px;
+              padding: 4px 12px;
+              font-size: 12px;
+              font-weight: 600;
+              cursor: pointer;
+              box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+            }
+
+            .transcript-follow:hover {
+              background: rgba(45, 212, 191, 0.22);
+            }
+
+            .transcript-follow[hidden] {
+              display: none;
+            }
+
             .caption-wrap {
               position: relative;
               max-inline-size: 100%;
@@ -897,7 +1096,7 @@
               padding-block: 10px;
               padding-inline: 18px;
               border-radius: 12px;
-              background: rgba(8, 12, 20, var(--subdat-bg-alpha));
+              background: rgba(8, 12, 20, max(0.78, var(--subdat-bg-alpha)));
               box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
               border: 1px solid rgba(255, 255, 255, 0.12);
               color: #ffffff;
@@ -1121,7 +1320,8 @@
             @media (prefers-reduced-motion: reduce) {
               .overlay,
               .toolbar,
-              .caption-box {
+              .caption-box,
+              .transcript-row {
                 transition: none;
               }
 
@@ -1136,12 +1336,17 @@
             <span class="dot" aria-hidden="true"></span>
             <span class="status-text">SubDat</span>
             <span class="latency"></span>
+            <button type="button" class="tool-btn tool-btn-text" data-action="transcript" data-i18n="overlay_transcript_mode" data-i18n-aria-label="overlay_transcript_mode" aria-pressed="false" hidden>Transcript mode</button>
             <button type="button" class="tool-btn" data-action="smaller" data-i18n-aria-label="overlay_font_smaller">A-</button>
             <button type="button" class="tool-btn" data-action="larger" data-i18n-aria-label="overlay_font_larger">A+</button>
             <button type="button" class="tool-btn" data-action="stop" data-i18n-aria-label="overlay_stop">&times;</button>
           </div>
           <div class="caption-wrap">
             <div class="caption-box" part="captions"></div>
+            <div class="transcript-panel" part="transcript" hidden>
+              <div class="transcript-list" role="region" data-i18n-aria-label="overlay_transcript_mode"></div>
+              <button type="button" class="transcript-follow" data-action="transcriptFollow" data-i18n="overlay_transcript_follow" hidden>Follow</button>
+            </div>
             <div class="resize-handle" data-edge="left" data-i18n-title="overlay_drag_resize"></div>
             <div class="resize-handle" data-edge="right" data-i18n-title="overlay_drag_resize"></div>
             <div class="resize-handle" data-edge="top" data-i18n-title="overlay_drag_lines"></div>
@@ -1161,6 +1366,14 @@
 
       containerEl = shadowRoot.querySelector('.overlay');
       linesEl = shadowRoot.querySelector('.caption-box');
+      transcriptPanelEl = shadowRoot.querySelector('.transcript-panel');
+      transcriptListEl = shadowRoot.querySelector('.transcript-list');
+      transcriptFollowEl = shadowRoot.querySelector('.transcript-follow');
+      transcriptBtnEl = shadowRoot.querySelector('button[data-action="transcript"]');
+      transcriptRenderKey = '';
+      transcriptRowEls = [];
+      transcriptActiveIdx = -1;
+      transcriptUserScrolled = false;
       liveRegionEl = shadowRoot.querySelector('.sr-only');
       statusBadgeEl = shadowRoot.querySelector('.status-text');
       latencyEl = shadowRoot.querySelector('.latency');
@@ -1170,6 +1383,7 @@
 
       wireToolbarEvents();
       wireWordLookup();
+      wireTranscriptEvents();
       promoteToTopLayer();
     }
 
@@ -1247,7 +1461,9 @@
         const btn = e.target.closest('button[data-action]');
         if (!btn) return;
         const action = btn.dataset.action;
-        if (action === 'smaller') {
+        if (action === 'transcript') {
+          onAction({ type: 'toggleTranscript' });
+        } else if (action === 'smaller') {
           onAction({ type: 'setFontSize', value: clampFontSize((model.settings.fontSize || 22) - 2) });
         } else if (action === 'larger') {
           onAction({ type: 'setFontSize', value: clampFontSize((model.settings.fontSize || 22) + 2) });
@@ -1274,7 +1490,7 @@
           start = {
             x: e.clientX,
             y: e.clientY,
-            width: linesEl.getBoundingClientRect().width,
+            width: (model.transcriptMode ? transcriptPanelEl : linesEl).getBoundingClientRect().width,
             lines: clampMaxLines(model.settings.maxLines),
             widthValue: model.settings.captionWidth,
             linesValue: clampMaxLines(model.settings.maxLines),
@@ -1375,6 +1591,218 @@
     // All caption lines as one text and the offset of the character under (x, y), or null.
     // Lines are joined by a space; a new speaker's line (dialogue dash) by a newline, so
     // each turn is its own sentence.
+    function elementTextAt(el, x, y) {
+      let text = '';
+      let offset = -1;
+      const range = document.createRange();
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (let i = 0; offset < 0 && i < node.data.length; i++) {
+          range.setStart(node, i);
+          range.setEnd(node, i + 1);
+          const r = range.getBoundingClientRect();
+          if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) offset = text.length + i;
+        }
+        text += node.data;
+      }
+      return offset < 0 ? null : { text, offset };
+    }
+
+    function wireTranscriptEvents() {
+      // Keep scrolling, clicking and keys inside the transcript out of the host page/player.
+      for (const type of ['click', 'pointerdown', 'mousedown', 'mouseup', 'dblclick', 'keydown', 'keyup', 'keypress', 'wheel']) {
+        transcriptPanelEl.addEventListener(type, (e) => e.stopPropagation());
+      }
+
+      const markUserScroll = () => {
+        transcriptProgrammaticUntil = 0;
+      };
+      transcriptListEl.addEventListener('wheel', markUserScroll, { passive: true });
+      transcriptListEl.addEventListener('touchstart', markUserScroll, { passive: true });
+
+      transcriptListEl.addEventListener('scroll', () => {
+        if (performance.now() < transcriptProgrammaticUntil) return;
+        const activeRow = transcriptActiveIdx >= 0 ? transcriptRowEls[transcriptActiveIdx] : null;
+        if (!activeRow) return;
+        const listRect = transcriptListEl.getBoundingClientRect();
+        const rowRect = activeRow.getBoundingClientRect();
+        const inView = rowRect.bottom >= listRect.top + 8 && rowRect.top <= listRect.bottom - 8;
+        transcriptUserScrolled = !inView;
+        transcriptFollowEl.hidden = !transcriptUserScrolled;
+      });
+
+      transcriptFollowEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        transcriptUserScrolled = false;
+        transcriptFollowEl.hidden = true;
+        scrollActiveTranscriptRow(true);
+      });
+
+      // Modifier + click (Alt/Cmd/Ctrl) anywhere on a row seeks playback.
+      transcriptListEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!(e.altKey || e.metaKey || e.ctrlKey)) return;
+        const row = e.target.closest('.transcript-row');
+        if (!row) return;
+        const start = Number(row.dataset.start);
+        if (!Number.isFinite(start)) return;
+        e.preventDefault();
+        transcriptUserScrolled = false;
+        transcriptFollowEl.hidden = true;
+        onAction({ type: 'seekTo', time: start });
+        scrollActiveTranscriptRow(true);
+      });
+
+      // Keyboard activation (Enter/Space) on a timestamp button seeks playback.
+      transcriptListEl.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const timeBtn = e.target.closest('.transcript-time');
+        if (!timeBtn) return;
+        const start = Number(timeBtn.dataset.start);
+        if (!Number.isFinite(start)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        transcriptUserScrolled = false;
+        transcriptFollowEl.hidden = true;
+        onAction({ type: 'seekTo', time: start });
+        scrollActiveTranscriptRow(true);
+      });
+
+      // Double-click on timestamp seeks; double-click on text opens Word Lookup (never seeks).
+      transcriptListEl.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        const timeBtn = e.target.closest('.transcript-time');
+        if (timeBtn) {
+          e.preventDefault();
+          const start = Number(timeBtn.dataset.start);
+          if (Number.isFinite(start)) {
+            transcriptUserScrolled = false;
+            transcriptFollowEl.hidden = true;
+            onAction({ type: 'seekTo', time: start });
+            scrollActiveTranscriptRow(true);
+          }
+          return;
+        }
+        const textEl = e.target.closest('.transcript-text');
+        if (textEl && model.wordLookup) {
+          e.preventDefault();
+          const hit = elementTextAt(textEl, e.clientX, e.clientY);
+          const picked = hit && pickWord(hit.text, hit.offset);
+          const row = textEl.closest('.transcript-row');
+          const rowTime = row ? Number(row.dataset.start) : null;
+          if (picked) {
+            onAction({
+              type: 'wordLookup',
+              word: picked.word,
+              sentence: picked.sentence,
+              time: Number.isFinite(rowTime) ? rowTime : null
+            });
+          }
+        }
+      });
+    }
+
+    function scrollActiveTranscriptRow(smooth = true) {
+      const row = transcriptActiveIdx >= 0 ? transcriptRowEls[transcriptActiveIdx] : null;
+      if (!row || !transcriptListEl) return;
+      const reduced = Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+      const useSmooth = smooth && !reduced;
+      transcriptProgrammaticUntil = performance.now() + (useSmooth ? 700 : 100);
+      const listRect = transcriptListEl.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      const rowTopInList = rowRect.top - listRect.top + transcriptListEl.scrollTop;
+      const targetTop = Math.max(
+        0,
+        rowTopInList - transcriptListEl.clientHeight / 2 + rowRect.height / 2
+      );
+      transcriptListEl.scrollTo({
+        top: targetTop,
+        behavior: useSmooth ? 'smooth' : 'auto'
+      });
+    }
+
+    function renderTranscript(cues, activeIndex, version, instant = false) {
+      const list = Array.isArray(cues) ? cues : [];
+      const speakers = [...new Set(list.map((c) => (Number.isInteger(c?.speakerId) ? c.speakerId : 0)))];
+      const multiSpeaker = speakers.length > 1;
+      const key = `${version ?? list.length}:${i18n.lang()}`;
+
+      if (key !== transcriptRenderKey) {
+        transcriptRenderKey = key;
+        transcriptListEl.textContent = '';
+        transcriptRowEls = [];
+        transcriptActiveIdx = -1;
+        const seekTip = i18n.t('overlay_transcript_seek_tip');
+        const frag = document.createDocumentFragment();
+        let prevSpeaker = null;
+
+        for (let i = 0; i < list.length; i += 1) {
+          const cue = list[i];
+          const row = document.createElement('div');
+          row.className = 'transcript-row';
+          row.dataset.index = String(i);
+          row.dataset.start = String(cue.startSec);
+
+          const bodyEl = document.createElement('div');
+          bodyEl.className = 'transcript-body';
+
+          const spk = Number.isInteger(cue.speakerId) ? cue.speakerId : 0;
+          if (multiSpeaker && spk !== prevSpeaker) {
+            const spkEl = document.createElement('div');
+            spkEl.className = 'transcript-speaker';
+            spkEl.style.color = speakerColor(spk);
+            spkEl.textContent = i18n.t('popup_md_speaker', speakers.indexOf(spk) + 1);
+            bodyEl.appendChild(spkEl);
+          }
+          prevSpeaker = spk;
+
+          const textEl = document.createElement('div');
+          textEl.className = 'transcript-text';
+          textEl.setAttribute('dir', 'auto');
+          if (multiSpeaker) textEl.style.color = speakerColor(spk);
+          textEl.textContent = cleanText(cue.text || '');
+          bodyEl.appendChild(textEl);
+
+          const formattedTime = formatTranscriptTime(cue.startSec);
+          const timeBtn = document.createElement('button');
+          timeBtn.type = 'button';
+          timeBtn.className = 'transcript-time';
+          timeBtn.dataset.start = String(cue.startSec);
+          timeBtn.title = seekTip;
+          timeBtn.setAttribute('aria-label', `${formattedTime} — ${seekTip}`);
+          timeBtn.textContent = formattedTime;
+
+          row.appendChild(bodyEl);
+          row.appendChild(timeBtn);
+          frag.appendChild(row);
+          transcriptRowEls.push(row);
+        }
+        transcriptListEl.appendChild(frag);
+      }
+
+      const nextIdx = activeIndex >= 0 && activeIndex < transcriptRowEls.length ? activeIndex : -1;
+      if (nextIdx !== transcriptActiveIdx) {
+        if (transcriptActiveIdx >= 0 && transcriptRowEls[transcriptActiveIdx]) {
+          transcriptRowEls[transcriptActiveIdx].classList.remove('is-active');
+          transcriptRowEls[transcriptActiveIdx].removeAttribute('aria-current');
+        }
+        transcriptActiveIdx = nextIdx;
+        if (transcriptActiveIdx >= 0 && transcriptRowEls[transcriptActiveIdx]) {
+          transcriptRowEls[transcriptActiveIdx].classList.add('is-active');
+          transcriptRowEls[transcriptActiveIdx].setAttribute('aria-current', 'true');
+          if (!transcriptUserScrolled) {
+            scrollActiveTranscriptRow(!instant);
+          }
+        }
+      } else if (instant) {
+        if (transcriptActiveIdx >= 0) {
+          scrollActiveTranscriptRow(false);
+        } else if (transcriptListEl) {
+          transcriptListEl.scrollTop = 0;
+        }
+      }
+    }
+
     function captionTextAt(x, y) {
       let text = '';
       let offset = -1;
@@ -1585,6 +2013,16 @@
       containerEl.classList.remove('is-hidden');
       containerEl.classList.toggle('is-drm', Boolean(model.drm));
       containerEl.classList.toggle('is-card-only', Boolean(model.cardOnly));
+      const wasInTranscript = containerEl.classList.contains('is-transcript');
+      const inTranscript = Boolean(model.transcriptMode && !model.cardOnly);
+      containerEl.classList.toggle('is-transcript', inTranscript);
+      if (transcriptBtnEl) {
+        transcriptBtnEl.hidden = !model.transcriptAvailable || Boolean(model.cardOnly);
+        transcriptBtnEl.setAttribute('aria-pressed', inTranscript ? 'true' : 'false');
+      }
+      if (transcriptPanelEl) {
+        transcriptPanelEl.hidden = !inTranscript;
+      }
       hostEl.style.setProperty('--subdat-font-size', `${clampFontSize(settings.fontSize)}px`);
       const captionWidth = clampCaptionWidth(settings.captionWidth);
       if (captionWidth) {
@@ -1613,6 +2051,17 @@
       renderWordCard(model.wordCard || null);
 
       flushAnnouncements(model.announcements);
+
+      if (inTranscript) {
+        boxHold.clear();
+        containerEl.classList.toggle('show-toolbar', true);
+        if (!wasInTranscript) {
+          transcriptUserScrolled = false;
+          if (transcriptFollowEl) transcriptFollowEl.hidden = true;
+        }
+        renderTranscript(model.transcriptCues, model.transcriptActiveIndex ?? -1, model.transcriptVersion, !wasInTranscript);
+        return;
+      }
 
       const { visibleLines } = computeDisplayLines(model.segments, settings, lastRenderedSpeakerId);
       const hasSubtitles = visibleLines.length > 0;
@@ -1703,7 +2152,10 @@
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('click', onOutsideClick, true);
       if (hostEl) hostEl.remove();
-      hostEl = shadowRoot = containerEl = linesEl = liveRegionEl = statusBadgeEl = latencyEl = cardEl = null;
+      hostEl = shadowRoot = containerEl = linesEl = transcriptPanelEl = transcriptListEl = transcriptFollowEl = transcriptBtnEl = liveRegionEl = statusBadgeEl = latencyEl = cardEl = null;
+      transcriptRowEls = [];
+      transcriptRenderKey = '';
+      transcriptActiveIdx = -1;
     }
 
     return { render, destroy };
