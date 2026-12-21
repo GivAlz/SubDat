@@ -292,6 +292,30 @@ const checks = {
     assert.equal(holding, false);
     assert.equal(scheduled, null);
   },
+  'transcript time formatting: MM:SS under an hour, H:MM:SS at/over an hour'() {
+    assert.equal(L.formatTranscriptTime(0), '0:00');
+    assert.equal(L.formatTranscriptTime(5.9), '0:05');
+    assert.equal(L.formatTranscriptTime(65), '1:05');
+    assert.equal(L.formatTranscriptTime(3599), '59:59');
+    assert.equal(L.formatTranscriptTime(3600), '1:00:00');
+    assert.equal(L.formatTranscriptTime(3665), '1:01:05');
+    assert.equal(L.formatTranscriptTime(-3), '0:00');
+    assert.equal(L.formatTranscriptTime(NaN), '0:00');
+  },
+  'transcript active index: matches current cue and stays on last spoken cue during pauses'() {
+    const cues = [
+      { startSec: 1.0, endSec: 3.0, text: 'First.' },
+      { startSec: 5.0, endSec: 7.5, text: 'Second.' },
+      { startSec: 12.0, endSec: 15.0, text: 'Third.' }
+    ];
+    assert.equal(L.findActiveTranscriptIndex(cues, 0.2), -1, 'before first cue');
+    assert.equal(L.findActiveTranscriptIndex(cues, 1.0), 0, 'exact start of cue 0');
+    assert.equal(L.findActiveTranscriptIndex(cues, 4.2), 0, 'pause between cue 0 and cue 1 keeps cue 0');
+    assert.equal(L.findActiveTranscriptIndex(cues, 5.0), 1, 'exact start of cue 1');
+    assert.equal(L.findActiveTranscriptIndex(cues, 12.0), 2, 'exact start of cue 2');
+    assert.equal(L.findActiveTranscriptIndex(cues, 30.0), 2, 'after last cue keeps last cue');
+    assert.equal(L.findActiveTranscriptIndex([], 5.0), -1, 'empty cues');
+  },
 };
 
 let failed = 0;

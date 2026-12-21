@@ -1145,6 +1145,18 @@
       );
     };
     const onMediaEvent = (e) => post(e.type);
+    window.addEventListener('message', (event) => {
+      if (event.source !== overlayWindow || !event.data || event.data.source !== 'subdat-ext') return;
+      if (event.data.type !== 'REMOTE_SEEK') return;
+      const t = Number(event.data.time);
+      if (!relayed || relayed.mediaKeys != null || state.encrypted || !Number.isFinite(t)) return;
+      const dur = Number.isFinite(relayed.duration) && relayed.duration > 0 ? relayed.duration : Infinity;
+      try {
+        relayed.currentTime = Math.max(0, Math.min(dur, t));
+      } catch {
+        // Ignore seek errors on unready media
+      }
+    });
     setInterval(() => {
       let best = null;
       let bestArea = 0;

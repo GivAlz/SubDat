@@ -307,3 +307,148 @@ test('(h) skipping ahead: transcribes from the playhead first, then the skipped 
     await browser.close();
   }
 });
+
+async function withOverlayShadow(page, fn, ...args) {
+  const cdp = await page.createCDPSession();
+  try {
+    const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+    const findHost = (node) => {
+      if (node.attributes) {
+        const i = node.attributes.indexOf('id');
+        if (i >= 0 && i % 2 === 0 && node.attributes[i + 1] === 'subdat-overlay-host') return node;
+      }
+      for (const list of [node.children, node.shadowRoots]) {
+        for (const c of list || []) {
+          const hit = findHost(c);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    const host = findHost(root);
+    const shadow = host?.shadowRoots?.[0];
+    if (!shadow) return null;
+    const { object } = await cdp.send('DOM.resolveNode', { backendNodeId: shadow.backendNodeId });
+    const res = await cdp.send('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      functionDeclaration: `function(...a) { return (${fn.toString()})(this, ...a); }`,
+      arguments: args.map((v) => ({ value: v })),
+      returnByValue: true
+    });
+    return res.result.value;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+test('(i) podcast transcript mode: button appears once done, scrolls cues, double-click timestamp or Alt+click seeks while staying paused', async () => {
+  asr.log.length = 0;
+  asr.heard.clear();
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?mp3`);
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer'
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('latency-chip').textContent.trim() === 'Done'),
+      'MP3 buffer transcription to reach Done',
+      30000
+    );
+    await page.bringToFront();
+
+    // Button appears on the overlay toolbar once fully transcribed.
+    await waitFor(
+      () => withOverlayShadow(page, (sr) => {
+        const btn = sr.querySelector('button[data-action="transcript"]');
+        return Boolean(btn && !btn.hidden);
+      }),
+      'Transcript mode button to appear on overlay'
+    );
+
+    // Clicking it opens the scrollable transcript panel with rows and timestamps.
+    await withOverlayShadow(page, (sr) => {
+      sr.querySelector('button[data-action="transcript"]').click();
+    });
+
+    const rows = await waitFor(
+      () => withOverlayShadow(page, (sr) => {
+        const panel = sr.querySelector('.transcript-panel');
+        if (!panel || panel.hidden) return null;
+        const els = [...sr.querySelectorAll('.transcript-row')];
+        if (els.length < 2) return null;
+        return els.map((r) => ({
+          start: Number(r.dataset.start),
+          time: r.querySelector('.transcript-time')?.textContent?.trim() || '',
+          text: r.querySelector('.transcript-text')?.textContent?.trim() || ''
+        }));
+      }),
+      'transcript panel rows'
+    );
+    assert.ok(rows.length >= 2, `expected >= 2 transcript rows, got ${rows.length}`);
+    assert.match(rows[0].time, /^\d+:\d{2}$/, `expected formatted timestamp, got ${rows[0].time}`);
+
+    // Single-clicking the second timestamp must NOT seek.
+    const beforeSingle = await frame.evaluate(() => document.querySelector('audio').currentTime);
+    await withOverlayShadow(page, (sr) => {
+      sr.querySelectorAll('.transcript-time')[1].click();
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const afterSingle = await frame.evaluate(() => document.querySelector('audio').currentTime);
+    assert.ok(Math.abs(afterSingle - beforeSingle) < 0.2, `single click should not seek: ${beforeSingle} -> ${afterSingle}`);
+
+    // Double-clicking the second timestamp seeks the iframe <audio>, keeps it paused, and highlights row 1.
+    await withOverlayShadow(page, (sr) => {
+      sr.querySelectorAll('.transcript-time')[1].dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    await waitFor(
+      async () => {
+        const cur = await frame.evaluate(() => document.querySelector('audio').currentTime);
+        return Math.abs(cur - rows[1].start) < 0.5;
+      },
+      `iframe audio to seek to row 1 (${rows[1].start}s)`
+    );
+    const pausedAfterSeek = await frame.evaluate(() => document.querySelector('audio').paused);
+    assert.equal(pausedAfterSeek, true, 'audio should stay paused after seeking');
+
+    await waitFor(
+      async () => (await withOverlayShadow(page, (sr) => {
+        const active = sr.querySelector('.transcript-row.is-active');
+        return active ? Number(active.dataset.index) : -1;
+      })) === 1,
+      'row 1 to become active'
+    );
+
+    // Alt+click on row 0 seeks back to row 0 and updates active highlight.
+    await withOverlayShadow(page, (sr) => {
+      sr.querySelectorAll('.transcript-row')[0].dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true })
+      );
+    });
+    await waitFor(
+      async () => {
+        const cur = await frame.evaluate(() => document.querySelector('audio').currentTime);
+        return Math.abs(cur - rows[0].start) < 0.5;
+      },
+      `iframe audio to seek to row 0 (${rows[0].start}s) via Alt+click`
+    );
+    await waitFor(
+      async () => (await withOverlayShadow(page, (sr) => {
+        const active = sr.querySelector('.transcript-row.is-active');
+        return active ? Number(active.dataset.index) : -1;
+      })) === 0,
+      'row 0 to become active'
+    );
+  } finally {
+    await browser.close();
+  }
+});
