@@ -23,9 +23,9 @@ Example. SOURCE Italian, TARGET English, line "Mi sono rotto di aspettare.", wor
 "otherMeanings": [{"translation": "broken", "note": "the literal meaning", "example": "un vaso rotto"}] (example in Italian)
 "examples": [{"text": "Mi sono **rotto** di questo lavoro.", "translation": "I'm fed up with this job."}]`;
 
-  const head = ({ src, tgt, sentence, word, lemma }) =>
-    `SOURCE language: ${src}. TARGET language: ${tgt}.
-Subtitle line: "${sentence}"
+  const head = ({ src, tgt, sentence, word, lemma, before = '', after = '' }) =>
+    `SOURCE language: ${src}. TARGET language: ${tgt}.${before ? `\nContext before (for nuance only, do NOT translate):\n${before}` : ''}
+Subtitle line: "${sentence}"${after ? `\nContext after (for nuance only, do NOT translate):\n${after}` : ''}
 Word: "${word}"${lemma && lemma !== word ? ` (dictionary form: "${lemma}")` : ''}`;
 
   const pickPrompt = (v) => `${head(v)}
@@ -42,7 +42,7 @@ Build "meaning" and "otherMeanings" from the dictionary entry: choose the sense 
 - lineVariations: only if the line is ungrammatical or looks garbled by the transcription, the one corrected line in ${v.src}; otherwise [].
 - meaning: the ${v.tgt} translation that fits "${v.word}" in this line (one, or two close synonyms separated by a comma).
 - frequency: how usual this meaning of the word is: "common", "less common" or "rare".
-- explanation: why this meaning and this form are used here, 1-2 sentences, in ${v.tgt}. If the word is used in an uncommon way (for Italian "vengono percepite": "venire" as passive auxiliary), say so.
+- explanation: 1 short sentence in ${v.tgt} explaining what "${v.word}" conveys in this context (tone, intent or nuance) and why this form is used here; use any surrounding context if given, without inventing details or summarizing the plot. If the word is used in an uncommon way (for Italian "vengono percepite": "venire" as passive auxiliary), say so.
 - usageNote: if the meaning used here is rare, colloquial, slang or figurative, a short note in ${v.tgt} relating it to the common meaning (for German "Kohle": "Kohle literally means coal, but colloquially it is often used to mean money, as here."); otherwise "".
 - otherMeanings: up to 4 other meanings worth knowing, most common first, each with its ${v.tgt} translation, a short ${v.tgt} note (register, typical context) and a short ${v.src} example phrase. Skip vulgar, archaic and very rare meanings. When the meaning here is uncommon, the common meanings must be here.
 - examples: 2-3 new short, natural ${v.src} sentences using the word with the same meaning as in this line, the word in **bold**, each with its ${v.tgt} translation.
@@ -365,7 +365,10 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
     }
   }
 
-  const vars = ({ word, lemma, sentence, lang, target, dict }) => ({ src: langName(lang), tgt: langName(target), sentence, word, lemma, dict: dictionaryText(dict) });
+  const vars = ({ word, lemma, sentence, before, after, lang, target, dict }) => ({
+    src: langName(lang), tgt: langName(target), sentence, word, lemma,
+    before: str(before), after: str(after), dict: dictionaryText(dict)
+  });
 
   // Live card: which dictionary meaning fits the line. The reordered result (picked entry first, marked
   // fits), or null: nothing to choose, model not usable here, bad answer or aborted.
@@ -400,10 +403,10 @@ Keep season and episode as "S1E3". Never invent a title: answer with an empty st
   // ({ status: 'ready' | 'unavailable', experimental, ... ; error: the engine's message when it failed}),
   // or null when the model can't run here.
   // dict: the word's dictionary entry (optional), the notes' reference.
-  async function explain({ word, lemma, sentence, lang, target, dict, signal }, onLoading) {
+  async function explain({ word, lemma, sentence, before, after, lang, target, dict, signal }, onLoading) {
     const experimental = isExperimental(lang, target);
     try {
-      const reply = await ask(lang, target, explainPrompt(vars({ word, lemma, sentence, lang, target, dict })), EXPLAIN_SCHEMA, { signal, onLoading });
+      const reply = await ask(lang, target, explainPrompt(vars({ word, lemma, sentence, before, after, lang, target, dict })), EXPLAIN_SCHEMA, { signal, onLoading });
       if (reply == null) return null;
       const ai = normalizeExplain(reply, sentence);
       return ai ? { ...ai, experimental } : { status: 'unavailable', experimental };

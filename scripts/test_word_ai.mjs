@@ -294,6 +294,12 @@ avail = 'available';
   swReply = () => assert.fail('builtin must not message the service worker');
   assert.equal(A.isExperimental('it', 'de'), true);
   assert.equal(await A.translateLine({ sentence: 'Ne parlavamo.', lang: 'it', target: 'en' }), 'We talked.');
+  // Surrounding cues: included for nuance only when provided, omitted when empty.
+  const noCtx = A.explainPrompt({ src: 'Italian', tgt: 'English', sentence: 'Allora magari passo io.', word: 'magari', lemma: 'magari', before: '', after: '', dict: '' });
+  assert.ok(!noCtx.includes('Context before') && !noCtx.includes('Context after'));
+  assert.ok(noCtx.includes('1 short sentence in English'));
+  const withCtx = A.explainPrompt({ src: 'Italian', tgt: 'English', sentence: 'Allora magari passo io.', word: 'magari', lemma: 'magari', before: 'Marco ha la febbre.', after: 'Dai, sarebbe perfetto!', dict: '' });
+  assert.match(withCtx, /Context before \(for nuance only, do NOT translate\):\nMarco ha la febbre\.\nSubtitle line: "Allora magari passo io\."\nContext after \(for nuance only, do NOT translate\):\nDai, sarebbe perfetto!/);
   delete globalThis.chrome;
 }
 

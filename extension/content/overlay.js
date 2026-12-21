@@ -2364,15 +2364,31 @@
     return sentenceInCues(shown.map((s) => cues[indexOf(s)]?.text || s.confirmedText || ''), last >= 0 ? cues[last + 1]?.text : '', sentence, word);
   }
 
+  // Up to 2 subtitle cues before and after the currently shown cues, for AI nuance context.
+  function wordContext(radius = 2) {
+    const cues = state.cachedCues;
+    const shown = computeDisplaySegments();
+    const indexOf = (s) => (s?.id == null ? -1 : cues.findIndex((c) => c.id === s.id));
+    const first = indexOf(shown[0]);
+    const last = indexOf(shown.at(-1));
+    if (first < 0 || last < 0) return { before: '', after: '' };
+    const textOf = (list) => list.map((c) => String(c?.text || '').trim()).filter(Boolean).join('\n');
+    return {
+      before: textOf(cues.slice(Math.max(0, first - radius), first)),
+      after: textOf(cues.slice(last + 1, last + 1 + radius))
+    };
+  }
+
   // "Explain with AI" (on demand: the video is already paused).
   async function explainWordCard() {
     const card = state.wordCard;
     if (!aiOn() || card?.status !== 'ready' || card.ai) return;
     const seq = wordCardSeq;
     const { lang, target, entries } = card.result;
+    const { before, after } = wordContext();
     const experimental = wordAi.isExperimental(lang, target);
     patchWordCard(seq, { ai: { status: 'loading', experimental, note: '' } });
-    const ai = await wordAi.explain({ word: card.word, lemma: entries[0]?.lemma || '', sentence: card.sentence, lang, target, dict: entries[0], signal: wordAiAbort?.signal },
+    const ai = await wordAi.explain({ word: card.word, lemma: entries[0]?.lemma || '', sentence: card.sentence, before, after, lang, target, dict: entries[0], signal: wordAiAbort?.signal },
       (note) => patchWordCard(seq, { ai: { status: 'loading', experimental, note } }));
     const done = ai || { status: 'unavailable', experimental };
     // Saved before the AI finished (card maybe closed since): re-save, the store fills an empty ai.
