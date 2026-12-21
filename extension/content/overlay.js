@@ -154,6 +154,7 @@
     constructor() {
       super();
       this.reportedTime = 0;
+      this.reportedAt = -Infinity;
       this.paused = true;
       this.playbackRate = 1;
       this.duration = NaN;
@@ -168,8 +169,11 @@
     }
     // Reports arrive ~4x/s: extrapolate while playing so cue timing stays smooth.
     get currentTime() {
-      if (this.paused) return this.reportedTime;
-      return this.reportedTime + ((performance.now() - this.lastSeen) / 1000) * this.playbackRate;
+      const now = performance.now();
+      if (this.paused || now < this.seekGuardUntil || !Number.isFinite(this.reportedAt)) {
+        return this.reportedTime;
+      }
+      return this.reportedTime + ((now - this.reportedAt) / 1000) * this.playbackRate;
     }
     getBoundingClientRect() {
       return { width: 0, height: 0 };
@@ -182,10 +186,12 @@
       // Follow one player frame; switch only when it goes quiet.
       if (this.sourceWindow && this.sourceWindow !== sourceWindow && this.isConnected) return;
       this.sourceWindow = sourceWindow;
-      this.lastSeen = performance.now();
+      const now = performance.now();
+      this.lastSeen = now;
       const incomingTime = Number(msg.currentTime) || 0;
-      if (msg.event === 'seeked' || this.lastSeen >= this.seekGuardUntil) {
+      if (msg.event === 'seeked' || now >= this.seekGuardUntil) {
         this.reportedTime = incomingTime;
+        this.reportedAt = now;
         if (msg.event === 'seeked') this.seekGuardUntil = 0;
       }
       this.paused = Boolean(msg.paused);
@@ -1357,6 +1363,10 @@
           return;
         }
         checkVideoAttachment();
+        if (state.cachedCues.length > 0) {
+          evaluateCachePlayback(video, true);
+          scheduleRender();
+        }
       },
       onCanPlay: () => {
         if (!state.visible || boundVideo !== video) return;
@@ -1823,13 +1833,20 @@
     const dur = Number(video?.duration);
     if (!Number.isFinite(dur) || dur <= 0) return false;
     let covered = 0;
+    let maxEnd = 0;
     for (const pair of state.coveredRanges) {
       if (!Array.isArray(pair) || pair.length < 2) continue;
       const s = Math.max(0, Math.min(dur, Number(pair[0])));
       const e = Math.max(s, Math.min(dur, Number(pair[1])));
-      if (Number.isFinite(s) && Number.isFinite(e)) covered += e - s;
+      if (Number.isFinite(s) && Number.isFinite(e)) {
+        covered += e - s;
+        if (e > maxEnd) maxEnd = e;
+      }
     }
-    return dur > 3 ? (covered >= dur - 12 || covered / dur >= 0.92) : covered >= dur * 0.8;
+    if (dur <= 3) return covered >= dur * 0.8;
+    // Match popup "Done" during active buffer transcription, and isWholeVideoCached() in cache replay.
+    if (state.msePreload) return covered >= dur - 3;
+    return (covered >= dur - 12 || covered / dur >= 0.92) && maxEnd >= dur - 15;
   }
 
   function seekMedia(targetSec) {
@@ -1838,23 +1855,24 @@
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
     const clamped = Math.max(0, Math.min(dur, targetSec));
     if (video === remoteVideo) {
-      remoteVideo.reportedTime = clamped;
-      remoteVideo.seekGuardUntil = performance.now() + 600;
-      if (remoteVideo.sourceWindow) {
-        try {
-          remoteVideo.sourceWindow.postMessage(
-            { source: 'subdat-ext', type: 'REMOTE_SEEK', time: clamped },
-            '*'
-          );
-        } catch {
-          // Ignore postMessage failures
-        }
+      if (!remoteVideo.sourceWindow || state.drmMode || hasDrmOnPage()) return;
+      try {
+        remoteVideo.sourceWindow.postMessage(
+          { source: 'subdat-ext', type: 'REMOTE_SEEK', time: clamped },
+          '*'
+        );
+        const now = performance.now();
+        remoteVideo.reportedTime = clamped;
+        remoteVideo.reportedAt = now;
+        remoteVideo.seekGuardUntil = now + 600;
+      } catch {
+        return;
       }
     } else {
       try {
         video.currentTime = clamped;
       } catch {
-        // Ignore seek failures
+        return;
       }
     }
     state.cachedRenderKey = '';

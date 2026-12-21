@@ -1096,7 +1096,7 @@
               padding-block: 10px;
               padding-inline: 18px;
               border-radius: 12px;
-              background: rgba(8, 12, 20, max(0.78, var(--subdat-bg-alpha)));
+              background: rgba(8, 12, 20, var(--subdat-bg-alpha));
               box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
               border: 1px solid rgba(255, 255, 255, 0.12);
               color: #ffffff;
@@ -1619,6 +1619,7 @@
       };
       transcriptListEl.addEventListener('wheel', markUserScroll, { passive: true });
       transcriptListEl.addEventListener('touchstart', markUserScroll, { passive: true });
+      transcriptListEl.addEventListener('pointerdown', markUserScroll, { passive: true });
 
       transcriptListEl.addEventListener('scroll', () => {
         if (performance.now() < transcriptProgrammaticUntil) return;
@@ -1638,6 +1639,15 @@
         scrollActiveTranscriptRow(true);
       });
 
+      const seekTranscriptRow = (row, start) => {
+        transcriptUserScrolled = false;
+        transcriptFollowEl.hidden = true;
+        onAction({ type: 'seekTo', time: start });
+        if (row && Number(row.dataset.index) === transcriptActiveIdx) {
+          scrollActiveTranscriptRow(true);
+        }
+      };
+
       // Modifier + click (Alt/Cmd/Ctrl) anywhere on a row seeks playback.
       transcriptListEl.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1647,10 +1657,7 @@
         const start = Number(row.dataset.start);
         if (!Number.isFinite(start)) return;
         e.preventDefault();
-        transcriptUserScrolled = false;
-        transcriptFollowEl.hidden = true;
-        onAction({ type: 'seekTo', time: start });
-        scrollActiveTranscriptRow(true);
+        seekTranscriptRow(row, start);
       });
 
       // Keyboard activation (Enter/Space) on a timestamp button seeks playback.
@@ -1662,10 +1669,7 @@
         if (!Number.isFinite(start)) return;
         e.preventDefault();
         e.stopPropagation();
-        transcriptUserScrolled = false;
-        transcriptFollowEl.hidden = true;
-        onAction({ type: 'seekTo', time: start });
-        scrollActiveTranscriptRow(true);
+        seekTranscriptRow(timeBtn.closest('.transcript-row'), start);
       });
 
       // Double-click on timestamp seeks; double-click on text opens Word Lookup (never seeks).
@@ -1676,10 +1680,7 @@
           e.preventDefault();
           const start = Number(timeBtn.dataset.start);
           if (Number.isFinite(start)) {
-            transcriptUserScrolled = false;
-            transcriptFollowEl.hidden = true;
-            onAction({ type: 'seekTo', time: start });
-            scrollActiveTranscriptRow(true);
+            seekTranscriptRow(timeBtn.closest('.transcript-row'), start);
           }
           return;
         }
