@@ -316,6 +316,42 @@ const checks = {
     assert.equal(L.findActiveTranscriptIndex(cues, 30.0), 2, 'after last cue keeps last cue');
     assert.equal(L.findActiveTranscriptIndex([], 5.0), -1, 'empty cues');
   },
+  'word highlight: findActiveWordIndex and computeDisplayLines mark only the active word when enabled'() {
+    const words = [
+      { text: 'Hello', start: 1.0, end: 1.4, speakerId: 0 },
+      { text: 'world', start: 1.5, end: 2.0, speakerId: 0 },
+      { text: 'today.', start: 2.1, end: 2.6, speakerId: 0 }
+    ];
+    assert.equal(L.findActiveWordIndex(words, 0.5), -1, 'before first word');
+    assert.equal(L.findActiveWordIndex(words, 1.1), 0, 'during word 0');
+    assert.equal(L.findActiveWordIndex(words, 1.45), 0, 'brief gap after word 0 stays on word 0');
+    assert.equal(L.findActiveWordIndex(words, 1.6), 1, 'during word 1');
+    assert.equal(L.findActiveWordIndex(words, 2.3), 2, 'during word 2');
+    assert.equal(L.findActiveWordIndex(words, 3.5), -1, 'well past last word clears');
+
+    const segment = {
+      id: 's1',
+      speakerId: 0,
+      confirmedText: 'Hello world today.',
+      liveText: '',
+      words: null,
+      timedWords: words,
+      isFinal: true
+    };
+    const off = L.computeDisplayLines([segment], { ...base, balanced: true }, null, measure);
+    assert.equal(off.visibleLines[0].activeConfirmedTokens, null, 'off by default');
+
+    const on = L.computeDisplayLines([segment], { ...base, balanced: true, wordHighlightTime: 1.6 }, null, measure);
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(on.visibleLines[0].activeConfirmedTokens)),
+      [
+        { text: 'Hello', isActive: false },
+        { text: 'world', isActive: true },
+        { text: 'today.', isActive: false }
+      ],
+      'marks word 1 active'
+    );
+  },
 };
 
 let failed = 0;

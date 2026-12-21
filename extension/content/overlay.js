@@ -60,6 +60,7 @@
       fullscreenFontSize: null,
       fullscreenCaptionWidth: null,
       wordLookupEnabled: true,
+      wordHighlightEnabled: false,
       wordAiEnabled: true,
       wordAiWarmUp: false,
       wordAiBackgroundNotes: false
@@ -87,6 +88,7 @@
     cachedCues: [],
     cachedCueTimings: [],
     cachedCuesVersion: 0,
+    hasCachedTimedWords: false,
     visibleCueSince: new Map(), // cueKey -> first media time when cue became visible
     coveredRanges: [],
     replayableRanges: [],
@@ -107,6 +109,7 @@
     segmentFullText,
     cuePageAt,
     findActiveTranscriptIndex,
+    findActiveWordIndex,
     pickWord,
     sentenceInCues,
     frameLooksOk
@@ -947,10 +950,20 @@
     return items;
   }
 
+  function cueHasTimedWords(cue) {
+    if (!cue || (typeof cue.id === 'string' && cue.id.startsWith('srt-'))) return false;
+    return (
+      Array.isArray(cue.words) &&
+      cue.words.length > 0 &&
+      cue.words.every((w) => typeof w?.start === 'number' && Number.isFinite(w.start))
+    );
+  }
+
   function setCachedCues(cues) {
     state.cachedCues = Array.isArray(cues) ? cues : [];
     state.cachedCueTimings = computeCachedCueTimings(state.cachedCues);
     state.cachedCuesVersion += 1;
+    state.hasCachedTimedWords = state.cachedCues.some(cueHasTimedWords);
   }
 
   function findActiveCachedCues(t) {
@@ -1153,11 +1166,21 @@
       const activeTranscriptIdx = state.transcriptMode && Number.isFinite(t)
         ? findActiveTranscriptIndex(state.cachedCues, t)
         : -1;
+      let activeWordKey = '';
+      if (state.settings.wordHighlightEnabled && Number.isFinite(t)) {
+        if (state.transcriptMode) {
+          const cue = activeTranscriptIdx >= 0 ? state.cachedCues[activeTranscriptIdx] : null;
+          activeWordKey = `#wh:${cue ? findActiveWordIndex(cue.words, t) : -1}`;
+        } else {
+          activeWordKey = `#wh:${matchedCues.map((c) => findActiveWordIndex(c.words, t)).join(',')}`;
+        }
+      }
       const renderKey =
         matchedCues
           .map((c) => `${c.startSec.toFixed(2)}:${c.endSec.toFixed(2)}:${c.speakerId ?? 0}:${c.text}`)
           .join('|') +
-        (state.transcriptMode ? `#tr:${activeTranscriptIdx}` : '');
+        (state.transcriptMode ? `#tr:${activeTranscriptIdx}` : '') +
+        activeWordKey;
 
       if (renderKey !== state.cachedRenderKey) {
         state.cachedRenderKey = renderKey;
@@ -1203,11 +1226,21 @@
     const activeTranscriptIdx = state.transcriptMode
       ? findActiveTranscriptIndex(state.cachedCues, t)
       : -1;
+    let activeWordKey = '';
+    if (state.settings.wordHighlightEnabled && Number.isFinite(t)) {
+      if (state.transcriptMode) {
+        const cue = activeTranscriptIdx >= 0 ? state.cachedCues[activeTranscriptIdx] : null;
+        activeWordKey = `#wh:${cue ? findActiveWordIndex(cue.words, t) : -1}`;
+      } else {
+        activeWordKey = `#wh:${matchedCues.map((c) => findActiveWordIndex(c.words, t)).join(',')}`;
+      }
+    }
     const renderKey =
       matchedCues
         .map((c) => `${c.startSec.toFixed(2)}:${c.endSec.toFixed(2)}:${c.speakerId ?? 0}:${c.text}`)
         .join('|') +
-      (state.transcriptMode ? `#tr:${activeTranscriptIdx}` : '');
+      (state.transcriptMode ? `#tr:${activeTranscriptIdx}` : '') +
+      activeWordKey;
 
     if (renderKey !== state.cachedRenderKey || !wasUsingCache) {
       state.cachedRenderKey = renderKey;
@@ -1222,6 +1255,7 @@
   function resetMediaCacheState() {
     state.cachedCues = [];
     state.cachedCueTimings = [];
+    state.hasCachedTimedWords = false;
     state.visibleCueSince.clear();
     state.coveredRanges = [];
     state.replayableRanges = [];
@@ -1585,6 +1619,9 @@
     if (incoming.wordLookupEnabled !== undefined) {
       state.settings.wordLookupEnabled = incoming.wordLookupEnabled !== false;
     }
+    if (incoming.wordHighlightEnabled !== undefined) {
+      state.settings.wordHighlightEnabled = incoming.wordHighlightEnabled === true;
+    }
     if (incoming.wordAiEnabled !== undefined) {
       state.settings.wordAiEnabled = incoming.wordAiEnabled !== false;
     }
@@ -1670,10 +1707,14 @@
         } else {
           isLiveWord = parsed.length >= confirmedWordCount;
         }
+        const hasStart = typeof w.start === 'number' && Number.isFinite(w.start);
+        const hasEnd = typeof w.end === 'number' && Number.isFinite(w.end);
         parsed.push({
           text: wordText,
           speakerId: wordSpeaker,
-          isLive: isLiveWord
+          isLive: isLiveWord,
+          ...(hasStart ? { start: w.start } : {}),
+          ...(hasEnd ? { end: w.end } : {})
         });
       }
 
@@ -1691,12 +1732,31 @@
       }
     }
 
+    let timedWords = null;
+    const isSrtCue = typeof sub.id === 'string' && sub.id.startsWith('srt-');
+    if (isFinal && !isSrtCue && Array.isArray(sub.words) && sub.words.length > 0) {
+      const valid = sub.words
+        .map((w) => {
+          const text = cleanText(String(w?.text ?? w?.word ?? ''));
+          const hasStart = typeof w?.start === 'number' && Number.isFinite(w.start);
+          const hasEnd = typeof w?.end === 'number' && Number.isFinite(w.end);
+          return text && hasStart
+            ? { text, start: w.start, ...(hasEnd ? { end: w.end } : {}) }
+            : null;
+        })
+        .filter(Boolean);
+      if (valid.length > 0 && valid.length === sub.words.length) {
+        timedWords = valid;
+      }
+    }
+
     return {
       id: sub.id ?? `seg-${Date.now()}`,
       speakerId: defaultSpeaker,
       confirmedText,
       liveText,
       words: normalizedWords,
+      timedWords,
       isFinal,
       updatedAt: Date.now()
     };
@@ -1880,6 +1940,13 @@
     scheduleRender();
   }
 
+  function hasTimedWords() {
+    if (!(state.usingCache || state.cacheOnly || state.lookaheadViewer || state.msePreload)) {
+      return false;
+    }
+    return state.hasCachedTimedWords;
+  }
+
   // Everything the renderer needs to draw one frame; see overlay-renderer.js for the shape.
   function buildRenderModel() {
     if (!state.visible && state.wordCard) {
@@ -1966,9 +2033,13 @@
     }
     const transcriptMode = Boolean(state.transcriptMode && transcriptAvailable);
     const activeVideo = boundVideo || findActiveVideo();
+    const currentMediaTime =
+      activeVideo && Number.isFinite(activeVideo.currentTime) ? activeVideo.currentTime : null;
+    const wordHighlightAvailable = hasTimedWords();
+    const wordHighlight = Boolean(wordHighlightAvailable && state.settings.wordHighlightEnabled);
     const transcriptActiveIndex =
-      transcriptMode && activeVideo && Number.isFinite(activeVideo.currentTime)
-        ? findActiveTranscriptIndex(state.cachedCues, activeVideo.currentTime)
+      transcriptMode && currentMediaTime !== null
+        ? findActiveTranscriptIndex(state.cachedCues, currentMediaTime)
         : -1;
 
     return {
@@ -1983,6 +2054,9 @@
       transcriptCues: transcriptMode ? state.cachedCues : null,
       transcriptVersion: transcriptMode ? state.cachedCuesVersion : 0,
       transcriptActiveIndex,
+      wordHighlightAvailable,
+      wordHighlight,
+      wordHighlightTime: wordHighlight && currentMediaTime !== null ? Math.round(currentMediaTime * 50) / 50 : null,
       message,
       idleText,
       segments,
@@ -2035,6 +2109,11 @@
       }
     } else if (action.type === 'toggleTranscript') {
       state.transcriptMode = !state.transcriptMode && isTranscriptReady();
+      state.cachedRenderKey = '';
+      scheduleRender();
+    } else if (action.type === 'toggleWordHighlight') {
+      state.settings.wordHighlightEnabled = !state.settings.wordHighlightEnabled;
+      persistSettings({ wordHighlightEnabled: state.settings.wordHighlightEnabled });
       state.cachedRenderKey = '';
       scheduleRender();
     } else if (action.type === 'seekTo') {
@@ -2737,6 +2816,7 @@
     if (message.type === 'CACHE_UPDATED') {
       const wasDrm = state.drmMode;
       const wasTranscriptReady = isTranscriptReady();
+      const wasTimedWords = state.hasCachedTimedWords;
       if (message.drmMode === true || hasDrmOnPage()) {
         state.drmMode = true;
       }
@@ -2752,7 +2832,7 @@
       ) {
         evaluateCachePlayback(boundVideo, true);
       }
-      if ((!wasDrm && state.drmMode) || wasTranscriptReady !== isTranscriptReady() || state.transcriptMode) {
+      if ((!wasDrm && state.drmMode) || wasTranscriptReady !== isTranscriptReady() || wasTimedWords !== state.hasCachedTimedWords || state.transcriptMode) {
         scheduleRender();
       }
       sendResponse({ ok: true });
