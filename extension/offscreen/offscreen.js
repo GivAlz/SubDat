@@ -59,17 +59,20 @@ function base64ToUint8Array(b64) {
   return bytes;
 }
 
+// Resolves true only when the server acked the flush (it acks after transcribing everything sent so
+// far); false on timeout, send failure or a closed socket. timeoutMs 0 = wait for the ack for as long
+// as the socket lives: transcribing a slice can take minutes on a slow machine.
 function waitForFlushed(timeoutMs = 8000, message = { type: 'flush' }) {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = () => {
+    const finish = (acked) => {
       if (settled) return;
       settled = true;
       flushResolver = null;
       clearTimeout(timer);
-      resolve();
+      resolve(acked === true);
     };
-    const timer = setTimeout(finish, timeoutMs);
+    const timer = timeoutMs > 0 ? setTimeout(finish, timeoutMs) : null;
     flushResolver = finish;
     try {
       ws.send(JSON.stringify(message));
@@ -94,9 +97,9 @@ async function flushMseRun() {
   if (items.length === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
 
   const flushStart = performance.now();
-  await waitForFlushed(30000);
+  const acked = await waitForFlushed(0);
   console.debug('[subdat] mse flush took', Math.round(performance.now() - flushStart), 'ms for', items.length, 'segments');
-  await markMseDone(items);
+  if (acked) await markMseDone(items); // not acked: its text is not in yet, so it is not "covered"
 }
 
 // Commits the run but its last words (<= 3 s), which stay in the server window: a contiguous
@@ -105,7 +108,7 @@ async function flushMseRun() {
 async function commitMseRunHead() {
   mseTailOnly = true;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  await waitForFlushed(30000, { type: 'flush', keepTail: true });
+  if (!(await waitForFlushed(0, { type: 'flush', keepTail: true }))) return;
   const openFrom = mseRunEndSec - 3;
   const done = mseRun.filter((item) => item.startSec + item.durationSec <= openFrom);
   mseRun = mseRun.slice(done.length);
@@ -396,7 +399,7 @@ async function connectWebSocket() {
       const payload = JSON.parse(event.data);
       if (payload && payload.type === 'flushed') {
         if (flushResolver) {
-          flushResolver();
+          flushResolver(true);
         }
         return;
       }
