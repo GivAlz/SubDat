@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 
+let ackFlush = true;
 const sent = []; // control messages the fake server received (PCM frames as 'pcm')
 const swMessages = [];
 let listener = null;
@@ -26,6 +27,7 @@ class FakeWebSocket {
     const msg = JSON.parse(data);
     if (msg.type === 'config') return;
     sent.push(msg.type === 'flush' ? (msg.keepTail ? 'flush-keep' : 'flush') : msg.playheadSec !== undefined ? `playhead@${msg.playheadSec}` : `${msg.type}@${msg.currentTime}`);
+    if (msg.type === 'flush' && !ackFlush) return; // slow server: no ack yet
     if (msg.type === 'flush') setTimeout(() => this.onmessage?.({ data: '{"type":"flushed"}' }), 0);
   }
   close() {}
@@ -46,7 +48,8 @@ ctx.globalThis = ctx;
 vm.createContext(ctx);
 // offscreen.js is an ES module (imports the browser engine); this test only drives the native WebSocket path.
 const offscreenSrc = fs.readFileSync(new URL('../extension/offscreen/offscreen.js', import.meta.url), 'utf8')
-  .replace(/^import .*$/m, 'const BrowserEngine = null, downloadModel = null;');
+  .replace(/^import .*$/gm, '')
+  .concat('\nvar BrowserEngine = null, deleteModel = null, downloadModel = null, addRange, downsampleAudioBufferSliceToPcm16, indexMp3, nextSlice, sliceMp3;');
 vm.runInContext(offscreenSrc, ctx);
 
 const call = (message) => new Promise((resolve) => listener({ target: 'offscreen', ...message }, {}, resolve));
@@ -103,5 +106,14 @@ await call({ type: 'OFFSCREEN_MEDIA_SYNC', currentTime: 81, paused: false, playb
 await tick(1100);
 assert.equal(sent.at(-1), 'flush');
 assert.deepEqual(done(), [10, 12, 14.04, 30, 80, 82, 84]);
+
+// A flush the server has not acked (still transcribing: a slow machine) must not mark its audio
+// covered, or the panel says "Done" while text is still missing.
+ackFlush = false;
+await segment(200, 2);
+await call({ type: 'OFFSCREEN_MEDIA_SYNC', currentTime: 199, paused: false, playbackRate: 1 });
+await tick(4100);
+assert.equal(sent.at(-1), 'flush');
+assert.ok(!done().includes(200), 'unacked flush: not covered');
 
 console.log('MSE-STREAM-OK');
