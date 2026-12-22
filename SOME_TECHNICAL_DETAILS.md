@@ -41,12 +41,12 @@ Local Native ASR & Diarization Server (http://127.0.0.1:8765/health + ws://127.0
 ```
 
 ASR backends:
-- **macOS (Apple Silicon):** [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) (Swift + Metal GPU kernels, optional Neural Engine encoder), plus `cohere-asr.c`'s Metal library for the optional 2B model.
+- **macOS (Apple Silicon):** [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) (Swift + Metal GPU kernels, optional Neural Engine encoder), also for the optional 2B model once `setup.sh` has converted it (38–50× real time, against 15–18× with `cohere-asr.c`'s Metal library, which stays as the fallback).
 - **Linux / Windows (WSL2) / other systems:** [`antirez/cohere-asr.c`](https://github.com/antirez/cohere-asr.c) (C11 with OpenBLAS CPU, CUDA, ROCm, or Metal).
 
 At a glance:
 - **Two-tier streaming ASR with 10 ms word timestamps:** fast short-chunk tail passes (~300 ms cadence) for the live edge, long-context passes (~1200 ms) with LocalAgreement-2 word locking and word-boundary sliding windows (see [below](#two-tier-streaming--diarization-pipeline)).
-- **Runtime-switchable quality** (`qualityMode`: `nano` = Fast, `hybrid` = Balanced, `2b` = Max Live): Hybrid re-transcribes finalized pause and sliding-window commits with 2B for better final and `.srt` text. The 2B model (~4.3 GB) is **lazy-loaded** on first switch, so it costs no RAM while running Nano; without 2B weights both 2B modes fall back to Nano.
+- **Runtime-switchable quality** (`qualityMode`: `nano` = Fast, `hybrid` = Balanced, `2b` = Max Live): Hybrid re-transcribes finalized pause and sliding-window commits with 2B for better final and `.srt` text. The 2B model (~4.3 GB, or 2.2 GB converted on macOS) is **lazy-loaded** on first switch, so it costs no RAM while running Nano; without 2B weights both 2B modes fall back to Nano.
 - **Optional off-script filtering** (`scriptFilter`): drops cross-script hallucination tokens and pure punctuation when a specific language is selected.
 - **Adaptive noise-floor VAD:** a 50-frame rolling 20th-percentile energy tracker adapts to music, dialogue and ambient noise without clipping quiet speech.
 - **Broadcast 2-line × 42-char rolling subtitles** in a fullscreen-safe Shadow DOM overlay, exported as clean `.srt` (and `.txt`). Buffered and cached subtitles, known whole in advance, are shown centered in even lines, each sentence on its own line while the box has room, a page at a time that stays up long enough to read.
@@ -123,7 +123,8 @@ Diarization models are looked up in `~/.cache/subdat/` (`pyannote_segmentation_3
 
 - **On macOS (Apple Silicon, macOS 26+ / Xcode 26+):**
   - Clones `BradleyFarquharson/cohere-metal` into `vendor/cohere-metal` and `antirez/cohere-asr.c` into `vendor/cohere-asr.c`, at the commits pinned in `setup.sh` (an existing clone is moved to them)
-  - Builds `vendor/cohere-asr.c/libcohere_asr_metal.a` for built-in optional 2B support, then builds `server/mac/.build/release/subdat-mac`
+  - Builds `vendor/cohere-asr.c/libcohere_asr_metal.a` for the 2B fallback, then builds `server/mac/.build/release/subdat-mac`
+  - With `--with-2b`, converts the downloaded 2B weights once to `~/.cache/cohere-metal/full-q8` (`scripts/export_2b.py`, 8-bit encoder, 4-bit decoder). If that fails, 2B runs through `cohere-asr.c`
   - Exports Cohere Transcribe 2.0 Nano weights once to `~/.cache/cohere-metal/nano`
   - Installs `onnxruntime` into `vendor/cohere-metal/.venv` (if present) for neural diarization
 - **On Linux / WSL2 / other systems:**
@@ -140,7 +141,7 @@ Diarization models are looked up in `~/.cache/subdat/` (`pyannote_segmentation_3
 ./start-server.sh
 ```
 
-If `models/cohere-transcribe-2.0/config.json` is present (installed via `./setup.sh --with-2b`), `./start-server.sh` passes `--model-2b models/cohere-transcribe-2.0` on both macOS and other systems. The 2B model is lazy-loaded on first switch to Hybrid or 2B.
+If `models/cohere-transcribe-2.0/config.json` is present (installed via `./setup.sh --with-2b`), `./start-server.sh` passes `--model-2b models/cohere-transcribe-2.0`. On macOS `subdat-mac` looks for 2B itself: `~/.cache/cohere-metal/full-q8` first, then `models/cohere-transcribe-2.0`; `--model-2b` with either folder forces that one. The 2B model is lazy-loaded on first switch to Hybrid or 2B.
 
 - **macOS (`subdat-mac`):** `--port 8765`, `--host 127.0.0.1`, `--model-dir PATH`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--encoder gpu|ane`, `--no-keep-warm`, `--diarizer-model PATH`, `--diarizer-seg-model PATH`, `--ort-lib PATH`, `--no-segmentation`, `--no-diarization`, `-v` / `--verbose` (or `SUBDAT_VERBOSE=1`)
 - **Other (`subdat-server`):** `-d MODEL_DIR`, `--model-2b PATH` (or `COHERE_2B_DIR`), `--nano-only`, `--preload-2b`, `--port 8765`, `--host 127.0.0.1`, `-t THREADS`, `--diarizer-model PATH`, `--diarizer-seg-model PATH`, `--ort-lib PATH`, `--no-segmentation`, `--no-diarization`, `-v` / `--verbose` (or `SUBDAT_VERBOSE=1`)

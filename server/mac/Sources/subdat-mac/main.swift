@@ -11,7 +11,8 @@ Usage:
 Environment:
   COHERE_METAL_DIR      Nano model bundle directory (default: ~/.cache/cohere-metal/nano)
   COHERE_METAL_ENCODER  gpu (default) or ane (Neural Engine encoder)
-  COHERE_2B_DIR         Optional Cohere Transcribe 2.0 (2B) model directory for hybrid/2b quality modes
+  COHERE_2B_DIR         Optional Cohere Transcribe 2.0 (2B) model directory for hybrid/2b quality modes, converted
+                        (default: ~/.cache/cohere-metal/full-q8) or as downloaded
   SUBDAT_VERBOSE        Set to 1 to log per-pass diagnostics to stderr
 """
 
@@ -105,7 +106,7 @@ let loadMs = Double(DispatchTime.now().uptimeNanoseconds - loadStart) / 1e6
 let cohere2B = Cohere2BManager(explicitPath: model2BPath, disabled: nanoOnly)
 if nanoOnly {
     stderrPrint("[subdat-mac] Cohere 2B disabled (--nano-only)")
-} else if let path2B = cohere2B.modelPath {
+} else if let path2B = cohere2B.modelPaths.first {
     if preload2B {
         _ = cohere2B.ensureLoaded()
     } else {

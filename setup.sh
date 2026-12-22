@@ -52,6 +52,7 @@ Options:
   --skip-model               Build the server binary only without downloading/exporting weights
   --with-2b                  Also download the ~4.3 GB Cohere Transcribe 2.0 2B model into
                              models/cohere-transcribe-2.0 for Hybrid / Definitive 2B modes
+                             (macOS: also converts it for the faster Swift engine, 2.2 GB more)
   --backend blas|cuda|rocm   Force a specific cohere-asr.c backend on non-macOS systems
   --model nano|2b            Primary model variant to download for cohere-asr.c (default: nano)
   -y, --yes                  Non-interactive mode (accept defaults without prompting)
@@ -175,6 +176,14 @@ fetch_vendor() {
   git -C "${dir}" checkout -q --detach "${commit}"
 }
 
+# The Python packages that convert weights for cohere-metal
+install_export_tools() {
+  if [[ ! -d "${COHERE_METAL_DIR}/.venv" ]]; then
+    python3 -m venv "${COHERE_METAL_DIR}/.venv" || return
+  fi
+  "${COHERE_METAL_DIR}/.venv/bin/pip" install -r "${COHERE_METAL_DIR}/tools/requirements.txt"
+}
+
 if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
   echo "==> Detected macOS Apple Silicon — setting up cohere-metal + cohere-asr.c Metal (optional 2B)"
 
@@ -194,10 +203,7 @@ if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
       echo "==> Model weights already exported at ${CACHE_DIR}"
     else
       echo "==> Exporting Cohere Transcribe 2.0 Nano weights to ${CACHE_DIR} (one-time ~0.9 GB download)..."
-      if [[ ! -d "${COHERE_METAL_DIR}/.venv" ]]; then
-        python3 -m venv "${COHERE_METAL_DIR}/.venv"
-      fi
-      "${COHERE_METAL_DIR}/.venv/bin/pip" install -r "${COHERE_METAL_DIR}/tools/requirements.txt"
+      install_export_tools
       (cd "${COHERE_METAL_DIR}" && HF_HUB_DISABLE_XET=1 .venv/bin/python tools/export.py)
     fi
   else
@@ -241,6 +247,18 @@ if [[ "${SKIP_MODEL}" -eq 0 && "${WITH_2B}" -eq 1 && "${DOWNLOADED_2B}" -eq 0 ]]
   MODEL_2B_DIR="${MODELS_DIR}/cohere-transcribe-2.0"
   echo "==> Downloading Cohere Transcribe 2.0 (2B, ~4.3 GB) weights into ${MODEL_2B_DIR}..."
   python3 "${COHERE_ASR_DIR}/download_model.py" 2b -d "${MODEL_2B_DIR}"
+
+  if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
+    CONVERTED_2B_DIR="${HOME}/.cache/cohere-metal/full-q8"
+    if [[ -f "${CONVERTED_2B_DIR}/weights.bin" && -f "${CONVERTED_2B_DIR}/index.json" ]]; then
+      echo "==> 2B already converted at ${CONVERTED_2B_DIR}"
+    else
+      echo "==> Converting 2B for the faster Swift engine (one time, 2.2 GB more disk)..."
+      { "${COHERE_METAL_DIR}/.venv/bin/python" -c "import transformers, torch" 2>/dev/null || install_export_tools; } &&
+        "${COHERE_METAL_DIR}/.venv/bin/python" "${ROOT_DIR}/scripts/export_2b.py" ||
+        echo "    (conversion failed: 2B still works, about 3x slower. Run ./setup.sh --with-2b to try again)"
+    fi
+  fi
 fi
 
 if [[ "${SKIP_MODEL}" -eq 0 ]]; then

@@ -2,33 +2,32 @@ import CCohereAsr
 import CohereMetal
 import Foundation
 
-/// Manages optional Cohere Transcribe 2.0 (2B) weights via cohere-asr.c (Metal backend).
+/// Manages optional Cohere Transcribe 2.0 (2B) weights: converted for cohere-metal by scripts/export_2b.py (about 3x
+/// faster), or else as downloaded, through cohere-asr.c (Metal backend).
 /// Discovery runs at startup; actual GPU weight loading is lazy (on first switch to hybrid/2b
 /// mode, or eagerly if --preload-2b is passed). Calls to ensureLoaded() and transcribe()
 /// must be serialized on engineQueue (or run at startup before serving requests).
 final class Cohere2BManager {
-    let modelPath: String?
+    /// Model folders to try, best first.
+    let modelPaths: [String]
 
     private let stateLock = NSLock()
+    private var engine: Engine?
     private var ctx: OpaquePointer?
     private var hasWordTiming: Bool = false
 
     var isAvailable: Bool {
-        modelPath != nil
+        !modelPaths.isEmpty
     }
 
     var isLoaded: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return ctx != nil
+        return engine != nil || ctx != nil
     }
 
     init(explicitPath: String?, disabled: Bool) {
-        if disabled {
-            self.modelPath = nil
-            return
-        }
-        self.modelPath = Self.discoverModelPath(explicitPath: explicitPath)
+        modelPaths = disabled ? [] : Self.discoverModelPaths(explicitPath: explicitPath)
     }
 
     deinit {
@@ -42,15 +41,30 @@ final class Cohere2BManager {
     }
 
     func ensureLoaded() -> Bool {
-        stateLock.lock()
-        if ctx != nil {
-            stateLock.unlock()
-            return true
+        isLoaded || modelPaths.contains { path in
+            Self.isConverted(URL(fileURLWithPath: path)) ? loadConverted(path) : loadOriginal(path)
         }
-        stateLock.unlock()
+    }
 
-        guard let path = modelPath else { return false }
+    private func loadConverted(_ path: String) -> Bool {
+        stderrPrint("[subdat-mac] Loading Cohere 2B model from \(path)...")
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        do {
+            let loaded = try Engine(folder: URL(fileURLWithPath: path, isDirectory: true))
+            try? loaded.keepWarm() // the first pass compiles shaders
+            stateLock.lock()
+            engine = loaded
+            stateLock.unlock()
+        } catch {
+            stderrPrint("[subdat-mac] ERROR: Failed to load Cohere 2B model from \(path): \(error.localizedDescription)")
+            return false
+        }
+        let loadMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+        stderrPrint(String(format: "[subdat-mac] Loaded Cohere 2B (cohere-metal) in %.0f ms", loadMs))
+        return true
+    }
 
+    private func loadOriginal(_ path: String) -> Bool {
         stderrPrint("[subdat-mac] Loading Cohere 2B model from \(path)...")
         let t0 = DispatchTime.now().uptimeNanoseconds
 
@@ -96,9 +110,23 @@ final class Cohere2BManager {
         guard ensureLoaded() else { return nil }
 
         stateLock.lock()
+        let activeEngine = engine
         let activeCtx = ctx
         let timed = hasWordTiming
         stateLock.unlock()
+        if let activeEngine {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            do {
+                // A bundle without the word timestamp heads still gives the text.
+                let res = try (try? activeEngine.transcribe(samples, mode: mode, language: language, timestamps: timestamps))
+                    ?? activeEngine.transcribe(samples, mode: mode, language: language, timestamps: false)
+                let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+                return (res.text, res.words.map { ($0.text, $0.start, $0.end) }, wallMs)
+            } catch {
+                stderrPrint("[subdat-mac] ERROR: Cohere 2B transcription failed: \(error.localizedDescription)")
+                return nil
+            }
+        }
         guard let activeCtx else { return nil }
 
         let cleanFlag: Int32 = (mode == .clean) ? 1 : 0
@@ -142,16 +170,16 @@ final class Cohere2BManager {
 
     // MARK: - Model Directory Discovery
 
-    private static func discoverModelPath(explicitPath: String?) -> String? {
+    private static func discoverModelPaths(explicitPath: String?) -> [String] {
         // 1. Explicit --model-2b PATH
         if let explicit = explicitPath, !explicit.isEmpty {
             let expanded = (explicit as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
             if isValidModelDir(url) {
-                return url.path
+                return [url.path]
             }
             stderrPrint("[subdat-mac] WARNING: --model-2b path does not contain valid Cohere 2B weights: \(url.path)")
-            return nil
+            return []
         }
 
         // 2. $COHERE_2B_DIR environment variable
@@ -159,12 +187,19 @@ final class Cohere2BManager {
             let expanded = (envPath as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
             if isValidModelDir(url) {
-                return url.path
+                return [url.path]
             }
             stderrPrint("[subdat-mac] WARNING: COHERE_2B_DIR does not contain valid Cohere 2B weights: \(url.path)")
         }
 
-        // 3. Relative/parent search from CWD & executable directory for models/cohere-transcribe-2.0
+        // 3. The converted model, with the downloaded one as a fallback if it does not load
+        let converted = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/cohere-metal/full-q8", isDirectory: true)
+        return [isConverted(converted) ? converted.path : nil, discoverOriginalPath()].compactMap { $0 }
+    }
+
+    private static func discoverOriginalPath() -> String? {
+        // Relative/parent search from CWD & executable directory for models/cohere-transcribe-2.0
         var searchRoots: [URL] = [
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true).standardizedFileURL
         ]
@@ -184,7 +219,7 @@ final class Cohere2BManager {
             }
         }
 
-        // 4. ~/.cache/cohere-asr/cohere-transcribe-2.0
+        // ~/.cache/cohere-asr/cohere-transcribe-2.0
         let cacheDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/cohere-asr/cohere-transcribe-2.0", isDirectory: true)
             .standardizedFileURL
@@ -213,7 +248,14 @@ final class Cohere2BManager {
         return nil
     }
 
+    private static func isConverted(_ url: URL) -> Bool {
+        ["weights.bin", "index.json"].allSatisfy {
+            FileManager.default.fileExists(atPath: url.appendingPathComponent($0).path)
+        }
+    }
+
     private static func isValidModelDir(_ url: URL) -> Bool {
+        if isConverted(url) { return true }
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
