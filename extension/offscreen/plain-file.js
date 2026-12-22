@@ -6,6 +6,7 @@
 
 export const MIN_SLICE_SEC = 8; // at the playhead: words must appear soon even on a slow machine
 export const MAX_SLICE_SEC = 180; // far ahead (or behind): fewer round trips; bounds the decoded buffer
+export const RUN_GAP_SEC = 0.3; // audio starting this close to where the last piece ended continues it
 const GAP_EPS = 0.1; // frame alignment leaves < 1 frame (26 ms) between neighbouring slices
 
 // Slice length for audio `distanceSec` ahead of the playhead: half the distance, so the margin
@@ -51,6 +52,60 @@ export function nextSlice({ playheadSec, durationSec, done }) {
   }
   const behind = firstGap(done, 0, ph);
   return behind ? { startSec: behind.start, endSec: Math.min(behind.limit, behind.start + MAX_SLICE_SEC) } : null;
+}
+
+// Widens a slice that starts or ends where earlier audio was cut (a jump, a stopped session) by
+// EDGE_PAD_SEC into that audio, so the word cut there is heard whole; the cue merge (joinCues in
+// subtitle-cache.js) drops what is then transcribed twice. runEndSec: where the previous slice ended: a
+// slice that continues it is not an edge.
+export const EDGE_PAD_SEC = 2;
+export function padSlice({ startSec, endSec }, { done, runEndSec = null }) {
+  const continues = runEndSec !== null && Math.abs(startSec - runEndSec) <= RUN_GAP_SEC;
+  const before = !continues && done.find(([a, b]) => a < startSec && Math.abs(b - startSec) <= RUN_GAP_SEC);
+  const after = done.find(([a, b]) => b > endSec && Math.abs(a - endSec) <= RUN_GAP_SEC);
+  return {
+    startSec: before ? Math.max(before[0], startSec - EDGE_PAD_SEC) : startSec,
+    endSec: after ? Math.min(after[1], endSec + EDGE_PAD_SEC) : endSec
+  };
+}
+
+// The same for a video: its player hands over each piece of audio once, so keep 2 s at both ends of every
+// run (audio streamed without a break) and add them when a later segment fills in next to it.
+// Audio: 16 kHz mono PCM16 bytes.
+const PCM_BYTES_PER_SEC = 32000;
+const MAX_EDGES = 64; // 64 KB each
+export class RunEdges {
+  constructor() {
+    this.done = [];
+    this.heads = []; // { sec, pcm }: the first audio of a run, from sec
+    this.tails = []; // the last audio of a run, up to sec
+    this.last = null; // the current run's tail so far
+  }
+
+  // item { startSec, durationSec, pcmBytes } -> the same, widened where it meets the cut end of another run.
+  widen(item) {
+    const endSec = item.startSec + item.durationSec;
+    const want = padSlice({ startSec: item.startSec, endSec }, { done: this.done, runEndSec: this.last?.sec ?? null });
+    const near = (list, sec) => list.findLast((e) => Math.abs(e.sec - sec) <= RUN_GAP_SEC)?.pcm;
+    if (this.last && Math.abs(item.startSec - this.last.sec) > RUN_GAP_SEC) { // a jump: that run ends here
+      this.tails = [...this.tails, this.last].slice(-MAX_EDGES);
+      this.last = null;
+    }
+    const before = want.startSec < item.startSec ? near(this.tails, item.startSec) : null;
+    const after = want.endSec > endSec ? near(this.heads, endSec) : null;
+    const edge = EDGE_PAD_SEC * PCM_BYTES_PER_SEC;
+    if (!this.last) this.heads = [...this.heads, { sec: item.startSec, pcm: item.pcmBytes.slice(0, edge) }].slice(-MAX_EDGES);
+    this.last = { sec: endSec, pcm: item.pcmBytes.slice(-edge) };
+    this.done = addRange(this.done, item.startSec, endSec);
+    if (!before && !after) return item;
+    const beforeSec = (before?.length || 0) / PCM_BYTES_PER_SEC;
+    return {
+      ...item,
+      startSec: item.startSec - beforeSec,
+      durationSec: beforeSec + item.durationSec + (after?.length || 0) / PCM_BYTES_PER_SEC,
+      pcmBytes: concat([before, item.pcmBytes, after].filter(Boolean))
+    };
+  }
 }
 
 // nextSlice while the file is still downloading: only its first `availableSec` can be decoded. Null = wait

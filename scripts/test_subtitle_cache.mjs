@@ -44,6 +44,39 @@ assert.deepEqual(texts(r), ['twenty seconds of words', 'next']);
 r = upsertCueIntoList(r.cues, cue(80, 90.1, 'before'));
 assert.deepEqual(texts(r), ['before', 'twenty seconds of words', 'next']);
 
+// A gap filled after a jump, transcribed ~2 s past both edges: cut words come out whole, once.
+{
+  // 'text@start-end ...' -> cue with word times
+  const timed = (spec, glue = ' ') => {
+    const words = spec.split(' ').map((w) => {
+      const [, text, start, end] = /^(.+)@([\d.]+)-([\d.]+)$/.exec(w);
+      return { text, start: Number(start), end: Number(end), speakerId: 0 };
+    });
+    return { startSec: words[0].start, endSec: words.at(-1).end, text: words.map((w) => w.text).join(glue), words };
+  };
+  const join = (...cues) => cues.reduce((list, c) => upsertCueIntoList(list, c).cues, []);
+  const said = (list) => list.map((c) => c.text).join(' | ');
+  const first = timed('we@57-57.3 talked@57.4-57.9 about@58-58.4 the@58.5-58.7 whole@58.8-59.2 epi@59.6-60'); // cut in "episode"
+  const island = timed('sis@100-100.3 is@100.5-100.7 not@100.8-101.1 over@101.2-101.6 yet@101.7-102 folks@102.2-102.8'); // starts in "crisis"
+  const fill = timed('bout@58.1-58.4 the@58.5-58.7 whole@58.8-59.2 episode@59.6-60.3 and@61-61.2 the@99-99.2 crisis@99.4-100.3 is@100.5-100.7 not@100.8-101.1 over@101.3-101.7 ye@101.8-102');
+  const want = 'we talked about the whole | episode and the crisis is not | over yet folks';
+  for (const order of [[first, island, fill], [island, first, fill], [fill, first, island], [first, fill, island]]) {
+    const got = said(join(...order)).replaceAll(' | ', ' ');
+    assert.equal(got, want.replaceAll(' | ', ' '));
+  }
+  assert.ok(join(first, island, fill).every((c) => c.words.map((w) => w.text).join(' ') === c.text && c.startSec === c.words[0].start));
+
+  // Both passes heard different words around the edge: change over in the middle, no gap, no double.
+  assert.equal(said(join(timed('o@7-7.4 a@10-10.4 b@10.5-10.9 x@11-11.4 y@11.5-11.9'), timed('p@10.1-10.4 q@10.5-10.9 c@11-11.4 d@11.5-11.9 e@12-12.4'))), 'o a b | c d e');
+  // Real repeats are kept: said twice in one pass, or across two cues that only touch.
+  assert.equal(said(join(timed('oh@9-9.3 no@10-10.2 no@10.3-10.5 wait@10.7-11'), timed('no@10-10.2 no@10.3-10.5 wait@10.7-11 stop@11.2-11.6'))), 'oh no no | wait stop');
+  assert.equal(said(join(timed('you@8-8.3 say@8.4-8.7 no@8.8-9.1'), timed('No@9.1-9.3 maybe@9.4-9.9'))), 'you say no | No maybe');
+  // No spaces between words (Chinese, Japanese): the text keeps its form.
+  assert.equal(said(join(timed('今日@1-1.4 は@1.5-1.7 天@2-2.2', ''), timed('は@1.5-1.7 天気@2-2.5 が@2.6-2.8', ''))), '今日は | 天気が');
+  // A fill that repeats what is there adds nothing.
+  assert.equal(said(join(timed('one@1-1.5 two@2-2.5 three@3-3.5'), timed('two@2-2.5 three@3-3.9'))).replaceAll(' | ', ' '), 'one two three');
+}
+
 // clearCaches: a film is cleared in every language (Auto caches it as "auto" until the language
 // is detected, then e.g. "de"), other films stay; null clears everything. Both stores.
 {

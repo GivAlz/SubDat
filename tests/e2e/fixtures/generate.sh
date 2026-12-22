@@ -66,3 +66,8 @@ ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a aac -b:a 32k podcast-long.m4a
 ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a libopus -b:a 24k podcast-long.opus
 ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a libvorbis -q:a 0 podcast-long.ogg ||
   ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a vorbis -strict -2 -ac 2 podcast-long.ogg
+# jump-edges.test.mjs: 22 s, 1 s tones at 7.5 s (across the 8 s segment boundary) and 18.5 s.
+rm -rf edges && mkdir edges
+ffmpeg -loglevel error -f lavfi -i "aevalsrc='0.5*(between(t,7.5,8.5)*sin(2*PI*900*t)+between(t,18.5,19.5)*sin(2*PI*1700*t))':s=44100:d=22" \
+  -c:a aac -b:a 64k -ac 1 -vn -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_type fmp4 \
+  -hls_fmp4_init_filename init.mp4 -hls_segment_filename "edges/seg%d.m4s" edges/index.m3u8

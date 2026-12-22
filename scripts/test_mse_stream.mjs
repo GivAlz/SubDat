@@ -45,6 +45,7 @@ const ctx = {
   setTimeout, clearTimeout, performance, Promise, console
 };
 ctx.globalThis = ctx;
+Object.assign(ctx, await import('../extension/offscreen/plain-file.js')); // offscreen.js's own imports are stripped below
 vm.createContext(ctx);
 // offscreen.js is an ES module (imports the browser engine); this test only drives the native WebSocket path.
 const offscreenSrc = fs.readFileSync(new URL('../extension/offscreen/offscreen.js', import.meta.url), 'utf8')

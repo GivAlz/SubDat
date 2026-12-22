@@ -8,7 +8,7 @@
  * Without the native server, a BrowserEngine (in-browser model) stands in for the WebSocket.
  */
 
-import { addRange, downsampleAudioBufferSliceToPcm16, indexAudio, mp4IndexOffset, nextSlice, nextStreamSlice } from './plain-file.js';
+import { addRange, downsampleAudioBufferSliceToPcm16, indexAudio, mp4IndexOffset, nextSlice, nextStreamSlice, padSlice, RUN_GAP_SEC, RunEdges } from './plain-file.js';
 import { BrowserEngine, deleteModel, downloadModel } from './browser-engine.js';
 
 let activeStream = null;
@@ -43,7 +43,7 @@ let msePlayhead = null; // { sec, paused, rate, at }: the video position (OFFSCR
 let plainFileAbort = null;
 let plainFileEof = false;
 let plainFileUrl = ''; // the file this session transcribes ('' = the player's MSE segments)
-const MSE_CONTIGUOUS_SEC = 0.3;
+let mseEdges = new RunEdges();
 // Longest studio chunk (28 s) + the server's 3 s margin + time to transcribe it.
 const MSE_IDLE_FLUSH_LEAD_SEC = 34;
 // The open tail a keepTail flush leaves (<= 3 s) + time to transcribe it.
@@ -172,11 +172,13 @@ async function processMseQueue() {
   mseProcessing = true;
   try {
     while (!intentionalStop && mseMode && ws && ws.readyState === WebSocket.OPEN && mseQueue.length > 0) {
-      const item = mseQueue.shift();
+      let item = mseQueue.shift();
       if (!item || item.gen !== mseGeneration) continue;
       if (!item.pcmBytes || item.pcmBytes.byteLength < 640) continue;
+      // Next to a cut left by a jump: some audio from the other side too (plain files: padSlice).
+      if (!plainFileUrl) item = mseEdges.widen(item);
 
-      const contiguous = mseRunEndSec !== null && Math.abs(item.startSec - mseRunEndSec) <= MSE_CONTIGUOUS_SEC;
+      const contiguous = mseRunEndSec !== null && Math.abs(item.startSec - mseRunEndSec) <= RUN_GAP_SEC;
       if (!contiguous) {
         await flushMseRun();
         if (intentionalStop || item.gen !== mseGeneration || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -545,6 +547,7 @@ async function stopCaptureInternal(notifyEnded = false) {
   mseMode = false;
   mseQueue = [];
   mseGeneration += 1;
+  mseEdges = new RunEdges();
   plainFileAbort?.abort();
   plainFileAbort = null;
   plainFileEof = false;
@@ -791,6 +794,7 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
     // Cached ranges count as done (nothing to decode); the rest is taken from the playhead forward,
     // then the part before the playhead (a skipped intro), so the whole file ends up transcribed.
     let done = [];
+    let runEndSec = null;
     for (const r of coveredRanges) if (Array.isArray(r) && r.length >= 2 && r[1] > r[0]) done = addRange(done, r[0], r[1]);
     for (;;) {
       if (stopped()) return;
@@ -810,7 +814,8 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
 
       let slice = null;
       try {
-        slice = await decodeSlice(next.startSec, next.endSec);
+        const padded = padSlice(next, { done, runEndSec });
+        slice = await decodeSlice(padded.startSec, padded.endSec);
       } catch {
         // one undecodable slice (e.g. a corrupt frame) must not stop the episode: count it as done
       }
@@ -818,6 +823,7 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
       done = addRange(done, slice ? slice.startSec : next.startSec, doneEnd);
       if (!slice || slice.pcm.byteLength < 640 || stopped()) continue;
 
+      runEndSec = doneEnd;
       mseQueue.push({ startSec: slice.startSec, durationSec: slice.durationSec, pcmBytes: slice.pcm, gen });
       processMseQueue();
     }
@@ -935,6 +941,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (mseMode) console.debug('[subdat] mse reset: dropped', mseQueue.length, 'queued segments');
         mseQueue = [];
         mseGeneration += 1;
+        mseEdges = new RunEdges();
         plainFileAbort?.abort();
         plainFileAbort = null;
         plainFileEof = false;

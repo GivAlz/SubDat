@@ -147,6 +147,25 @@ const beepsSetup = (url) =>
   'window.__playerAhead = 10;' +
   `window.__playerOffset = ${Number(url.searchParams.get('offset')) || 0};`;
 
+// A paused video whose player appends only the 2 s segments (fixtures/edges) the test asks for: __append(4, 5).
+const manualPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>Mock manual video</title></head>
+<body style="margin:0;background:#111"><video muted width="960" height="540"></video><script>
+(async () => {
+  const video = document.querySelector('video');
+  const ms = new MediaSource();
+  video.src = URL.createObjectURL(ms);
+  await new Promise((r) => ms.addEventListener('sourceopen', r, { once: true }));
+  const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  ms.duration = 22;
+  const add = async (name) => {
+    const buf = await (await fetch('/fixtures/edges/' + name)).arrayBuffer();
+    await new Promise((r) => { sb.addEventListener('updateend', r, { once: true }); sb.appendBuffer(buf); });
+  };
+  await add('init.mp4');
+  window.__append = async (...segs) => { for (const i of segs) await add('seg' + i + '.m4s'); };
+})();
+</script></body></html>`;
+
 // Media segments appended in pieces, like YouTube (mse-chunked.test.mjs): ?fixture=webm (YouTube's
 // WebM/Opus, 10 s Clusters) or beeps (fMP4), ?first=<bytes>&chunk=<bytes>.
 const chunkedSetup = (url) =>
@@ -243,6 +262,7 @@ export async function startMockServer() {
     }
     if (url.pathname === '/page' || url.pathname === '/player') return send(200, 'text/html', playerPage('Mock Mediathek video'));
     if (url.pathname === '/beeps') return send(200, 'text/html', playerPage('Mock beeps video', beepsSetup(url)));
+    if (url.pathname === '/manual') return send(200, 'text/html', manualPage());
     if (url.pathname === '/chunked') return send(200, 'text/html', playerPage('Mock chunked video', chunkedSetup(url)));
     if (url.pathname === '/preroll') return send(200, 'text/html', playerPage('Mock video with a pre-roll ad', prerollSetup()));
     if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));

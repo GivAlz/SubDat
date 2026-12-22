@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
-  MIN_SLICE_SEC, MAX_SLICE_SEC, sliceSecFor, addRange, nextSlice, nextStreamSlice, indexMp3, sliceMp3, indexAudio, mp4IndexOffset
+  MIN_SLICE_SEC, MAX_SLICE_SEC, sliceSecFor, addRange, nextSlice, nextStreamSlice, padSlice, EDGE_PAD_SEC, RunEdges, indexMp3, sliceMp3, indexAudio, mp4IndexOffset
 } from '../extension/offscreen/plain-file.js';
 
 // Synthetic MPEG1 Layer III file: 44.1 kHz, 64 kbps frames (208 bytes), 1152 samples each.
@@ -271,6 +271,34 @@ for (const ext of ['mp3', 'm4a', 'opus', 'ogg', 'wav']) {
   for (let s; (s = nextSlice({ playheadSec: 100.7, durationSec: full.duration, done }));) step(s, full);
   assert.ok(done.length === 1 && done[0][0] < 0.1 && done[0][1] > full.duration - 0.2, `${ext} covers ${JSON.stringify(done)}`);
   assert.ok(overlapSec(slices) < 3, `${ext} overlap ${overlapSec(slices)}`); // at most a page per jump
+}
+
+// 10. a slice next to audio cut by a jump reaches into it; one that continues the previous slice, or starts
+//     where the listener landed, does not.
+{
+  const done = [[0, 60], [100, 101], [360, 480]];
+  assert.deepEqual(padSlice({ startSec: 60, endSec: 68 }, { done, runEndSec: 480 }), { startSec: 60 - EDGE_PAD_SEC, endSec: 68 });
+  assert.deepEqual(padSlice({ startSec: 60, endSec: 68 }, { done, runEndSec: 60 }), { startSec: 60, endSec: 68 });
+  assert.deepEqual(padSlice({ startSec: 200, endSec: 208 }, { done }), { startSec: 200, endSec: 208 });
+  assert.deepEqual(padSlice({ startSec: 300, endSec: 360 }, { done, runEndSec: 300 }), { startSec: 300, endSec: 360 + EDGE_PAD_SEC });
+  assert.deepEqual(padSlice({ startSec: 101, endSec: 109 }, { done }), { startSec: 100, endSec: 109 }); // not past the start of a short piece
+  assert.deepEqual(padSlice({ startSec: 0, endSec: 8 }, { done: [] }), { startSec: 0, endSec: 8 });
+}
+
+// 11. a video's segments, each handed over once: 0-8, jump to 16-20, back to fill 8-16. The fill gets 2 s
+//     from both neighbours, nothing else changes. Audio: each byte holds its own second.
+{
+  const seg = (startSec, durationSec = 2) => ({
+    startSec, durationSec, gen: 1, pcmBytes: Uint8Array.from({ length: durationSec * 32000 }, (_, i) => startSec + Math.floor(i / 32000))
+  });
+  const edges = new RunEdges();
+  const out = [0, 2, 4, 6, 16, 18, 8, 10, 12, 14, 20].map((t) => edges.widen(seg(t)));
+  assert.deepEqual(out.map((x) => [x.startSec, x.durationSec]),
+    [[0, 2], [2, 2], [4, 2], [6, 2], [16, 2], [18, 2], [6, 4], [10, 2], [12, 2], [14, 4], [18, 4]]);
+  for (const x of out) {
+    assert.equal(x.pcmBytes.length, x.durationSec * 32000);
+    for (let s = 0; s < x.durationSec; s += 1) assert.equal(x.pcmBytes[s * 32000 + 5], x.startSec + s);
+  }
 }
 
 console.log('plain-file: all checks passed');
