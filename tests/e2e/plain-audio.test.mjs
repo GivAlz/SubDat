@@ -308,6 +308,145 @@ test('(h) skipping ahead: transcribes from the playhead first, then the skipped 
   }
 });
 
+// Buffer Transcribe on podcast-long (150 s, a 1 s beep at 5 s, 15 s ... 145 s) in format `ext`, of which
+// only the first ~40% has downloaded so far (mock.slow.upTo() lets more through). The .m4a stops a little
+// earlier: at 40% the download ends inside a beep, and a jump there hears it as two halves.
+async function onSlowEpisode(ext, run) {
+  asr.log.length = 0;
+  asr.heard.clear();
+  mock.slow.upTo(ext === 'm4a' ? 0.37 : 0.4);
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?slow=${ext}`);
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+    const popup = await openPopup(browser, worker);
+    const start = async () => {
+      await waitFor(
+        () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+        'Buffer Transcribe offer'
+      );
+      await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    };
+    const beeps = () => asr.log.filter((m) => m.heard).map((m) => m.startSec);
+    await start();
+    await waitFor(() => beeps().length >= 4, 'subtitles while the download is stalled at 40%', 15000);
+    assert.ok(beeps().every((t) => t < 80), `only the downloaded part: ${beeps()}`);
+    await run({
+      worker,
+      popup,
+      start,
+      beeps,
+      cues: () => worker.evaluate(async () => (await chrome.storage.session.get('transcript')).transcript.map((c) => c.startSec)),
+      jumpTo: (sec) => frame.evaluate(async (t) => {
+        const a = document.querySelector('audio');
+        a.currentTime = t;
+        await new Promise((r) => (a.seeking ? a.addEventListener('seeked', r, { once: true }) : r()));
+      }, sec),
+      waitDone: () => waitFor(
+        () => popup.evaluate(() => document.getElementById('latency-chip').textContent.trim() === 'Done'),
+        'the whole file to reach Done',
+        30000
+      )
+    });
+  } finally {
+    mock.slow.upTo(1);
+    await browser.close();
+  }
+}
+
+function assertEveryBeepOnce(starts) {
+  assert.equal(starts.length, 15, `beeps: ${JSON.stringify(starts)}`);
+  starts.forEach((t, i) => assert.ok(Math.abs(t - (5 + 10 * i)) < 0.6, `beep ${i} at ${t}, expected ~${5 + 10 * i}`));
+}
+
+test('(j) still downloading: clearing the cache starts the file over', async () => {
+  await onSlowEpisode('mp3', async ({ popup, cues, waitDone }) => {
+    const before = mock.slow.downloads;
+    await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'CLEAR_TITLE_CACHE' }));
+    await waitFor(() => mock.slow.downloads > before, 'the file to be fetched again');
+    await waitFor(async () => (await cues()).length >= 4, 'subtitles again after the clear', 15000);
+    mock.slow.upTo(1);
+    await waitDone();
+    assertEveryBeepOnce(await cues());
+  });
+});
+
+// Transcribed from 0 to where the download is, then the listener jumps ahead of it: the audio from there on
+// comes next, and the holes (skipped middle) are filled last. Nothing lost, nothing transcribed twice.
+for (const ext of ['mp3', 'm4a', 'opus', 'ogg', 'wav']) {
+  test(`(k) ${ext} still downloading, jump past the download: start, then the new position, then the hole`, async () => {
+    await onSlowEpisode(ext, async ({ beeps, cues, jumpTo, waitDone }) => {
+      const first = beeps().length;
+      await jumpTo(100);
+      await new Promise((r) => setTimeout(r, 1500)); // position reaches the offscreen page
+      mock.slow.upTo(0.85);
+      await waitFor(() => beeps().some((t) => t >= 100), 'subtitles at the new position, download still running', 15000);
+      mock.slow.upTo(1);
+      await waitDone();
+      const order = beeps();
+      const jump = order.findIndex((t) => t >= 100);
+      const hole = order.findIndex((t, i) => i > jump && t < 100);
+      assert.ok(jump >= first && hole > jump, `start, new position, hole: ${JSON.stringify(order)}`);
+      assert.ok(order.slice(jump, hole).at(-1) > 140, `everything ahead before the hole: ${JSON.stringify(order)}`);
+      assertEveryBeepOnce([...order].sort((a, b) => a - b));
+      assertEveryBeepOnce(await cues());
+    });
+  });
+}
+
+test('(l) stopped with only parts transcribed (0-1 min, then from 100 s): starting again transcribes just the rest', async () => {
+  await onSlowEpisode('mp3', async ({ worker, popup, start, beeps, cues, jumpTo, waitDone }) => {
+    await jumpTo(100);
+    await new Promise((r) => setTimeout(r, 1500));
+    mock.slow.upTo(0.85);
+    await waitFor(() => beeps().some((t) => t >= 100), 'subtitles at the new position', 15000);
+    await popup.evaluate(() => document.getElementById('toggle-btn').click()); // Stop
+    await waitFor(() => worker.evaluate(async () => (await chrome.storage.session.get('captureState')).captureState === 'idle'), 'stopped');
+
+    asr.log.length = 0;
+    mock.slow.upTo(1);
+    await start();
+    await waitDone();
+    assert.ok(beeps().every((t) => t > 50), `the first minute is not transcribed again: ${JSON.stringify(beeps())}`);
+    assertEveryBeepOnce(await cues());
+  });
+});
+
+// Several jumps while the file downloads leave islands of transcribed audio (like 0-1 min and 6-8 min of
+// an episode): everything between and after them must be filled in, each second once.
+test('(m) jumping around while buffering: every gap is filled in the end', async () => {
+  await onSlowEpisode('mp3', async ({ beeps, cues, jumpTo, waitDone }) => {
+    const count = () => beeps().length;
+    const jump = async (sec) => {
+      await jumpTo(sec);
+      await new Promise((r) => setTimeout(r, 1500)); // position reaches the offscreen page
+    };
+    await jump(100); // not downloaded yet
+    const start = count(); // island 1: 0 to ~1 min
+    mock.slow.upTo(0.85);
+    await waitFor(() => beeps().some((t) => t > 110), 'island 2: from 100 s to where the download is', 15000);
+    const second = count();
+    await jump(70); // back, between the islands
+    await waitFor(() => beeps().some((t) => t > 90 && t < 100), 'island 3: 70 to 100 s', 15000);
+    const third = count();
+    const order = beeps();
+    assert.ok(order.slice(0, start).every((t) => t < 62), `start: ${JSON.stringify(order)}`);
+    assert.ok(order.slice(start, second).every((t) => t >= 100), `after the first jump: ${JSON.stringify(order)}`);
+    assert.ok(order.slice(second, third).every((t) => t >= 70 && t < 100), `after the second: ${JSON.stringify(order)}`);
+    assert.ok(third < 15 && !order.some((t) => t > 62 && t < 70), `a hole is left at 65 s: ${JSON.stringify(order)}`);
+
+    mock.slow.upTo(1);
+    await waitDone();
+    assertEveryBeepOnce(beeps().sort((a, b) => a - b)); // heard once each: nothing transcribed twice
+    assertEveryBeepOnce(await cues());
+    assert.ok(asr.heard.size >= 1480, `all 150 s sent, got ${asr.heard.size * 0.1} s`);
+  });
+});
+
 async function withOverlayShadow(page, fn, ...args) {
   const cdp = await page.createCDPSession();
   try {

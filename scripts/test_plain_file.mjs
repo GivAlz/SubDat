@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
-  MIN_SLICE_SEC, MAX_SLICE_SEC, sliceSecFor, addRange, nextSlice, indexMp3, sliceMp3
+  MIN_SLICE_SEC, MAX_SLICE_SEC, sliceSecFor, addRange, nextSlice, nextStreamSlice, indexMp3, sliceMp3, indexAudio, mp4IndexOffset
 } from '../extension/offscreen/plain-file.js';
 
 // Synthetic MPEG1 Layer III file: 44.1 kHz, 64 kbps frames (208 bytes), 1152 samples each.
@@ -177,6 +177,100 @@ for (const ph of [-5, 99999, NaN, undefined]) {
     const real = fs.readFileSync(new URL(`../tests/e2e/fixtures/${file}`, import.meta.url));
     assert.ok(Math.abs(indexMp3(ab(real)).duration - sec) < 0.3, `${file} duration`);
   }
+}
+
+// 6. random bytes with stray sync words (what an .m4a looks like) are not an MP3.
+{
+  let x = 1;
+  const noise = Uint8Array.from({ length: 4e6 }, () => (x = (x * 48271) % 2147483647) >> 8 & 0xff);
+  assert.equal(indexMp3(noise.buffer), null);
+}
+
+// 7. still downloading: a prefix has the same frames as the whole file; slices wait for enough audio, never
+//    go behind the playhead, and streaming + finishing covers the file once.
+{
+  const data = ab(fakeMp3(300));
+  const full = indexMp3(data);
+  for (const len of [5000, 100001, 1000000]) {
+    const part = indexMp3(data, len);
+    assert.deepEqual([...part.offsets], [...full.offsets.subarray(0, part.offsets.length)]);
+    assert.ok(part.offsets.at(-1) <= len);
+  }
+  assert.equal(indexMp3(data, 100), null);
+  assert.equal(nextStreamSlice({ playheadSec: 0, availableSec: 3, done: [] }), null); // too short yet
+  assert.deepEqual(nextStreamSlice({ playheadSec: 0, availableSec: 9, done: [] }), { startSec: 0, endSec: MIN_SLICE_SEC });
+  assert.equal(nextStreamSlice({ playheadSec: 200, availableSec: 100, done: [] }), null); // skipped past the download
+  assert.equal(nextStreamSlice({ playheadSec: 50, availableSec: 100, done: [[50, 100]] }), null); // the intro waits
+  assert.deepEqual(nextStreamSlice({ playheadSec: 0, availableSec: 100, done: [[0, 10], [12, 60]] }), { startSec: 10, endSec: 12 }); // hole between cached ranges
+  let done = [];
+  const slices = [];
+  for (let got = 0; got < 300; got += 5) {
+    for (let s; (s = nextStreamSlice({ playheadSec: 100, availableSec: got, done })); done = addRange(done, s.startSec, s.endSec)) slices.push(s);
+  }
+  assert.ok(slices.length > 1 && slices[0].startSec === 100);
+  const rest = run({ duration: 300, playhead: () => 100, done });
+  assert.ok(covers([...slices, ...rest.slices], 300));
+  assert.ok(overlapSec([...slices, ...rest.slices]) < 1e-6);
+}
+
+// 8. the listener jumped around: 0-1 min and 6-8 min are transcribed, the playhead is at 7 min. The rest of
+//    the file is filled: ahead first (8 min on), then the hole (1-6 min), nothing twice.
+for (const streamed of [false, true]) {
+  const cached = [[0, 60], [360, 480]];
+  let done = cached;
+  const slices = [];
+  if (streamed) { // the same while the download goes on
+    for (let got = 0; got <= 900; got += 30) {
+      for (let s; (s = nextStreamSlice({ playheadSec: 420, availableSec: got, done })); done = addRange(done, s.startSec, s.endSec)) slices.push(s);
+    }
+    assert.ok(slices.length && slices.every((s) => s.startSec >= 480));
+  }
+  slices.push(...run({ duration: 900, playhead: () => 420, done }).slices);
+  assert.equal(slices[0].startSec, 480);
+  const hole = slices.findIndex((s) => s.startSec < 480);
+  assert.equal(slices[hole].startSec, 60);
+  assert.ok(slices.slice(hole).every((s) => s.startSec >= 60 && s.endSec <= 360));
+  const all = [...slices, ...cached.map(([startSec, endSec]) => ({ startSec, endSec }))];
+  assert.ok(covers(all, 900));
+  assert.ok(overlapSec(all) < 1e-6);
+}
+
+// 9. every format: cut from a half-downloaded file, contiguous slices, whole file covered; planner terminates
+//    on formats whose cuts are coarse (Ogg pages).
+for (const ext of ['mp3', 'm4a', 'opus', 'ogg', 'wav']) {
+  let data;
+  if (ext === 'wav') {
+    const rate = 16000;
+    data = new ArrayBuffer(44 + 150 * rate * 2);
+    const b = Buffer.from(data);
+    b.write('RIFF', 0); b.writeUInt32LE(data.byteLength - 8, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16);
+    b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28);
+    b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(data.byteLength - 44, 40);
+  } else data = ab(fs.readFileSync(new URL(`../tests/e2e/fixtures/podcast-long.${ext}`, import.meta.url)));
+  const size = data.byteLength;
+  const full = indexAudio(data);
+  assert.ok(Math.abs(full.duration - 150) < 0.5, `${ext} duration ${full.duration}`);
+  const tail = mp4IndexOffset(data, size >> 1);
+  assert.equal(tail !== null, ext === 'm4a', ext);
+  if (ext === 'm4a') assert.equal(indexAudio(data, size >> 1), null); // its index is at the end...
+  const half = indexAudio(data, size >> 1, tail ?? Infinity); // ...and usable once fetched ahead
+  assert.ok(half.duration > 40 && half.duration < 110, `${ext} half: ${half.duration}`);
+  assert.deepEqual(half.slice(data, 10, 20), full.slice(data, 10, 20), ext);
+  for (const len of [0, 10, 40, 200, 1000]) indexAudio(data, len); // too little to tell: must not throw
+
+  let done = [];
+  const slices = [];
+  const step = (s, index) => {
+    const x = index.slice(data, s.startSec, s.endSec);
+    assert.ok(x.durationSec > 0 && x.startSec <= s.startSec + 0.05, `${ext} ${JSON.stringify(s)} -> ${x.startSec}`);
+    slices.push({ startSec: x.startSec, endSec: x.startSec + x.durationSec });
+    done = addRange(done, x.startSec, x.startSec + x.durationSec);
+    assert.ok(slices.length < 200, `${ext}: planner loops`);
+  };
+  for (let s; (s = nextStreamSlice({ playheadSec: 30.3, availableSec: half.duration, done }));) step(s, half);
+  for (let s; (s = nextSlice({ playheadSec: 100.7, durationSec: full.duration, done }));) step(s, full);
+  assert.ok(done.length === 1 && done[0][0] < 0.1 && done[0][1] > full.duration - 0.2, `${ext} covers ${JSON.stringify(done)}`);
+  assert.ok(overlapSec(slices) < 3, `${ext} overlap ${overlapSec(slices)}`); // at most a page per jump
 }
 
 console.log('plain-file: all checks passed');

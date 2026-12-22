@@ -61,3 +61,8 @@ for (; p < b.length; p = el(p).end) {
 '
 rm webm/full.webm
 du -sh webm
+# podcast-long.mp3 in the other plain-file formats (the .m4a keeps its index at the end, ffmpeg's default).
+ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a aac -b:a 32k podcast-long.m4a
+ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a libopus -b:a 24k podcast-long.opus
+ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a libvorbis -q:a 0 podcast-long.ogg ||
+  ffmpeg -loglevel error -y -i podcast-long.mp3 -c:a vorbis -strict -2 -ac 2 podcast-long.ogg

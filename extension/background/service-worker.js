@@ -2887,7 +2887,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 });
               }
               if (!isCacheOnly) {
-                await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true });
+                await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true, restartRanges: cache.coveredRanges });
                 if (!isMsePreload) {
                   await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
                 }
@@ -3574,7 +3574,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // with it, and the overlay never sent them again (no subtitles for the buffer).
           if (session.captureState === 'capturing' && !isCacheOnly) {
             if (isMsePreload) {
-              await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true });
+              await sendToOffscreen({ type: 'OFFSCREEN_RESET', keepSpeakers: true, restartRanges: [] });
             } else {
               await sendToOffscreen({ type: 'OFFSCREEN_MUTE_ASR', muted: false });
             }
@@ -3607,7 +3607,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           if (session.captureState === 'capturing' && (await hasOffscreenDocument())) {
             try {
-              await chrome.runtime.sendMessage({ target: 'offscreen', type: 'OFFSCREEN_RESET' });
+              // A plain audio file restarts from what the title cache already covers.
+              const cache = session.captureMode === 'mse-preload' && session.activeMediaKey
+                ? await getTitleCache(session.activeMediaKey, getSessionEffectiveLanguages(await getSettings(), session).cacheLanguage)
+                : null;
+              await chrome.runtime.sendMessage({ target: 'offscreen', type: 'OFFSCREEN_RESET', restartRanges: cache?.coveredRanges || [] });
             } catch {
               // Ignore
             }
