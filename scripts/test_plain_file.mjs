@@ -22,9 +22,8 @@ assert.equal(sliceSecFor(0), MIN_SLICE_SEC);
 assert.equal(sliceSecFor(-50), MIN_SLICE_SEC);
 assert.equal(sliceSecFor(NaN), MIN_SLICE_SEC);
 assert.equal(sliceSecFor(30), 15);
-assert.equal(sliceSecFor(120), 60);
 assert.equal(sliceSecFor(100000), MAX_SLICE_SEC);
-assert.ok(MIN_SLICE_SEC >= 5 && MIN_SLICE_SEC <= 10 && MAX_SLICE_SEC >= 60 && MAX_SLICE_SEC <= 180);
+assert.ok(MIN_SLICE_SEC >= 5 && MIN_SLICE_SEC <= 10 && MAX_SLICE_SEC >= 20 && MAX_SLICE_SEC <= 28); // the server's longest chunk
 let prev = 0;
 for (let d = 0; d <= 600; d += 5) { assert.ok(sliceSecFor(d) >= prev); prev = sliceSecFor(d); } // monotonic
 
@@ -128,7 +127,8 @@ const overlapSec = (slices) => {
   const cached = [[0, 1700], [1750, 2400]];
   const { slices } = run({ duration: 3600, playhead: () => 1800, done: cached });
   assert.equal(slices[0].startSec, 2400); // first uncovered point at/after the playhead
-  assert.equal(slices.at(-1).startSec, 1700); // the hole behind the playhead comes last
+  assert.deepEqual(slices.filter((x) => x.startSec < 2400), slices.slice(-3)); // the hole behind the playhead comes last
+  assert.equal(slices.at(-3).startSec, 1700);
   assert.ok(slices.every((s) => !(s.startSec < 1700 && s.startSec > 0)));
   assert.ok(covers([...slices, { startSec: 0, endSec: 1700 }, { startSec: 1750, endSec: 2400 }], 3600));
   assert.equal(nextSlice({ playheadSec: 5, durationSec: 100, done: [[0, 100]] }), null);

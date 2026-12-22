@@ -227,7 +227,7 @@ test('(f) MP3 podcast is decoded chunk by chunk and transcribed end to end', asy
   }
 });
 
-test('(g) 150 s MP3: growing chunks (15, 15, 30, 60, 30 s) arrive complete and in order', async () => {
+test('(g) 150 s MP3: growing chunks (8 to 24 s) arrive complete and in order', async () => {
   asr.log.length = 0;
   asr.heard.clear();
   const { browser, worker } = await launchWithExtension(extDir);

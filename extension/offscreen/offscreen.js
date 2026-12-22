@@ -38,12 +38,16 @@ let mseGeneration = 0;
 let mseRun = []; // items streamed since the last flush
 let mseRunEndSec = null; // media time where the streamed run ends
 let mseIdleTimer = null;
+let mseUnackedSec = 0; // plain file: audio streamed since the server last acked
 let mseTailOnly = false; // the run's head is committed, only its last <= 3 s are open
 let msePlayhead = null; // { sec, paused, rate, at }: the video position (OFFSCREEN_MEDIA_SYNC)
 let plainFileAbort = null;
 let plainFileEof = false;
 let plainFileUrl = ''; // the file this session transcribes ('' = the player's MSE segments)
 let mseEdges = new RunEdges();
+// Plain file: how much audio may wait on the server before the next slice is chosen. The server queues
+// whatever it gets, so what was already sent is what a seek has to wait for.
+const PLAIN_MAX_UNACKED_SEC = 16;
 // Longest studio chunk (28 s) + the server's 3 s margin + time to transcribe it.
 const MSE_IDLE_FLUSH_LEAD_SEC = 34;
 // The open tail a keepTail flush leaves (<= 3 s) + time to transcribe it.
@@ -86,6 +90,7 @@ function waitForFlushed(timeoutMs = 8000, message = { type: 'flush' }) {
 function resetMseRun() {
   mseRun = [];
   mseRunEndSec = null;
+  mseUnackedSec = 0;
   mseTailOnly = false;
   clearTimeout(mseIdleTimer);
   mseIdleTimer = null;
@@ -108,6 +113,7 @@ async function flushMseRun() {
 // the word cut at the end of every burst). An old server commits it all, as a plain flush.
 async function commitMseRunHead() {
   mseTailOnly = true;
+  mseUnackedSec = 0;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   if (!(await waitForFlushed(0, { type: 'flush', keepTail: true }))) return;
   const openFrom = mseRunEndSec - 3;
@@ -212,6 +218,8 @@ async function processMseQueue() {
       mseRun.push(item);
       mseRunEndSec = item.startSec + item.durationSec;
       mseTailOnly = false;
+      mseUnackedSec += item.durationSec;
+      if (plainFileUrl && mseUnackedSec >= PLAIN_MAX_UNACKED_SEC) await commitMseRunHead();
     }
   } finally {
     mseProcessing = false;
@@ -449,6 +457,7 @@ async function stopCaptureInternal(notifyEnded = false) {
     reconnectTimer = null;
   }
 
+  flushResolver?.(); // release processMseQueue if it waits for an ack, or the next session never sends
   if (ws) {
     if (ws.readyState === WebSocket.OPEN) {
       await new Promise((resolve) => {
@@ -799,9 +808,9 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
     for (const r of coveredRanges) if (Array.isArray(r) && r.length >= 2 && r[1] > r[0]) done = addRange(done, r[0], r[1]);
     for (;;) {
       if (stopped()) return;
-      // The queue drains at ASR speed: wait before decoding so decoded audio never piles up, and so
-      // the next slice is chosen from where the playhead is by then.
-      while (mseQueue.length >= 1 && !stopped()) {
+      // Wait until the server has caught up (processMseQueue awaits its ack), so that the next slice is
+      // chosen from where the playhead is by then: a seek waits for at most what is in flight.
+      while ((mseQueue.length >= 1 || mseProcessing) && !stopped()) {
         await new Promise((r) => setTimeout(r, 50));
       }
       if (stopped()) return;
@@ -813,6 +822,7 @@ async function preloadPlainFile(url, gen, coveredRanges = []) {
         continue;
       }
 
+      console.debug('[subdat] plain file: playhead', currentPlayheadSec().toFixed(1), 'next', next.startSec.toFixed(1), '-', next.endSec.toFixed(1), 'gen', gen, 'done', JSON.stringify(done));
       let slice = null;
       try {
         const padded = padSlice(next, { done, runEndSec });

@@ -78,7 +78,7 @@ Contiguous segments stream into one server window (a seek/flush per segment woul
 
 ### Plain audio files
 
-A podcast played straight from a file has no MSE segments to tap: the offscreen page downloads the file and cuts slices from what has arrived (`offscreen/plain-file.js`: MP3, AAC in MP4/M4A, WAV, Ogg Opus/Vorbis; other formats wait for the whole file), from the playhead forward, then the gaps behind it. They go through the same queue as video segments.
+A podcast played straight from a file has no MSE segments to tap: the offscreen page downloads the file and cuts slices from what has arrived (`offscreen/plain-file.js`: MP3, AAC in MP4/M4A, WAV, Ogg Opus/Vorbis; other formats wait for the whole file), from the playhead forward, then the gaps behind it. They go through the same queue as video segments, but the next slice (at most 24 s) is chosen only once the server has acked what it was sent: it queues everything it receives, so a jump would otherwise wait for the whole file.
 
 ### Jumps
 
