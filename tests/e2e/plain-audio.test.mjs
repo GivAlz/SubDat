@@ -480,6 +480,38 @@ async function withOverlayShadow(page, fn, ...args) {
   }
 }
 
+test('(n) language recognised from the text partway: the audio already done still counts, so it reaches Done', async () => {
+  asr.log.length = 0;
+  asr.heard.clear();
+  // Two lines too short to tell the language, then Italian: the transcript moves from "auto" to "it".
+  asr.say = (startSec) => (startSec > 20 ? 'questa è una storia che non abbiamo ancora raccontato perché è molto lunga' : null);
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}`, language: 'auto' });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?mp3long`);
+    const frame = await waitFor(() => page.frames().find((f) => f.url().includes(`${PLAYER_HOST}:`)), 'player iframe');
+    await waitFor(() => frame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'audio metadata');
+    await page.bringToFront();
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer'
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    const read = () => worker.evaluate(() => chrome.storage.session.get(['transcribedSec', 'effectiveCacheLanguage', 'transcript']));
+    await waitFor(() => asr.heard.size >= 1490, 'the whole file to be sent', 60000);
+    await waitFor(async () => (await read()).transcribedSec >= 147, 'the whole file to count as transcribed', 8000)
+      .catch(async (err) => { const r = await read(); throw new Error(`${err.message}: ${r.transcribedSec} s of 150, ${r.effectiveCacheLanguage}`); });
+    const r = await read();
+    assert.equal(r.effectiveCacheLanguage, 'it');
+    assert.equal(r.transcript.length, 15, 'every line once');
+  } finally {
+    asr.say = null;
+    await browser.close();
+  }
+});
+
 test('(i) podcast transcript mode: button appears once done, scrolls cues, double-click timestamp or Alt+click seeks while staying paused', async () => {
   asr.log.length = 0;
   asr.heard.clear();
