@@ -70,7 +70,6 @@ const DEFAULT_SETTINGS = {
   longStepMs: 1200,
   tailWindowSec: 3.5,
   silenceCommitMs: 650,
-  maxWindowSec: 22,
   silenceThreshold: 0.008,
   scriptFilter: true,
   mdSpeakers: true, // "Download transcript": label speakers (off when music splits one voice into many)

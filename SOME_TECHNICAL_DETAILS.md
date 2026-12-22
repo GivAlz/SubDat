@@ -100,10 +100,12 @@ On DRM sites where two streams are allowed (Disney+, Prime Video and others; not
 Cohere Transcribe 2.0 is a bidirectional encoder-decoder ASR model designed for full clips (up to 35 s). Because native GPU inference transcribes multi-second windows in tens of milliseconds, both native servers run the same streaming pipeline:
 
 1. **Adaptive noise-floor VAD** estimates the background level from a 50-frame rolling 20th percentile so silent sections are skipped cleanly.
-2. **Fast tail tier** transcribes the trailing ~3.5 s window every `stepMs` (default 300 ms) and merges new edge words onto the latest long-context hypothesis for instant display.
+2. **Fast tail tier** transcribes the trailing ~3.5 s window every `stepMs` (default 300 ms) and merges new edge words, with their own word timestamps, onto the latest long-context hypothesis for instant display. When passes are slow (CPU only, busy GPU) both tiers run less often instead of falling behind.
 3. **Long-context refinement tier** re-transcribes the full active buffer every `longStepMs` (default 1200 ms) with 10 ms word timestamps, locks agreed prefix words (`confirmedText` vs `liveText`) via LocalAgreement-2, and slides the window on sentence/word boundaries during continuous speech.
-4. **Natural pause commit** finalizes the active utterance after `silenceCommitMs` (default 650 ms) of silence.
+4. **Natural pause commit** finalizes the active utterance after a silence that gets shorter as the utterance grows: 2 s below 10 s of speech, 1.2 s below 20 s, then `silenceCommitMs` (default 650 ms). Fewer cuts mean fewer errors at their edges. A block never exceeds `maxWindowSec` (the extension sends 30 s).
 5. **Hybrid sub-turn speaker diarization** runs **Pyannote Segmentation 3.0** (trailing 10 s window in read-only live passes when ≥ 0.45 s / 7200 samples; sliding 10 s windows on finalized commits), partitions words into atomic sub-turns on Pyannote speaker switches, sentence boundaries and ≥ 80 ms dialogue pauses (merging < 0.25 s fragments), extracts clean-frame masked **WeSpeaker ResNet34-LM** (or `CAM++` / `acoustic-fallback`) embeddings on sub-turns ≥ 0.25 s (ignoring overlapping speech), updates online speaker clusters only on finalized commits (keeping learned centroids across seeks), and stamps `speakerId` on every word (with throttled 400 ms read-only tail prediction for fast words). The overlay and `.srt` export turn speaker IDs into colors and `- ` dialogue dashes on rapid turns.
+
+Both servers must behave the same: `scripts/test_server_parity.mjs` sends them the same audio, video-clock and pause messages and compares cuts, words and word times.
 
 Diarization models are looked up in `~/.cache/subdat/` (`pyannote_segmentation_3_0.onnx`, `wespeaker_resnet34_lm.onnx`, then `wespeaker_campp.onnx`), unless `--diarizer-model` / `--diarizer-seg-model` (or `SUBDAT_DIARIZER_MODEL` / `SUBDAT_DIARIZER_SEG_MODEL`) say otherwise.
 

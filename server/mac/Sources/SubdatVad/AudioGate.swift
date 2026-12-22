@@ -97,14 +97,21 @@ public struct AudioGate: Sendable {
         return max(config.silenceThreshold, min(0.025, noiseFloor * 1.6 + 0.002))
     }
 
+    /// Live mode: how long a silence must last to close the open block. Every cut costs words at its
+    /// edges, so a short block waits for a long pause; the longer it gets, the shorter the pause it
+    /// accepts, so it closes at a natural point before the window limit. Same rule as
+    /// session_pause_commit_ms() in server/other/subdat_server.c.
+    private var pauseCommitMs: Int {
+        let spokenSec = (buffer.count - trailingSilentSamples) / config.sampleRate
+        return max(config.silenceCommitMs, spokenSec < 10 ? 2000 : (spokenSec < 20 ? 1200 : 0))
+    }
+
     public mutating func ingest(
         samples: [Float],
         frameStartSample: Int64,
         hasPlayhead: Bool,
         studioTargetSec: Double
     ) -> IngestOutcome {
-        let commitSamples = (config.silenceCommitMs * config.sampleRate) / 1000
-
         if config.studioMode {
             // Option 1 (studio mode): static dead-silence floor only; never drop leading audio
             // or trim trailing audio based on adaptive background noise estimates.
@@ -138,7 +145,8 @@ public struct AudioGate: Sendable {
             // Studio mode: accumulate long natural chunks with zero partial slicing.
             // 1. Natural pause commit once utterance has >= 0.4 s of audio
             //    (buffer mode: only long pauses such as scene changes; the chunk target cuts the rest)
-            let pauseSamples = hasPlayhead ? (config.studioBufferPauseMs * config.sampleRate) / 1000 : commitSamples
+            let pauseMs = hasPlayhead ? config.studioBufferPauseMs : config.silenceCommitMs
+            let pauseSamples = (pauseMs * config.sampleRate) / 1000
             if trailingSilentSamples >= pauseSamples && buffer.count >= config.studioMinUtteranceSamples {
                 return .shouldCommitPause(trimTrailingSilence: true)
             }
@@ -209,6 +217,7 @@ public struct AudioGate: Sendable {
         let activeSpeech = !isSilent && trailingSilentSamples == 0
 
         // 1. Natural pause commit -> full long-context pass with exact word timestamps
+        let commitSamples = (pauseCommitMs * config.sampleRate) / 1000
         if trailingSilentSamples >= commitSamples && buffer.count >= config.minUtteranceSamples {
             return .shouldCommitPause(trimTrailingSilence: true)
         }

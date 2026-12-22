@@ -301,7 +301,8 @@ function sendConfigToServer() {
     longStepMs: Number(currentConfig.longStepMs) || 1200,
     tailWindowSec: Number(currentConfig.tailWindowSec) || 3.5,
     silenceCommitMs: Number(currentConfig.silenceCommitMs) || 650,
-    maxWindowSec: Number(currentConfig.maxWindowSec) || 22,
+    // The longest live block. The browser model shows a block only once it is closed: keep it shorter.
+    maxWindowSec: ws instanceof BrowserEngine ? 22 : 30,
     silenceThreshold: Number(currentConfig.silenceThreshold) || 0.008,
     scriptFilter: currentConfig.scriptFilter !== false,
     studioMode: Boolean(currentConfig.studioMode),
