@@ -42,7 +42,7 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && "${SUBDAT_FORCE_C:-0}" != "
   BIN="${ROOT_DIR}/server/mac/.build/release/subdat-mac"
   if [[ ! -x "${BIN}" ]]; then
     echo "subdat-mac binary not found at ${BIN}" >&2
-    echo "Run ./setup.sh first to build cohere-metal and export model weights." >&2
+    echo "Run ./setup.sh first to build cohere-metal and download model weights." >&2
     exit 1
   fi
   # subdat-mac finds the 2B model itself: converted, or else in models/

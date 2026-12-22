@@ -12,7 +12,7 @@ Environment:
   COHERE_METAL_DIR      Nano model bundle directory (default: ~/.cache/cohere-metal/nano)
   COHERE_METAL_ENCODER  gpu (default) or ane (Neural Engine encoder)
   COHERE_2B_DIR         Optional Cohere Transcribe 2.0 (2B) model directory for hybrid/2b quality modes, converted
-                        (default: ~/.cache/cohere-metal/full-q8) or as downloaded
+                        (default: ~/.cache/cohere-metal/full-q8) or Cohere's original
   SUBDAT_VERBOSE        Set to 1 to log per-pass diagnostics to stderr
 """
 
@@ -97,7 +97,7 @@ do {
     try? engine.keepWarm()
 } catch {
     stderrPrint("[subdat-mac] ERROR: Failed to load cohere-metal engine: \(error.localizedDescription)")
-    stderrPrint("[subdat-mac] Run ./setup.sh to export Cohere Transcribe 2.0 Nano weights to ~/.cache/cohere-metal/nano")
+    stderrPrint("[subdat-mac] Run ./setup.sh to download Cohere Transcribe 2.0 Nano weights to ~/.cache/cohere-metal/nano")
     exit(1)
 }
 

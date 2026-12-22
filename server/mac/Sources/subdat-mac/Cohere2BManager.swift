@@ -2,8 +2,8 @@ import CCohereAsr
 import CohereMetal
 import Foundation
 
-/// Manages optional Cohere Transcribe 2.0 (2B) weights: converted for cohere-metal by scripts/export_2b.py (about 3x
-/// faster), or else as downloaded, through cohere-asr.c (Metal backend).
+/// Manages optional Cohere Transcribe 2.0 (2B) weights: converted for cohere-metal, as setup.sh downloads them
+/// (about 3x faster), or else Cohere's original, through cohere-asr.c (Metal backend).
 /// Discovery runs at startup; actual GPU weight loading is lazy (on first switch to hybrid/2b
 /// mode, or eagerly if --preload-2b is passed). Calls to ensureLoaded() and transcribe()
 /// must be serialized on engineQueue (or run at startup before serving requests).
@@ -192,7 +192,7 @@ final class Cohere2BManager {
             stderrPrint("[subdat-mac] WARNING: COHERE_2B_DIR does not contain valid Cohere 2B weights: \(url.path)")
         }
 
-        // 3. The converted model, with the downloaded one as a fallback if it does not load
+        // 3. The converted model, with the original as a fallback if it does not load
         let converted = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/cohere-metal/full-q8", isDirectory: true)
         return [isConverted(converted) ? converted.path : nil, discoverOriginalPath()].compactMap { $0 }
