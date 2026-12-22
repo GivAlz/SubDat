@@ -45,11 +45,8 @@ if [[ "${OS}" == "Darwin" && "${ARCH}" == "arm64" && "${SUBDAT_FORCE_C:-0}" != "
     echo "Run ./setup.sh first to build cohere-metal and export model weights." >&2
     exit 1
   fi
-  if [[ "${HAS_NANO_ONLY}" -eq 0 && "${HAS_MODEL_2B}" -eq 0 && -f "${MODEL_2B_DIR}/config.json" ]]; then
-    exec "${BIN}" --model-2b "${MODEL_2B_DIR}" ${WEB_ARGS[@]+"${WEB_ARGS[@]}"} "$@"
-  else
-    exec "${BIN}" ${WEB_ARGS[@]+"${WEB_ARGS[@]}"} "$@"
-  fi
+  # subdat-mac finds the 2B model itself: converted, or else in models/
+  exec "${BIN}" ${WEB_ARGS[@]+"${WEB_ARGS[@]}"} "$@"
 else
   BIN=""
   for candidate in \
