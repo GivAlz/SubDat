@@ -439,6 +439,7 @@ const RATE = 16000;
 export function attachFakeAsr(httpServer) {
   const log = [];
   const heard = new Set(); // 100 ms bins of media time the received audio covers
+  const asr = { log, heard, say: null, close: () => wss.close() }; // say(startSec): another text for the cue there
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
   wss.on('connection', (ws) => {
     const s = { total: 0, base: null, baseSample: 0, rate: 1, paused: false, tone: null, quiet: 0, frame: [], id: 0 };
@@ -455,7 +456,7 @@ export function attachFakeAsr(httpServer) {
       const beep = [...BEEPS, ...AD_TONES].reduce((a, b) => (Math.abs(b.hz - hz) < Math.abs(a.hz - hz) ? b : a));
       const startSec = Math.round(t.startSec * 1000) / 1000;
       const endSec = Math.round(toSec(t.endSample) * 1000) / 1000;
-      const text = `${AD_TONES.includes(beep) ? 'ad' : 'beep'} ${beep.n}`;
+      const text = asr.say?.(startSec) || `${AD_TONES.includes(beep) ? 'ad' : 'beep'} ${beep.n}`;
       log.push({ heard: text, hz: Math.round(hz), rms, startSec, endSec });
       send({
         type: 'subtitle', id: ++s.id, text, confirmedText: text, liveText: '', tier: 'studio', modelTier: 'mock',
@@ -525,7 +526,7 @@ export function attachFakeAsr(httpServer) {
       }
     });
   });
-  return { log, heard, close: () => wss.close() };
+  return asr;
 }
 
 export const session = (worker) =>

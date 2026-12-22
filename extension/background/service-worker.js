@@ -626,6 +626,15 @@ async function handleAudioLanguageUpdate(
     nextEff.asrLanguage !== prevEff.asrLanguage;
 
   if (isAutoSetting && effectiveChanged) {
+    // Buffer mode goes on where it is (no reset below), and a plain file is not gone over again: what is
+    // done under "auto" has to count under the language too, silence included, or it never gets to 100%.
+    if (isMsePreload && !isDrm && session.activeMediaKey && prevEff.cacheLanguage === 'auto') {
+      const done = await getTitleCache(session.activeMediaKey, 'auto');
+      for (const cue of done.cues) await upsertCue(session.activeMediaKey, nextEff.cacheLanguage, session.activeTabTitle, cue);
+      for (const [start, end] of done.coveredRanges) {
+        await markCoveredSpan(session.activeMediaKey, nextEff.cacheLanguage, session.activeTabTitle, start, end);
+      }
+    }
     const cache = session.activeMediaKey
       ? await getTitleCache(session.activeMediaKey, nextEff.cacheLanguage, { ephemeral: isDrm })
       : { cues: [], coveredRanges: [] };
