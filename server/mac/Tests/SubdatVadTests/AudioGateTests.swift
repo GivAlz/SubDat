@@ -341,8 +341,8 @@ final class AudioGateTests: XCTestCase {
             XCTAssertEqual(res.emittedSlices.count, 0, "studioMode=\(studioMode) emitted dead silence")
         }
 
-        // 2. Leading dead silence + single 2.4 s utterance + 2.2 s (studio) / 0.8 s (live) dead silence triggers .shouldCommitPause
-        for (studioMode, trailingSec) in [(true, 2.2), (false, 0.8)] {
+        // 2. Leading dead silence + single 2.4 s utterance + 2.2 s dead silence triggers .shouldCommitPause
+        for (studioMode, trailingSec) in [(true, 2.2), (false, 2.2)] {
             let leading = synthesizeDeadSilence(durationSec: 2.0, rms: 0.001, sampleRate: sampleRate)
             let utt = synthesizeUtterance(durationSec: 2.4, sampleRate: sampleRate)
             let trailing = synthesizeDeadSilence(durationSec: trailingSec, rms: 0.001, sampleRate: sampleRate)
@@ -361,6 +361,24 @@ final class AudioGateTests: XCTestCase {
             XCTAssertEqual(res.emittedSlices.count, 1, summary)
             XCTAssertEqual(res.finalBufferCount, 0, summary)
             XCTAssertGreaterThanOrEqual(res.speechCoverage, 0.90, summary)
+        }
+    }
+
+    /// Live mode: the longer the open block, the shorter the pause that closes it.
+    func testLivePauseCommitShortensAsTheBlockGrows() {
+        for (speechSec, holdsSec, closesSec) in [(4.0, 1.8, 2.2), (14.0, 1.0, 1.4), (24.0, 0.5, 0.8)] {
+            for (pauseSec, slices) in [(holdsSec, 0), (closesSec, 1)] {
+                let res = runGateSimulation(
+                    pcm: synthesizeUtterance(durationSec: speechSec, sampleRate: 16000)
+                        + synthesizeDeadSilence(durationSec: pauseSec, rms: 0.001, sampleRate: 16000),
+                    config: AudioGate.Config(),
+                    hasPlayhead: false,
+                    studioTargetSec: 0,
+                    utteranceIntervals: [],
+                    drainRemainderAtEnd: false
+                )
+                XCTAssertEqual(res.emittedSlices.count, slices, "\(speechSec) s of speech, \(pauseSec) s pause")
+            }
         }
     }
 }

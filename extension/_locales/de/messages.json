@@ -1852,6 +1852,10 @@
     "message": "Verbunden",
     "description": "Welcome / setup page (opened at install and from the popup's setup link): badge: native server running"
   },
+  "welcome_cpu_warn": {
+    "message": "Auf diesem Computer läuft SubDat nur auf der CPU. Dateien und die Puffer-Transkription funktionieren gut, aber Live-Untertitel können hinter dem Video zurückbleiben. Du kannst sie trotzdem nutzen, schließe aber vorher andere rechenintensive Apps.",
+    "description": "Welcome / setup page: shown when the native server runs without a GPU"
+  },
   "welcome_not_running": {
     "message": "Läuft nicht",
     "description": "Welcome / setup page (opened at install and from the popup's setup link): badge: native server not running"

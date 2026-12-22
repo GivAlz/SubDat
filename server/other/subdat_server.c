@@ -15,6 +15,7 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE /* _SC_NPROCESSORS_ONLN on macOS */
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -874,17 +875,23 @@ static void synthesize_timed_words_from_text(const char *text, double start_sec,
     sl_free(&tokens);
 }
 
+/* Append tail[from..], never starting before the last word already in out ends. */
+static void append_tail_words(const word_list *tail, size_t from, word_list *out) {
+    double floor_sec = out->len > 0 ? out->items[out->len - 1].end : 0.0;
+    for (size_t i = from; i < tail->len; i++) {
+        const timed_word *w = &tail->items[i];
+        double start = w->start > floor_sec ? w->start : floor_sec;
+        double end = w->end > start + 0.01 ? w->end : round_ms(start + 0.01);
+        wl_push(out, w->text, start, end, w->speaker_id);
+        floor_sec = end;
+    }
+}
+
 /* Classic suffix/prefix word-overlap merger: anchors the fast short-chunk tail onto
  * the high-accuracy long-context transcript while allowing edge words to be refined. */
-static void merge_long_and_fast_tail(const word_list *long_words, const str_list *tail_tokens,
-                                     double tail_start_sec, double tail_end_sec,
-                                     int default_speaker_id, word_list *out) {
+static void merge_long_and_fast_tail(const word_list *long_words, const word_list *tail,
+                                     double tail_start_sec, word_list *out) {
     wl_clear(out);
-    if (long_words->len == 0) {
-        synthesize_timed_words_append(tail_tokens, 0, tail_tokens->len, tail_start_sec,
-                                      tail_end_sec, default_speaker_id, out);
-        return;
-    }
 
     str_list norm_long, norm_tail;
     sl_init(&norm_long);
@@ -894,8 +901,8 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
         sl_push(&norm_long, nw ? nw : "");
         free(nw);
     }
-    for (size_t i = 0; i < tail_tokens->len; i++) {
-        char *nw = normalize_word_alloc(tail_tokens->items[i]);
+    for (size_t i = 0; i < tail->len; i++) {
+        char *nw = normalize_word_alloc(tail->items[i].text);
         sl_push(&norm_tail, nw ? nw : "");
         free(nw);
     }
@@ -933,13 +940,7 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
 
     if (found) {
         wl_clone_slice(long_words, 0, best_li + best_len, out);
-        size_t fresh_start = best_ti + best_len;
-        if (fresh_start < tail_tokens->len) {
-            double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
-            if (fs > tail_end_sec) fs = tail_end_sec;
-            synthesize_timed_words_append(tail_tokens, fresh_start, tail_tokens->len, fs,
-                                          tail_end_sec, default_speaker_id, out);
-        }
+        append_tail_words(tail, best_ti + best_len, out);
         sl_free(&norm_long);
         sl_free(&norm_tail);
         return;
@@ -955,12 +956,7 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
         for (size_t ti = 0; ti < ti_limit6; ti++) {
             if (strcmp(norm_long.items[li], norm_tail.items[ti]) == 0) {
                 wl_clone_slice(long_words, 0, li + 1, out);
-                if (ti + 1 < tail_tokens->len) {
-                    double fs = out->len > 0 ? out->items[out->len - 1].end : tail_start_sec;
-                    if (fs > tail_end_sec) fs = tail_end_sec;
-                    synthesize_timed_words_append(tail_tokens, ti + 1, tail_tokens->len, fs,
-                                                  tail_end_sec, default_speaker_id, out);
-                }
+                append_tail_words(tail, ti + 1, out);
                 sl_free(&norm_long);
                 sl_free(&norm_tail);
                 return;
@@ -975,8 +971,7 @@ static void merge_long_and_fast_tail(const word_list *long_words, const str_list
                     long_words->items[i].end, long_words->items[i].speaker_id);
         }
     }
-    synthesize_timed_words_append(tail_tokens, 0, tail_tokens->len, tail_start_sec, tail_end_sec,
-                                  default_speaker_id, out);
+    append_tail_words(tail, 0, out);
 
     sl_free(&norm_long);
     sl_free(&norm_tail);
@@ -1174,6 +1169,8 @@ typedef struct {
     double media_anchor_time;
     int64_t media_anchor_sample;
     double media_playback_rate;
+    double last_long_ms;    /* cost of the latest live passes, see session_step_samples() */
+    double last_fast_ms;
     bool media_paused;
     bool asr_muted;
 
@@ -1710,51 +1707,6 @@ static void filter_words_by_script(const ws_session *s, word_list *words,
     }
 }
 
-static void filter_tokens_by_script(const ws_session *s, str_list *tokens,
-                                    script_filter_stats *stats) {
-    if (stats) {
-        stats->dropped_tokens = 0;
-        stats->dropped_hypothesis = false;
-    }
-    if (!tokens || tokens->len == 0) return;
-
-    script_policy pol = get_script_policy(s);
-    size_t orig_len = tokens->len;
-    size_t total_allowed = 0;
-    size_t total_disallowed = 0;
-    size_t kept_alnum = 0;
-    size_t write_idx = 0;
-
-    for (size_t i = 0; i < orig_len; i++) {
-        size_t a = 0, d = 0, n = 0;
-        bool keep = eval_token_script(tokens->items[i], &pol, &a, &d, &n);
-        total_allowed += a;
-        total_disallowed += d;
-        if (keep) {
-            kept_alnum += n;
-            if (write_idx != i) {
-                tokens->items[write_idx] = tokens->items[i];
-            }
-            write_idx++;
-        } else {
-            free(tokens->items[i]);
-            if (stats) stats->dropped_tokens++;
-        }
-    }
-    tokens->len = write_idx;
-
-    if ((pol.filter_scripts && total_disallowed > total_allowed) || kept_alnum == 0) {
-        for (size_t i = 0; i < tokens->len; i++) {
-            free(tokens->items[i]);
-        }
-        tokens->len = 0;
-        if (stats) {
-            stats->dropped_tokens = orig_len;
-            stats->dropped_hypothesis = true;
-        }
-    }
-}
-
 /* ---------- Word timestamp callback & long-context transcription ---------- */
 
 typedef struct {
@@ -1806,6 +1758,33 @@ static void session_send_ready(ws_session *s) {
         ws_send_text(s->fd, msg.data);
     }
     sb_free(&msg);
+}
+
+/* A decode that loops or hits the engine's 512-token limit yields nothing: decode the block again
+ * as two halves, cut at the quietest point near the middle (cohere-metal does the same). */
+static bool session_transcribe_long(ws_session *s, const float *samples, size_t count,
+                                    double start_sec, bool use_2b, word_list *out_words,
+                                    double *out_wall_ms, const char **out_model_tier);
+
+static bool session_transcribe_halves(ws_session *s, const float *samples, size_t count,
+                                      double start_sec, bool use_2b, word_list *out_words,
+                                      double *out_wall_ms, const char **out_model_tier) {
+    size_t mid = find_quietest_split(samples, count / 2 + (size_t)(1.25 * SAMPLE_RATE));
+    double mid_sec = start_sec + ((double)mid / (double)SAMPLE_RATE) * s->media_playback_rate;
+    double ms1 = 0.0, ms2 = 0.0;
+    word_list second;
+    wl_init(&second);
+    bool ok = session_transcribe_long(s, samples, mid, start_sec, use_2b, out_words, &ms1,
+                                      out_model_tier);
+    ok = session_transcribe_long(s, samples + mid, count - mid, mid_sec, use_2b, &second, &ms2,
+                                 out_model_tier) || ok;
+    for (size_t i = 0; i < second.len; i++) {
+        const timed_word *w = &second.items[i];
+        wl_push(out_words, w->text, w->start, w->end, w->speaker_id);
+    }
+    wl_free(&second);
+    if (out_wall_ms) *out_wall_ms += ms1 + ms2;
+    return ok;
 }
 
 static bool session_transcribe_long(ws_session *s, const float *samples, size_t count,
@@ -1870,14 +1849,19 @@ static bool session_transcribe_long(ws_session *s, const float *samples, size_t 
     double wall_ms = now_ms() - t0;
     if (out_wall_ms) *out_wall_ms = wall_ms;
 
-    if (!raw) {
+    char *trimmed = raw ? trim_whitespace(raw) : NULL;
+    if (!raw || has_repetition_loop(trimmed)) {
         wl_clear(out_words);
-        session_send_error(s, "cohere-asr.c inference failed");
-        return false;
+        bool failed = !raw;
+        free(raw);
+        if (count >= 8 * SAMPLE_RATE) {
+            return session_transcribe_halves(s, samples, count, start_sec, use_2b, out_words,
+                                             out_wall_ms, out_model_tier);
+        }
+        if (failed) session_send_error(s, "cohere-asr.c inference failed");
+        return !failed;
     }
-
-    char *trimmed = trim_whitespace(raw);
-    if (trimmed[0] == '\0' || has_repetition_loop(trimmed)) {
+    if (trimmed[0] == '\0') {
         wl_clear(out_words);
         free(raw);
         return true;
@@ -2384,6 +2368,7 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
         wl_free(&raw_words);
         return;
     }
+    s->last_long_ms = wall_ms;
     if (raw_words.len == 0) {
         wl_free(&raw_words);
         return;
@@ -2395,22 +2380,6 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
         if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
             session_log_verbose(s, "long", long_model_tier, s->live_speaker_id, false, 0.0f,
                                 wall_ms, audio_sec, &sf_stats, NULL);
-        }
-        if (force_slide && s->audio_len > 2 * SAMPLE_RATE) {
-            size_t split_idx = find_quietest_split(s->audio, s->audio_len);
-            size_t tail_len = s->audio_len - split_idx;
-            if (tail_len > 0) {
-                memmove(s->audio, s->audio + split_idx, tail_len * sizeof(float));
-            }
-            s->audio_len = tail_len;
-            s->window_start_sec += ((double)split_idx / (double)SAMPLE_RATE) * rate;
-            s->utterance_id++;
-            wl_clear(&s->prev_long_words);
-            wl_clear(&s->last_long_words);
-            s->confirmed_word_count = 0;
-            free(s->last_emitted_sig);
-            s->last_emitted_sig = NULL;
-            session_sync_live_speaker(s);
         }
         wl_free(&raw_words);
         return;
@@ -2637,73 +2606,38 @@ static void session_run_fast_tail(ws_session *s) {
     size_t slice_len = s->audio_len - tail_start_offset;
     if (slice_len < SAMPLE_RATE / 5) return;
 
-    bool use_2b_fast = (s->quality_mode == QUALITY_2B);
-    if (use_2b_fast) {
-        asr_ensure_2b_loaded(false);
-    }
-
-    cohere_options opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.language = s->language;
-    opts.clean = s->clean;
-    opts.word = NULL; /* Fast pass skips word alignment for lowest latency */
-
-    cohere_stats stats;
-    memset(&stats, 0, sizeof(stats));
-
-    double t0 = now_ms();
-    pthread_mutex_lock(&g_asr.mu);
-    cohere_ctx *active_ctx = g_asr.ctx;
-    const char *fast_model_tier = g_asr.variant ? g_asr.variant : "nano";
-    if (use_2b_fast && g_asr.ctx_2b) {
-        active_ctx = g_asr.ctx_2b;
-        fast_model_tier = g_asr.variant_2b ? g_asr.variant_2b : "2b";
-    }
-    char *raw = cohere_transcribe(active_ctx, slice, slice_len, &opts, &stats);
-    pthread_mutex_unlock(&g_asr.mu);
-    double wall_ms = now_ms() - t0;
-
-    if (!raw) {
-        session_send_error(s, "cohere-asr.c fast pass failed");
-        return;
-    }
-
-    char *trimmed = trim_whitespace(raw);
-    if (trimmed[0] == '\0' || has_repetition_loop(trimmed)) {
-        free(raw);
-        return;
-    }
-
-    str_list tail_tokens;
-    sl_init(&tail_tokens);
-    tokenize_words(trimmed, &tail_tokens);
-    free(raw);
-
     double slice_start_sec = start_sec + ((double)tail_start_offset / (double)SAMPLE_RATE) * rate;
-    double slice_end_sec = start_sec + ((double)s->audio_len / (double)SAMPLE_RATE) * rate;
     double slice_audio_sec = (double)slice_len / (double)SAMPLE_RATE;
+    double wall_ms = 0.0;
+    const char *fast_model_tier = NULL;
+    word_list tail;
+    wl_init(&tail);
+    if (!session_transcribe_long(s, slice, slice_len, slice_start_sec, s->quality_mode == QUALITY_2B,
+                                 &tail, &wall_ms, &fast_model_tier) || tail.len == 0) {
+        wl_free(&tail);
+        return;
+    }
+
+    s->last_fast_ms = wall_ms;
 
     script_filter_stats sf_stats;
-    filter_tokens_by_script(s, &tail_tokens, &sf_stats);
-    if (tail_tokens.len == 0) {
+    filter_words_by_script(s, &tail, &sf_stats);
+    if (tail.len == 0) {
         if (sf_stats.dropped_hypothesis || sf_stats.dropped_tokens > 0) {
             session_log_verbose(s, "fast", fast_model_tier, s->live_speaker_id, false, 0.0f,
                                 wall_ms, slice_audio_sec, &sf_stats, NULL);
         }
-        sl_free(&tail_tokens);
+        wl_free(&tail);
         return;
     }
 
     int spk = session_update_live_speaker(s);
+    stamp_words_speaker(&tail, spk);
 
     if (tail_start_offset == 0 || s->last_long_words.len == 0) {
-        word_list spread, timed;
-        wl_init(&spread);
+        word_list timed;
         wl_init(&timed);
-        synthesize_timed_words_append(&tail_tokens, 0, tail_tokens.len, start_sec, slice_end_sec, spk,
-                                      &spread);
-        session_strip_committed_overlap_words(s, &spread, &timed);
-        wl_free(&spread);
+        session_strip_committed_overlap_words(s, &tail, &timed);
         if (timed.len > 0) {
             word_list confirmed_slice, live_slice;
             wl_init(&confirmed_slice);
@@ -2729,8 +2663,7 @@ static void session_run_fast_tail(ws_session *s) {
         wl_init(&confirmed_slice);
         wl_init(&live_slice);
 
-        merge_long_and_fast_tail(&s->last_long_words, &tail_tokens, slice_start_sec, slice_end_sec,
-                                 spk, &merged);
+        merge_long_and_fast_tail(&s->last_long_words, &tail, slice_start_sec, &merged);
         if (merged.len > 0) {
             size_t lock_count =
                 s->confirmed_word_count < merged.len ? s->confirmed_word_count : merged.len;
@@ -2751,7 +2684,7 @@ static void session_run_fast_tail(ws_session *s) {
         wl_free(&live_slice);
     }
 
-    sl_free(&tail_tokens);
+    wl_free(&tail);
 }
 
 static size_t choose_studio_commit_count(const word_list *words, double start_sec,
@@ -3151,24 +3084,38 @@ static void session_handle_text(ws_session *s, const char *text) {
         }
     } else if (strcmp(type, "mediaSync") == 0) {
         double cur_time = 0.0;
-        double rate = 1.0;
-        bool paused = false;
-        bool was_synced = s->has_media_time;
+        double rate = s->media_playback_rate;
+        bool was_paused = s->media_paused;
+        bool paused = was_paused;
+        bool has_time = json_get_double(text, "currentTime", &cur_time) && isfinite(cur_time);
+        if (cur_time < 0.0) cur_time = 0.0;
+        if (json_get_double(text, "playbackRate", &rate)) {
+            rate = rate < 0.25 ? 0.25 : (rate > 4.0 ? 4.0 : rate);
+        }
+        (void)json_get_bool(text, "paused", &paused);
 
-        if (json_get_double(text, "playbackRate", &rate) && rate >= 0.25 && rate <= 4.0) {
-            s->media_playback_rate = rate;
+        if (paused && !was_paused) {
+            /* The viewer paused: finish the open sentence now (audio is ignored until resume). */
+            if (!s->asr_muted && s->audio_len >= (SAMPLE_RATE * 3) / 10) {
+                session_commit_pause(s, true);
+            } else {
+                session_reset_window(s, s->audio_len > 0, false, false);
+            }
         }
-        if (json_get_bool(text, "paused", &paused)) {
-            s->media_paused = paused;
-        }
-        if (json_get_double(text, "currentTime", &cur_time) && cur_time >= 0.0) {
+        /* The video element's clock wobbles by a few hundred ms: following every message would
+         * move the word times with it. Re-anchor only on a real jump. */
+        bool reanchor = has_time &&
+                        (!s->has_media_time || paused || was_paused ||
+                         fabs(rate - s->media_playback_rate) > 0.01 ||
+                         fabs(session_sample_to_sec(s, s->total_samples_received) - cur_time) > 0.6);
+        s->media_paused = paused;
+        s->media_playback_rate = rate;
+        if (reanchor) {
             s->has_media_time = true;
             s->media_anchor_time = cur_time;
             s->media_anchor_sample = s->total_samples_received;
-            if (!was_synced && s->audio_len > 0) {
-                double buf_media_sec =
-                    ((double)s->audio_len / (double)SAMPLE_RATE) * s->media_playback_rate;
-                double aligned = cur_time - buf_media_sec;
+            if (s->audio_len > 0) {
+                double aligned = cur_time - ((double)s->audio_len / (double)SAMPLE_RATE) * rate;
                 s->window_start_sec = aligned > 0.0 ? aligned : 0.0;
             }
         }
@@ -3229,6 +3176,23 @@ static void session_handle_text(ws_session *s, const char *text) {
     }
 }
 
+/* How long a silence must last to close the open block. Every cut costs words at its edges, so a
+ * short block waits for a long pause; the longer it gets, the shorter the pause it accepts, so it
+ * closes at a natural point before the window limit. Same rule as pauseCommitMs in AudioGate.swift. */
+static int session_pause_commit_ms(const ws_session *s) {
+    if (s->studio_mode) return s->has_playhead ? STUDIO_BUFFER_PAUSE_MS : s->silence_commit_ms;
+    size_t spoken = s->audio_len > s->trailing_silent ? s->audio_len - s->trailing_silent : 0;
+    int ms = spoken < 10 * SAMPLE_RATE ? 2000 : (spoken < 20 * SAMPLE_RATE ? 1200 : 0);
+    return ms > s->silence_commit_ms ? ms : s->silence_commit_ms;
+}
+
+/* Samples between live passes: step_ms, or longer when a pass is slow (CPU only, a busy GPU), so
+ * that passes never fill the time and subtitles do not fall ever further behind. */
+static size_t session_step_samples(int step_ms, double min_ms) {
+    double ms = step_ms > min_ms ? step_ms : min_ms;
+    return (size_t)(ms * SAMPLE_RATE / 1000.0);
+}
+
 static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len) {
     size_t count = len / 2;
     if (count == 0) return;
@@ -3236,7 +3200,7 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     int64_t frame_start_sample = s->total_samples_received;
     s->total_samples_received += (int64_t)count;
 
-    if (s->asr_muted) return;
+    if (s->asr_muted || s->media_paused) return;
 
     float *chunk = malloc(count * sizeof(float));
     if (!chunk) return;
@@ -3329,17 +3293,12 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
         }
     }
 
-    size_t commit_samples = (size_t)((s->silence_commit_ms * (long long)SAMPLE_RATE) / 1000LL);
-    size_t min_utt = (SAMPLE_RATE * 3) / 10; /* 0.3 s */
+    size_t commit_samples = (size_t)((session_pause_commit_ms(s) * (long long)SAMPLE_RATE) / 1000LL);
+    size_t min_utt = (SAMPLE_RATE * (s->studio_mode ? 4 : 3)) / 10; /* as in AudioGate.swift */
     size_t slide_trigger = (size_t)(s->slide_trigger_sec * SAMPLE_RATE);
     size_t max_win = (size_t)(s->max_window_sec * SAMPLE_RATE);
-    size_t long_step = (size_t)((s->long_step_ms * (long long)SAMPLE_RATE) / 1000LL);
-    size_t fast_step = (size_t)((s->step_ms * (long long)SAMPLE_RATE) / 1000LL);
-
-    /* Buffer mode: only long pauses (scene changes) commit; the chunk target cuts the rest */
-    if (s->studio_mode && s->has_playhead) {
-        commit_samples = (size_t)((STUDIO_BUFFER_PAUSE_MS * (long long)SAMPLE_RATE) / 1000LL);
-    }
+    size_t long_step = session_step_samples(s->long_step_ms, 4.0 * s->last_long_ms);
+    size_t fast_step = session_step_samples(s->step_ms, 3.0 * s->last_fast_ms);
 
     /* 1. Natural pause commit -> full long-context pass with word timestamps */
     if (s->trailing_silent >= commit_samples && s->audio_len >= min_utt) {
@@ -3359,7 +3318,14 @@ static void session_handle_pcm16(ws_session *s, const uint8_t *data, size_t len)
     /* 2. Long continuous speech -> slide window cleanly on word boundaries */
     if (s->audio_len >= max_win ||
         (s->audio_len >= slide_trigger && s->samples_since_long >= long_step)) {
-        session_run_long_pass(s, s->audio_len >= max_win);
+        bool force = s->audio_len >= max_win;
+        session_run_long_pass(s, force);
+        if (force && s->audio_len >= max_win) {
+            /* Nothing usable in the window (music, filtered or failed pass): drop it at a quiet
+             * point, or it would grow until MAX_AUDIO_SAMPLES and lose new audio. */
+            session_slide_studio_tail(s, find_quietest_split(s->audio, s->audio_len),
+                                      s->media_playback_rate);
+        }
         s->samples_since_long = 0;
         s->samples_since_fast = 0;
         return;
@@ -3740,7 +3706,7 @@ static void print_usage(const char *prog) {
         "  --preload-2b               Load the 2B model at startup instead of lazily on first switch\n"
         "  --host IP                  Bind IPv4 address (default: 127.0.0.1)\n"
         "  --port PORT                TCP port (default: 8765)\n"
-        "  -t, --threads N            CPU worker threads for OpenBLAS backend (default: 8)\n"
+        "  -t, --threads N            CPU worker threads for OpenBLAS backend (default: one per CPU core, up to 8)\n"
         "  --diarizer-model PATH      Path to WeSpeaker .onnx embedding model (default: auto-discover)\n"
         "  --diarizer-seg-model PATH  Path to Pyannote Segmentation 3.0 .onnx model (default: auto-discover)\n"
         "  --ort-lib PATH             Path to libonnxruntime shared library (default: auto-discover)\n"
@@ -3767,7 +3733,14 @@ int main(int argc, char **argv) {
     bool nano_only = false;
     bool preload_2b = false;
     int port = 8765;
-    int threads = 8;
+    /* Two threads per core only compete for it, and stall when anything else runs.
+     * ponytail: assumes SMT, as nearly all x86 has; --threads overrides it. */
+    int threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#if defined(__x86_64__) || defined(__i386__)
+    threads /= 2;
+#endif
+    if (threads < 1) threads = 1;
+    if (threads > 8) threads = 8;
 
     const char *verbose_env = getenv("SUBDAT_VERBOSE");
     if (verbose_env && (strcmp(verbose_env, "1") == 0 ||

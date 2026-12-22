@@ -1852,6 +1852,10 @@
     "message": "Conectado",
     "description": "Welcome / setup page (opened at install and from the popup's setup link): badge: native server running"
   },
+  "welcome_cpu_warn": {
+    "message": "En este ordenador SubDat funciona solo con la CPU. Los archivos y el modo Búfer van bien, pero los subtítulos en directo pueden retrasarse respecto al vídeo. Puedes usarlos igualmente, pero cierra antes otras aplicaciones pesadas.",
+    "description": "Welcome / setup page: shown when the native server runs without a GPU"
+  },
   "welcome_not_running": {
     "message": "No activo",
     "description": "Welcome / setup page (opened at install and from the popup's setup link): badge: native server not running"

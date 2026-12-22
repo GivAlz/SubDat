@@ -158,32 +158,6 @@ enum ScriptFilter {
         return hasAlphanumeric(token) ? token : nil
     }
 
-    static func filterTokens(_ tokens: [String], language: String, enabled: Bool) -> [String] {
-        guard !tokens.isEmpty else { return [] }
-        let strict = enabled && language != "auto"
-        if strict {
-            var totalAllowed = 0
-            var totalDisallowed = 0
-            for tok in tokens {
-                let c = countScripts(in: tok, language: language)
-                totalAllowed += c.allowed
-                totalDisallowed += c.disallowed
-            }
-            if totalDisallowed > totalAllowed {
-                return []
-            }
-        }
-
-        var result: [String] = []
-        result.reserveCapacity(tokens.count)
-        for tok in tokens {
-            if let kept = filterSingleToken(tok, language: language, strict: strict) {
-                result.append(kept)
-            }
-        }
-        return result
-    }
-
     static func filterWords(_ words: [TimedWord], language: String, enabled: Bool) -> [TimedWord] {
         guard !words.isEmpty else { return [] }
         let strict = enabled && language != "auto"
@@ -277,6 +251,8 @@ final class TranscriberSession {
     }
     private var samplesSinceFastInfer = 0
     private var samplesSinceLongInfer = 0
+    private var lastLongMs = 0.0 // cost of the latest live passes, see stepSamples()
+    private var lastFastMs = 0.0
     private var lastLongBufferCount = 0
 
     // Long-context agreement & refinement state
@@ -680,12 +656,18 @@ final class TranscriberSession {
             let minUtteranceSamples = gate.config.minUtteranceSamples
             let slideTriggerSamples = Int(config.slideTriggerSec * Double(Self.sampleRate))
             let maxWindowSamples = Int(config.maxWindowSec * Double(Self.sampleRate))
-            let longStepSamples = (config.longStepMs * Self.sampleRate) / 1000
-            let fastStepSamples = (config.stepMs * Self.sampleRate) / 1000
+            let longStepSamples = Self.stepSamples(config.longStepMs, atLeastMs: 4 * lastLongMs)
+            let fastStepSamples = Self.stepSamples(config.stepMs, atLeastMs: 3 * lastFastMs)
 
             // 2. Long continuous speech -> slide window cleanly using confirmed word timestamps
-            if longBuffer.count >= slideTriggerSamples {
-                runLongPass(forceSlide: longBuffer.count >= maxWindowSamples)
+            let force = longBuffer.count >= maxWindowSamples
+            if force || (longBuffer.count >= slideTriggerSamples && samplesSinceLongInfer >= longStepSamples) {
+                runLongPass(forceSlide: force)
+                if force && longBuffer.count >= maxWindowSamples {
+                    // Nothing usable in the window (music, filtered or failed pass): drop it at a
+                    // quiet point, or it would keep growing and every pass would get slower.
+                    dropToQuietestSplit()
+                }
                 samplesSinceLongInfer = 0
                 samplesSinceFastInfer = 0
                 return
@@ -705,6 +687,12 @@ final class TranscriberSession {
                 samplesSinceFastInfer = 0
             }
         }
+    }
+
+    /// Samples between live passes: stepMs, or longer when a pass is slow (a busy GPU), so that
+    /// passes never fill the time and subtitles do not fall ever further behind.
+    private static func stepSamples(_ stepMs: Int, atLeastMs: Double) -> Int {
+        Int(max(Double(stepMs), atLeastMs) * Double(sampleRate) / 1000)
     }
 
     static let studioBufferPauseMs = 2000
@@ -812,6 +800,7 @@ final class TranscriberSession {
 
         do {
             let (text, rawWords, wallMs, passModelTier) = try transcribeLong(longBuffer, startSec: startSec, use2B: use2BForLong)
+            lastLongMs = wallMs
             lastActivityTime = DispatchTime.now()
             guard !text.isEmpty else { return }
 
@@ -1038,7 +1027,6 @@ final class TranscriberSession {
     }
 
     private func runFastTailPass() {
-        let startSec = sampleToTimeSec(windowStartSample)
         let tailSamples = Int(config.tailWindowSec * Double(Self.sampleRate))
         let shortThreshold = Int((config.tailWindowSec + 1.0) * Double(Self.sampleRate))
 
@@ -1053,37 +1041,20 @@ final class TranscriberSession {
         }
 
         do {
-            let rawText: String
-            let wallMs: Double
-            let modelTier: String
-
-            if config.qualityMode == .full2b,
-               let res2B = cohere2B.transcribe(slice, mode: config.mode, language: config.language, timestamps: false)
-            {
-                rawText = res2B.text
-                wallMs = res2B.wallMs
-                modelTier = "2b"
-            } else {
-                let t0 = DispatchTime.now().uptimeNanoseconds
-                let (nanoText, _) = try engine.transcribe(slice, mode: config.mode, language: config.language)
-                wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
-                rawText = nanoText
-                modelTier = "nano"
-            }
+            let sliceStartSec = sampleToTimeSec(windowStartSample + Int64(tailStartOffset))
+            let (trimmed, rawTail, wallMs, modelTier) = try transcribeLong(
+                slice,
+                startSec: sliceStartSec,
+                use2B: config.qualityMode == .full2b
+            )
             lastActivityTime = DispatchTime.now()
-
-            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return }
+            lastFastMs = wallMs
+            guard !rawTail.isEmpty else { return }
 
             let sliceAudioSec = Double(slice.count) / Double(Self.sampleRate)
-            let sliceStartSec = sampleToTimeSec(windowStartSample + Int64(tailStartOffset))
-            let sliceEndSec = sampleToTimeSec(windowStartSample + Int64(longBuffer.count))
-            let rawTailTokens = Self.tokenizeWords(trimmed)
-            guard !rawTailTokens.isEmpty else { return }
-
-            let tailTokens = ScriptFilter.filterTokens(rawTailTokens, language: config.language, enabled: config.scriptFilter)
-            let wasFiltered = tailTokens != rawTailTokens
-            if tailTokens.isEmpty {
+            let tail = ScriptFilter.filterWords(rawTail, language: config.language, enabled: config.scriptFilter)
+            let wasFiltered = tail.map(\.text) != rawTail.map(\.text)
+            if tail.isEmpty {
                 if verbose {
                     stderrPrint(String(format: "[subdat-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                        modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, redactedLogText(trimmed)))
@@ -1094,7 +1065,7 @@ final class TranscriberSession {
             if verbose {
                 let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
                 let filteredTag = wasFiltered ? " [filtered]" : ""
-                let preview = config.drm ? "[redacted:drm]" : tailTokens.joined(separator: sep)
+                let preview = config.drm ? "[redacted:drm]" : tail.map(\.text).joined(separator: sep)
                 stderrPrint(String(format: "[subdat-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
                                    modelTier, wallMs, sliceAudioSec, smoothedNoiseFloor, filteredTag, preview))
             }
@@ -1106,12 +1077,7 @@ final class TranscriberSession {
 
             if tailStartOffset == 0 || lastLongWords.isEmpty {
                 // Full active utterance fits in the short chunk: progressive refinement in place!
-                var timed = stripCommittedOverlap(Self.synthesizeTimedWords(
-                    tokens: tailTokens,
-                    startSec: startSec,
-                    endSec: sliceEndSec,
-                    speakerId: spk
-                ))
+                var timed = stripCommittedOverlap(stampSpeaker(tail, speakerId: spk))
                 guard !timed.isEmpty else { return }
                 let commonPrefix = Self.longestCommonNormalizedPrefix(lastLongWords, timed)
                 if hasMultiSpeakerLong && commonPrefix > 0 {
@@ -1134,10 +1100,8 @@ final class TranscriberSession {
                 // Merge the fresh short-chunk tail onto the better long-context transcript!
                 let rawMerged = Self.mergeLongAndFastTail(
                     longWords: lastLongWords,
-                    tailTokens: tailTokens,
-                    tailStartSec: sliceStartSec,
-                    tailEndSec: sliceEndSec,
-                    defaultSpeakerId: spk
+                    tail: stampSpeaker(tail, speakerId: spk),
+                    tailStartSec: sliceStartSec
                 )
                 let merged = hasMultiSpeakerLong ? rawMerged : stampSpeaker(rawMerged, speakerId: spk)
                 guard !merged.isEmpty else { return }
@@ -1178,34 +1142,18 @@ final class TranscriberSession {
                     stderrPrint(String(format: "[subdat-mac] [final] [%@] %.1fms audio=%.1fs rms_floor=%.3f [filtered] text=\"\" (dropped raw=\"%@\")",
                                        modelTier, wallMs, longAudioSec, smoothedNoiseFloor, redactedLogText(rawText)))
                 }
-                let splitIdx = findQuietestSplit(in: longBuffer)
-                longBuffer = Array(longBuffer[splitIdx...])
-                windowStartSample += Int64(splitIdx)
-                trailingSilentSamples = min(trailingSilentSamples, longBuffer.count)
-                prevLongWords = []
-                lastLongWords = []
-                lastLongBufferCount = 0
-                confirmedWordCount = 0
-                lastEmittedSignature = ""
+                dropToQuietestSplit()
                 return
             }
 
             let deduped = stripCommittedOverlap(filteredWords)
             if deduped.isEmpty {
-                let splitIdx = findQuietestSplit(in: longBuffer)
-                longBuffer = Array(longBuffer[splitIdx...])
-                windowStartSample += Int64(splitIdx)
-                trailingSilentSamples = min(trailingSilentSamples, longBuffer.count)
-                prevLongWords = []
-                lastLongWords = []
-                lastLongBufferCount = 0
-                confirmedWordCount = 0
-                lastEmittedSignature = ""
+                dropToQuietestSplit()
                 return
             }
 
             let commitCount = chooseStudioCommitCount(words: deduped, startSec: startSec, audioSec: longAudioSec, shortTail: shortTail)
-            if commitCount > 0 && commitCount < deduped.count {
+            if commitCount > 0 {
                 let cutWord = deduped[commitCount - 1]
                 let cutAudioSec = (cutWord.end - startSec) / rate
                 let cutOffsetSamples = max(
@@ -1714,22 +1662,23 @@ final class TranscriberSession {
     /// of the long pass to be refined by the fresher audio context.
     static func mergeLongAndFastTail(
         longWords: [TimedWord],
-        tailTokens: [String],
-        tailStartSec: Double,
-        tailEndSec: Double,
-        defaultSpeakerId: Int = 0
+        tail: [TimedWord],
+        tailStartSec: Double
     ) -> [TimedWord] {
-        guard !longWords.isEmpty else {
-            return synthesizeTimedWords(
-                tokens: tailTokens,
-                startSec: tailStartSec,
-                endSec: tailEndSec,
-                speakerId: defaultSpeakerId
-            )
+        guard !longWords.isEmpty else { return tail }
+
+        // kept + fresh, no fresh word starting before the previous one ends
+        func splice(_ kept: [TimedWord], _ fresh: ArraySlice<TimedWord>) -> [TimedWord] {
+            var out = kept
+            for w in fresh {
+                let start = max(w.start, out.last?.end ?? 0)
+                out.append(TimedWord(text: w.text, start: start, end: max(w.end, roundMs(start + 0.01)), speakerId: w.speakerId))
+            }
+            return out
         }
 
         let normLong = longWords.map { normalizeWord($0.text) }
-        let normTail = tailTokens.map { normalizeWord($0) }
+        let normTail = tail.map { normalizeWord($0.text) }
 
         // Only search the portion of longWords near/after tailStartSec - 1.5s
         let searchStartIdx = longWords.firstIndex(where: { $0.end >= tailStartSec - 1.5 }) ?? max(0, longWords.count - 16)
@@ -1758,20 +1707,7 @@ final class TranscriberSession {
 
         if let li = bestLongIdx, let ti = bestTailIdx {
             // Keep accurate long-context words up to the matched anchor, then splice fresh tail
-            let prefix = Array(longWords[0..<(li + bestMatchLen)])
-            let freshStart = ti + bestMatchLen
-            if freshStart >= tailTokens.count {
-                return prefix
-            }
-            let freshTokens = Array(tailTokens[freshStart...])
-            let freshStartSec = prefix.last?.end ?? tailStartSec
-            let freshTimed = synthesizeTimedWords(
-                tokens: freshTokens,
-                startSec: min(freshStartSec, tailEndSec),
-                endSec: tailEndSec,
-                speakerId: defaultSpeakerId
-            )
-            return prefix + freshTimed
+            return splice(Array(longWords[0..<(li + bestMatchLen)]), tail[(ti + bestMatchLen)...])
         }
 
         // Single-word fallback at the very end (within last 3 words of longWords)
@@ -1780,68 +1716,42 @@ final class TranscriberSession {
             if normLong[li].isEmpty { continue }
             for ti in 0..<min(normTail.count, 6) {
                 if normLong[li] == normTail[ti] {
-                    let prefix = Array(longWords[0...li])
-                    let freshTokens = Array(tailTokens[(ti + 1)...])
-                    if freshTokens.isEmpty { return prefix }
-                    let freshTimed = synthesizeTimedWords(
-                        tokens: freshTokens,
-                        startSec: min(prefix.last!.end, tailEndSec),
-                        endSec: tailEndSec,
-                        speakerId: defaultSpeakerId
-                    )
-                    return prefix + freshTimed
+                    return splice(Array(longWords[0...li]), tail[(ti + 1)...])
                 }
             }
         }
 
-        // Timestamp-based fallback: keep longWords ending before tailStartSec, append tailTokens
-        let cutoff = longWords.filter { $0.end <= tailStartSec + 0.15 }
-        let appended = synthesizeTimedWords(
-            tokens: tailTokens,
-            startSec: tailStartSec,
-            endSec: tailEndSec,
-            speakerId: defaultSpeakerId
-        )
-        return cutoff + appended
+        // Timestamp-based fallback: keep longWords ending before tailStartSec, append the tail
+        return splice(longWords.filter { $0.end <= tailStartSec + 0.15 }, tail[...])
     }
 
+    /// Same rules as choose_studio_commit_count() in server/other/subdat_server.c.
     private func chooseStudioCommitCount(words: [TimedWord], startSec: Double, audioSec: Double, shortTail: Bool) -> Int {
-        guard words.count >= 2 else { return 0 }
         let rate = max(0.25, effectivePlaybackRate)
-        let minTailSec = 1.5
-        let maxTailSec = 3.0
-        let minHeadSec = 1.0
-
-        // 1. Prefer the latest sentence boundary (.?!) leaving a 1.5–3.0 s tail
-        for i in stride(from: words.count - 2, through: 0, by: -1) {
-            let wordEndAudioSec = (words[i].end - startSec) / rate
-            let tailSec = audioSec - wordEndAudioSec
-            if wordEndAudioSec >= minHeadSec && tailSec >= minTailSec && tailSec <= maxTailSec && Self.endsSentence(words[i].text) {
-                return i + 1
-            }
+        // Seconds of audio before and after a cut at the end of words[i]
+        func head(_ i: Int) -> Double { (words[i].end - startSec) / rate }
+        func tail(_ i: Int) -> Double { audioSec - head(i) }
+        func latest(maxTail: Double, where ok: (Int) -> Bool = { _ in true }) -> Int? {
+            words.indices.last { head($0) >= 1.0 && tail($0) >= 1.5 && tail($0) <= maxTail && ok($0) }
+        }
+        let sentence = { (i: Int) in Self.endsSentence(words[i].text) }
+        let clause = { (i: Int) in
+            words[i].text.last.map { ",;:，、；：—".contains($0) } ?? false
+                || (i + 1 < words.count && (words[i + 1].start - words[i].end) / rate >= 0.20)
         }
 
-        // 1b. Else the latest sentence boundary leaving any tail >= 1.5 s: a mid-sentence cut
-        //     leaves a lone fragment that recognizes badly (e.g. "...un po' di" | "più" -> "Ciao!")
+        // 1. The latest sentence end leaving a 1.5–3.0 s tail
+        // 1b. Else the latest sentence end leaving any tail >= 1.5 s: a mid-sentence cut leaves a
+        //     lone fragment that recognizes badly (e.g. "...un po' di" | "più" -> "Ciao!")
         //     (shortTail: the fragment is continued by the next top-up, and a long tail would
         //     still be uncommitted when playback reaches it)
-        for i in stride(from: words.count - 2, through: 0, by: -1) where !shortTail {
-            let wordEndAudioSec = (words[i].end - startSec) / rate
-            if wordEndAudioSec >= minHeadSec && audioSec - wordEndAudioSec >= minTailSec && Self.endsSentence(words[i].text) {
-                return i + 1
-            }
-        }
-
-        // 2. Otherwise pick the latest word boundary leaving a 1.5–3.0 s tail
-        for i in stride(from: words.count - 2, through: 0, by: -1) {
-            let wordEndAudioSec = (words[i].end - startSec) / rate
-            let tailSec = audioSec - wordEndAudioSec
-            if wordEndAudioSec >= minHeadSec && tailSec >= minTailSec && tailSec <= maxTailSec {
-                return i + 1
-            }
-        }
-
-        return 0
+        // 2. A comma or a gap between words leaving a 1.5–3.0 s tail
+        // 3. Any word leaving a tail >= 1.5 s
+        let cut = latest(maxTail: 3.0, where: sentence)
+            ?? (shortTail ? nil : latest(maxTail: .infinity, where: sentence))
+            ?? latest(maxTail: 3.0, where: clause)
+            ?? latest(maxTail: .infinity)
+        return cut.map { $0 + 1 } ?? 0
     }
 
     private func chooseSlideCommitCount(words: [TimedWord], confirmedCount: Int, windowEndSec: Double) -> Int {
@@ -1919,6 +1829,17 @@ final class TranscriberSession {
             pos += win / 2
         }
         return bestPos
+    }
+
+    /// Drop the window up to a quiet point near its end, committing nothing.
+    private func dropToQuietestSplit() {
+        gate.slidePrefix(findQuietestSplit(in: longBuffer))
+        utteranceId += 1
+        prevLongWords = []
+        lastLongWords = []
+        lastLongBufferCount = 0
+        confirmedWordCount = 0
+        lastEmittedSignature = ""
     }
 
     private func emitSubtitle(

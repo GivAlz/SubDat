@@ -54,9 +54,11 @@ async function checkNative() {
     if (typeof data?.backend !== 'string' || !data.backend.startsWith('cohere')) throw new Error('not subdat');
     nativeKey = 'welcome_connected';
     el.className = 'badge';
+    $('cpu-warn').hidden = data.engine !== 'OpenBLAS'; // the C server's only CPU backend
   } catch {
     nativeKey = 'welcome_not_running';
     el.className = 'badge off';
+    $('cpu-warn').hidden = true;
   }
   el.textContent = t(nativeKey);
 }
