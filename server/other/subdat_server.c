@@ -49,6 +49,7 @@
 #define MAX_AUDIO_SAMPLES (35 * SAMPLE_RATE)
 #define VAD_RING_SIZE 50
 #define COMMITTED_TAIL_MAX 6
+#define ECHO_SLACK_SEC 0.1
 #define LIVE_DIAR_MIN_SAMPLES 7200U          /* 0.45 s at 16 kHz */
 #define LIVE_DIAR_STEP_SAMPLES 6400U         /* 0.40 s throttle between live predictions */
 #define LIVE_DIAR_TAIL_SAMPLES 32000U        /* 2.00 s max active tail window */
@@ -1203,6 +1204,7 @@ typedef struct {
     size_t confirmed_word_count;
     char *committed_tail[COMMITTED_TAIL_MAX];
     size_t committed_tail_len;
+    double committed_end_sec;
 
     /* Speaker diarization session */
     subdat_diarizer_session *diarizer_session;
@@ -1422,8 +1424,12 @@ static void session_remember_committed_tail(ws_session *s, const word_list *word
         }
     }
     sl_free(&norms);
+    s->committed_end_sec = words->len > 0 ? words->items[words->len - 1].end : 0.0;
 }
 
+/* Drops leading words that repeat the last committed ones because the end of their audio was heard
+ * again. The middle of such an echo lies at the committed word's end; a word really said twice ("he sat
+ * down, down on the ground") takes time. Same rule: server/mac/Sources/SubdatVad/CommittedOverlap.swift */
 static void session_strip_committed_overlap_words(const ws_session *s, const word_list *in,
                                                   word_list *out) {
     if (s->committed_tail_len == 0 || in->len == 0) {
@@ -1441,9 +1447,10 @@ static void session_strip_committed_overlap_words(const ws_session *s, const wor
     size_t max_ov = s->committed_tail_len < norms.len ? s->committed_tail_len : norms.len;
     size_t cut = 0;
     for (size_t k = max_ov; k >= 1; k--) {
-        bool match = true;
+        const timed_word *last = &in->items[k - 1];
+        bool match = (last->start + last->end) / 2 <= s->committed_end_sec + ECHO_SLACK_SEC;
         size_t tail_off = s->committed_tail_len - k;
-        for (size_t j = 0; j < k; j++) {
+        for (size_t j = 0; match && j < k; j++) {
             if (strcmp(s->committed_tail[tail_off + j], norms.items[j]) != 0) {
                 match = false;
                 break;
@@ -1456,43 +1463,6 @@ static void session_strip_committed_overlap_words(const ws_session *s, const wor
     }
     sl_free(&norms);
     wl_clone_slice(in, cut, in->len, out);
-}
-
-static void session_strip_committed_overlap_tokens(const ws_session *s, const str_list *in,
-                                                   str_list *out) {
-    sl_free(out);
-    if (in->len == 0) return;
-
-    size_t cut = 0;
-    if (s->committed_tail_len > 0) {
-        str_list norms;
-        sl_init(&norms);
-        for (size_t i = 0; i < in->len; i++) {
-            char *nw = normalize_word_alloc(in->items[i]);
-            sl_push(&norms, nw ? nw : "");
-            free(nw);
-        }
-        size_t max_ov = s->committed_tail_len < norms.len ? s->committed_tail_len : norms.len;
-        for (size_t k = max_ov; k >= 1; k--) {
-            bool match = true;
-            size_t tail_off = s->committed_tail_len - k;
-            for (size_t j = 0; j < k; j++) {
-                if (strcmp(s->committed_tail[tail_off + j], norms.items[j]) != 0) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                cut = k;
-                break;
-            }
-        }
-        sl_free(&norms);
-    }
-
-    for (size_t i = cut; i < in->len; i++) {
-        sl_push(out, in->items[i]);
-    }
 }
 
 static size_t find_quietest_split(const float *samples, size_t count) {
@@ -2727,16 +2697,17 @@ static void session_run_fast_tail(ws_session *s) {
     int spk = session_update_live_speaker(s);
 
     if (tail_start_offset == 0 || s->last_long_words.len == 0) {
-        str_list deduped;
-        sl_init(&deduped);
-        session_strip_committed_overlap_tokens(s, &tail_tokens, &deduped);
-        if (deduped.len > 0) {
-            word_list timed, confirmed_slice, live_slice;
-            wl_init(&timed);
+        word_list spread, timed;
+        wl_init(&spread);
+        wl_init(&timed);
+        synthesize_timed_words_append(&tail_tokens, 0, tail_tokens.len, start_sec, slice_end_sec, spk,
+                                      &spread);
+        session_strip_committed_overlap_words(s, &spread, &timed);
+        wl_free(&spread);
+        if (timed.len > 0) {
+            word_list confirmed_slice, live_slice;
             wl_init(&confirmed_slice);
             wl_init(&live_slice);
-            synthesize_timed_words_append(&deduped, 0, deduped.len, start_sec, slice_end_sec,
-                                          spk, &timed);
             size_t lcp = longest_common_normalized_prefix(&s->last_long_words, &timed);
             size_t lock_count = s->confirmed_word_count < lcp ? s->confirmed_word_count : lcp;
             if (lock_count > timed.len) lock_count = timed.len;
@@ -2748,11 +2719,10 @@ static void session_run_fast_tail(ws_session *s) {
             session_log_verbose(s, "fast", fast_model_tier, spk, false, 0.0f,
                                 wall_ms, slice_audio_sec, &sf_stats, &timed);
 
-            wl_free(&timed);
             wl_free(&confirmed_slice);
             wl_free(&live_slice);
         }
-        sl_free(&deduped);
+        wl_free(&timed);
     } else {
         word_list merged, confirmed_slice, live_slice;
         wl_init(&merged);

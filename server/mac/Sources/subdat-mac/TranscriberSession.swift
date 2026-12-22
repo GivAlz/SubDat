@@ -284,6 +284,7 @@ final class TranscriberSession {
     private var lastLongWords: [TimedWord] = []
     private var confirmedWordCount = 0
     private var lastCommittedTail: [String] = [] // normalized last ~6 committed words for overlap dedup
+    private var lastCommittedEndSec = 0.0
 
     // Diarizer-only cross-chunk lookback context (up to 1.5 s of trailing committed audio)
     private static let diarLookbackMaxSamples = 24000 // 1.5 s at 16 kHz
@@ -1105,14 +1106,13 @@ final class TranscriberSession {
 
             if tailStartOffset == 0 || lastLongWords.isEmpty {
                 // Full active utterance fits in the short chunk: progressive refinement in place!
-                let dedupedTokens = stripCommittedOverlapTokens(tailTokens)
-                guard !dedupedTokens.isEmpty else { return }
-                var timed = Self.synthesizeTimedWords(
-                    tokens: dedupedTokens,
+                var timed = stripCommittedOverlap(Self.synthesizeTimedWords(
+                    tokens: tailTokens,
                     startSec: startSec,
                     endSec: sliceEndSec,
                     speakerId: spk
-                )
+                ))
+                guard !timed.isEmpty else { return }
                 let commonPrefix = Self.longestCommonNormalizedPrefix(lastLongWords, timed)
                 if hasMultiSpeakerLong && commonPrefix > 0 {
                     for i in 0..<commonPrefix {
@@ -1867,32 +1867,15 @@ final class TranscriberSession {
     private func rememberCommittedTail(_ words: [TimedWord]) {
         let norms = words.map { Self.normalizeWord($0.text) }.filter { !$0.isEmpty }
         lastCommittedTail = Array(norms.suffix(6))
+        lastCommittedEndSec = words.last?.end ?? 0
     }
 
     private func stripCommittedOverlap(_ words: [TimedWord]) -> [TimedWord] {
-        guard !lastCommittedTail.isEmpty, !words.isEmpty else { return words }
-        let norms = words.map { Self.normalizeWord($0.text) }
-        let maxOverlap = min(lastCommittedTail.count, norms.count)
-        for k in stride(from: maxOverlap, through: 1, by: -1) {
-            let tailSlice = Array(lastCommittedTail.suffix(k))
-            let headSlice = Array(norms.prefix(k))
-            if tailSlice == headSlice {
-                return Array(words[k...])
-            }
-        }
-        return words
-    }
-
-    private func stripCommittedOverlapTokens(_ tokens: [String]) -> [String] {
-        guard !lastCommittedTail.isEmpty, !tokens.isEmpty else { return tokens }
-        let norms = tokens.map { Self.normalizeWord($0) }
-        let maxOverlap = min(lastCommittedTail.count, norms.count)
-        for k in stride(from: maxOverlap, through: 1, by: -1) {
-            if Array(lastCommittedTail.suffix(k)) == Array(norms.prefix(k)) {
-                return Array(tokens[k...])
-            }
-        }
-        return tokens
+        Array(words.dropFirst(committedOverlapCount(
+            tail: lastCommittedTail,
+            tailEndSec: lastCommittedEndSec,
+            words: words.map { (norm: Self.normalizeWord($0.text), start: $0.start, end: $0.end) }
+        )))
     }
 
     static func synthesizeTimedWords(from text: String, startSec: Double, endSec: Double, speakerId: Int = 0) -> [TimedWord] {

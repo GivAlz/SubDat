@@ -76,6 +76,14 @@ Go back 5–10 minutes in the player (anything 60 s or more behind the edge, if 
 
 Contiguous segments stream into one server window (a seek/flush per segment would cut words at every segment boundary), and the extension reports the video position (`mediaSync` with `playheadSec`). The server sizes each chunk by its lead: it commits once the window holds `clamp(audio received ahead of playback − 3 s, 8 s, 28 s)`, cutting at the latest sentence end that leaves a 1.5–3 s tail (else any sentence end, else a word boundary). Right after a seek (no lead) the first chunk is short (~6 s committed); once the player has buffered well ahead chunks run to ~25 s; a machine that falls behind gets shorter chunks automatically. Only pauses of 2 s or more (scene changes) commit early, instead of the 650 ms live-mode pause. When the player stops appending for a segment's length + 2 s (paused, end of stream, a delayed live stream between top-ups) and the streamed audio is no more than 34 s ahead of playback (the longest chunk plus margin), the extension commits the open window but its last words (`flush` with `keepTail`): the next contiguous top-up continues them in the same window, so no word is cut at the end of a burst. The last 1.5–3 s are committed too (plain `flush`) only once playback is within 6 s of the end of the streamed audio. Further ahead it just waits for the next top-up. Segments are decoded in parallel but forwarded in append order, so a replayed buffer (up to 60 segments) stays one contiguous window.
 
+### Plain audio files
+
+A podcast played straight from a file has no MSE segments to tap: the offscreen page downloads the file and cuts slices from what has arrived (`offscreen/plain-file.js`: MP3, AAC in MP4/M4A, WAV, Ogg Opus/Vorbis; other formats wait for the whole file), from the playhead forward, then the gaps behind it. They go through the same queue as video segments.
+
+### Jumps
+
+A jump cuts the audio mid-word where transcription stopped and where it restarted. When the gap is filled later, about 2 s from both sides are transcribed again so the cut words are heard whole (`padSlice()` decides; a plain file is cut wider, for a video `RunEdges` keeps those 2 s, since the player hands over each segment once). The cue merge then changes over from one transcription to the other at a word both heard at the same time, or in the middle of the overlap, and drops cut-off pieces of words (`joinCues()` in `background/subtitle-cache.js`).
+
 ## Studio Lookahead internals (DRM sites)
 
 On DRM sites where two streams are allowed (Disney+, Prime Video and others; not Netflix), **Buffer Transcribe (2nd tab)** runs a muted `3×`/`2×` service tab feeding a foreground viewer tab:

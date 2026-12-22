@@ -2,6 +2,7 @@
 // popup opening via chrome.action.openPopup() from the service worker.
 import http from 'node:http';
 import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -146,6 +147,25 @@ const beepsSetup = (url) =>
   'window.__playerAhead = 10;' +
   `window.__playerOffset = ${Number(url.searchParams.get('offset')) || 0};`;
 
+// A paused video whose player appends only the 2 s segments (fixtures/edges) the test asks for: __append(4, 5).
+const manualPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>Mock manual video</title></head>
+<body style="margin:0;background:#111"><video muted width="960" height="540"></video><script>
+(async () => {
+  const video = document.querySelector('video');
+  const ms = new MediaSource();
+  video.src = URL.createObjectURL(ms);
+  await new Promise((r) => ms.addEventListener('sourceopen', r, { once: true }));
+  const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  ms.duration = 22;
+  const add = async (name) => {
+    const buf = await (await fetch('/fixtures/edges/' + name)).arrayBuffer();
+    await new Promise((r) => { sb.addEventListener('updateend', r, { once: true }); sb.appendBuffer(buf); });
+  };
+  await add('init.mp4');
+  window.__append = async (...segs) => { for (const i of segs) await add('seg' + i + '.m4s'); };
+})();
+</script></body></html>`;
+
 // Media segments appended in pieces, like YouTube (mse-chunked.test.mjs): ?fixture=webm (YouTube's
 // WebM/Opus, 10 s Clusters) or beeps (fMP4), ?first=<bytes>&chunk=<bytes>.
 const chunkedSetup = (url) =>
@@ -201,7 +221,7 @@ const podcastPage = (port, cdn) => `<!doctype html><html><head><meta charset="ut
 <body><iframe src="http://${PLAYER_HOST}:${port}/podcast-player${cdn ? `?${cdn}` : ''}" width="700" height="250" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
 </body></html>`;
 const podcastPlayerPage = (cdnPort, mp3) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast player</title></head>
-<body><audio controls preload="metadata" src="${cdnPort ? '/episode-redirect' : mp3 === 'long' ? '/episode-long.mp3' : mp3 ? '/episode.mp3' : '/episode.wav'}"></audio></body></html>`;
+<body><audio controls preload="metadata" src="${cdnPort ? '/episode-redirect' : mp3?.startsWith('slow.') ? `/episode-${mp3}` : mp3 === 'long' ? '/episode-long.mp3' : mp3 ? '/episode.mp3' : '/episode.wav'}"></audio></body></html>`;
 
 // 20 s of a 440 Hz tone, 16 kHz mono 16-bit WAV: the plain audio file behind /podcast-player.
 function toneWav(sec = 20, rate = 16000) {
@@ -215,8 +235,22 @@ function toneWav(sec = 20, rate = 16000) {
   return buf;
 }
 
+const AUDIO_TYPES = { mp3: 'audio/mpeg', m4a: 'audio/mp4', opus: 'audio/ogg', ogg: 'audio/ogg', wav: 'audio/wav' };
+
+// The same beeps as podcast-long.mp3 (1 s at 5 s, 15 s ... 145 s), uncompressed.
+function beepsWav() {
+  const buf = toneWav(150);
+  for (let i = 0; i < 150 * 16000; i += 1) if (Math.floor(i / 16000) % 10 !== 5) buf.writeInt16LE(0, 44 + i * 2);
+  return buf;
+}
+
 // Mock site + fake ASR server /health (README "WebSocket / HTTP protocol").
 export async function startMockServer() {
+  const slow = Object.assign(new EventEmitter(), {
+    downloads: 0,
+    fraction: 1,
+    upTo(fraction) { slow.fraction = fraction; slow.emit('more'); }
+  });
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     const send = (code, type, body) => {
@@ -228,13 +262,14 @@ export async function startMockServer() {
     }
     if (url.pathname === '/page' || url.pathname === '/player') return send(200, 'text/html', playerPage('Mock Mediathek video'));
     if (url.pathname === '/beeps') return send(200, 'text/html', playerPage('Mock beeps video', beepsSetup(url)));
+    if (url.pathname === '/manual') return send(200, 'text/html', manualPage());
     if (url.pathname === '/chunked') return send(200, 'text/html', playerPage('Mock chunked video', chunkedSetup(url)));
     if (url.pathname === '/preroll') return send(200, 'text/html', playerPage('Mock video with a pre-roll ad', prerollSetup()));
     if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
-    if (url.pathname === '/podcast') return send(200, 'text/html', podcastPage(server.address().port, url.searchParams.has('cdn') ? 'cdn' : url.searchParams.has('mp3') ? 'mp3' : url.searchParams.has('mp3long') ? 'mp3long' : ''));
-    if (url.pathname === '/podcast-player') return send(200, 'text/html', podcastPlayerPage(url.searchParams.has('cdn') ? server.address().port : 0, url.searchParams.has('mp3') ? 'short' : url.searchParams.has('mp3long') ? 'long' : ''));
+    if (url.pathname === '/podcast') return send(200, 'text/html', podcastPage(server.address().port, url.searchParams.has('cdn') ? 'cdn' : url.searchParams.has('mp3') ? 'mp3' : url.searchParams.has('mp3long') ? 'mp3long' : url.searchParams.has('slow') ? `slow=${url.searchParams.get('slow')}` : ''));
+    if (url.pathname === '/podcast-player') return send(200, 'text/html', podcastPlayerPage(url.searchParams.has('cdn') ? server.address().port : 0, url.searchParams.has('mp3') ? 'short' : url.searchParams.has('mp3long') ? 'long' : url.searchParams.has('slow') ? `slow.${url.searchParams.get('slow')}` : ''));
     if (url.pathname === '/episode-redirect') {
       res.writeHead(302, { location: `http://${AUDIO_HOST}:${server.address().port}/episode-nocors.wav` });
       return res.end();
@@ -244,18 +279,39 @@ export async function startMockServer() {
       return res.end(toneWav());
     }
     // Like a real podcast host: honours Range, so the <audio> element is seekable.
-    const sendRanged = (file) => {
-      const body = fs.readFileSync(path.join(FIXTURES, file));
+    const sendRanged = (file, type = 'audio/mpeg') => {
+      const body = Buffer.isBuffer(file) ? file : fs.readFileSync(path.join(FIXTURES, file));
       const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
       if (!m) {
-        res.writeHead(200, { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes', 'content-length': body.length, 'access-control-allow-origin': '*' });
+        res.writeHead(200, { 'content-type': type, 'accept-ranges': 'bytes', 'content-length': body.length, 'access-control-allow-origin': '*' });
         return res.end(body);
       }
       const start = m[1] ? Number(m[1]) : Math.max(0, body.length - Number(m[2]));
       const end = m[1] && m[2] ? Math.min(Number(m[2]), body.length - 1) : body.length - 1;
-      res.writeHead(206, { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes', 'content-range': `bytes ${start}-${end}/${body.length}`, 'content-length': end - start + 1, 'access-control-allow-origin': '*' });
+      res.writeHead(206, { 'content-type': type, 'accept-ranges': 'bytes', 'content-range': `bytes ${start}-${end}/${body.length}`, 'content-length': end - start + 1, 'access-control-allow-origin': '*' });
       return res.end(body.subarray(start, end + 1));
     };
+    // podcast-long in any format. The extension's full download (no Range) only gets the first
+    // `slow.upTo(fraction)` of the file; Range requests (the player's) are served at once.
+    if (url.pathname.startsWith('/episode-slow.')) {
+      const ext = url.pathname.split('.').pop();
+      const body = ext === 'wav' ? beepsWav() : fs.readFileSync(path.join(FIXTURES, `podcast-long.${ext}`));
+      if (req.headers.range) return sendRanged(body, AUDIO_TYPES[ext]);
+      slow.downloads += 1;
+      res.writeHead(200, { 'content-type': AUDIO_TYPES[ext], 'content-length': body.length, 'access-control-allow-origin': '*' });
+      let sent = 0;
+      const pump = () => {
+        const to = Math.floor(body.length * slow.fraction);
+        if (to > sent) res.write(body.subarray(sent, to));
+        sent = Math.max(sent, to);
+        if (sent < body.length) return;
+        slow.off('more', pump);
+        res.end();
+      };
+      slow.on('more', pump);
+      res.on('close', () => slow.off('more', pump));
+      return pump();
+    }
     if (url.pathname === '/episode-long.mp3') return sendRanged('podcast-long.mp3');
     if (url.pathname === '/episode.mp3') return sendRanged('podcast.mp3');
     if (url.pathname === '/episode.wav') return send(200, 'audio/wav', toneWav());
@@ -268,7 +324,7 @@ export async function startMockServer() {
     send(404, 'text/plain', 'not found');
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { server, port: server.address().port, close: () => new Promise((r) => server.close(r)) };
+  return { server, slow, port: server.address().port, close: () => new Promise((r) => server.close(r)) };
 }
 
 // Copy of extension/ whose manifest pre-grants `hosts` (stands in for an accepted

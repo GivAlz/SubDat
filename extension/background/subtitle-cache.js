@@ -834,12 +834,85 @@ export function coveredShare(a, b) {
   return Math.max(0, overlap) / Math.max(0.001, a.endSec - a.startSec);
 }
 
-// A cue mostly covered by the incoming one is replaced by it (a re-transcription of the
+// ---- Joining two transcriptions of neighbouring audio that overlap by a few seconds. A jump cuts the
+// audio mid-word; filling the gap later transcribes ~2 s past both edges, so the cut words are heard whole
+// there. The word times then say where to change over. Same for podcast slices and video segments.
+const EDGE_OVERLAP_MAX_SEC = 4.5; // up to here an overlap is an edge, not a re-transcription
+const CONTAINED_SLACK_SEC = 0.25;
+const MIN_JOIN_OVERLAP_SEC = 0.3; // less is timestamp jitter between consecutive cues
+const SAME_WORD_SEC = 0.4; // how far apart two passes may place the same word
+
+const normWord = (w) => w.text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+const midOf = (w) => (w.start + w.end) / 2;
+const hasTimedWords = (cue) => cue.words?.length > 0 && cue.words.every((w) => Number.isFinite(w.start) && Number.isFinite(w.end));
+
+// cue with only words[from, to); null if none are left. The text is cut out of the original one, so
+// languages written without spaces keep their form.
+function sliceCue(cue, from, to) {
+  if (from <= 0 && to >= cue.words.length) return cue;
+  const words = cue.words.slice(from, to);
+  if (words.length === 0) return null;
+  let pos = 0;
+  let start = 0;
+  let end = cue.text.length;
+  let found = true;
+  cue.words.forEach((w, i) => {
+    const at = cue.text.indexOf(w.text, pos);
+    if (at < 0) found = false;
+    if (i === from) start = at;
+    pos = at + w.text.length;
+    if (i === to - 1) end = pos;
+  });
+  const text = found ? cue.text.slice(start, end) : words.map((w) => w.text).join(' ');
+  return { ...cue, words, text, confirmedText: text, startSec: words[0].start, endSec: Math.max(words[0].start, words.at(-1).end) };
+}
+
+// `word` is a cut-off piece of a longer word the other cue heard whole.
+const isPieceOf = (word, others) => others.some((o) => {
+  const inside = Math.min(word.end, o.end) - Math.max(word.start, o.start);
+  return o.end - o.start > word.end - word.start && inside >= 0.8 * Math.max(0.01, word.end - word.start);
+});
+
+// left starts and ends before right, overlapping: [left, right] without doubled or cut-off words (null =
+// nothing left of it). Changes over at a word both heard, the one nearest the middle of the overlap (each
+// side is least reliable at its own cut); without one, at the middle.
+export function joinCues(left, right) {
+  let keepLeft = left.words.length;
+  let dropRight = 0;
+  const overlap = left.endSec - right.startSec;
+  if (overlap >= MIN_JOIN_OVERLAP_SEC) {
+    const middle = (left.endSec + right.startSec) / 2;
+    let best = Infinity;
+    left.words.forEach((l, i) => {
+      if (l.end < right.startSec - SAME_WORD_SEC || !normWord(l)) return;
+      right.words.forEach((r, j) => {
+        const off = Math.abs(midOf(l) - midOf(r));
+        if (off > SAME_WORD_SEC || normWord(l) !== normWord(r)) return;
+        const score = Math.abs(midOf(l) - middle) + off;
+        if (score < best) {
+          best = score;
+          keepLeft = i + 1;
+          dropRight = j + 1;
+        }
+      });
+    });
+    if (best === Infinity) {
+      while (keepLeft > 0 && midOf(left.words[keepLeft - 1]) >= middle) keepLeft -= 1;
+      while (dropRight < right.words.length && midOf(right.words[dropRight]) < middle) dropRight += 1;
+    }
+  }
+  while (keepLeft > 0 && isPieceOf(left.words[keepLeft - 1], right.words.slice(dropRight))) keepLeft -= 1;
+  while (dropRight < right.words.length && isPieceOf(right.words[dropRight], left.words.slice(0, keepLeft))) dropRight += 1;
+  return [sliceCue(left, 0, keepLeft), sliceCue(right, dropRight, right.words.length)];
+}
+
+// Cues that overlap at an edge are joined word by word (joinCues). Otherwise:
+// a cue mostly covered by the incoming one is replaced by it (a re-transcription of the
 // same audio). An incoming cue mostly inside a kept one is dropped: its audio is already
 // transcribed, and replacing a long cue with a short re-transcribed piece of it lost every
 // word of the long cue outside that piece.
 export function upsertCueIntoList(existingCues, incomingCue, maxCues = MAX_CUES_PER_TITLE) {
-  const normalized = normalizeCue(incomingCue);
+  let normalized = normalizeCue(incomingCue);
   const kept = Array.isArray(existingCues)
     ? existingCues.filter((item) => item && Number.isFinite(item.startSec) && Number.isFinite(item.endSec))
     : [];
@@ -849,8 +922,24 @@ export function upsertCueIntoList(existingCues, incomingCue, maxCues = MAX_CUES_
 
   const next = [];
   for (const item of kept) {
-    if (coveredShare(item, normalized) > OVERLAP_RATIO_THRESHOLD) continue;
-    if (coveredShare(normalized, item) > OVERLAP_RATIO_THRESHOLD) {
+    const overlap = Math.min(item.endSec, normalized.endSec) - Math.max(item.startSec, normalized.startSec);
+    const itemFirst = item.startSec < normalized.startSec - CONTAINED_SLACK_SEC && item.endSec < normalized.endSec - CONTAINED_SLACK_SEC;
+    const itemLast = item.startSec > normalized.startSec + CONTAINED_SLACK_SEC && item.endSec > normalized.endSec + CONTAINED_SLACK_SEC;
+    const replaces = coveredShare(item, normalized) > OVERLAP_RATIO_THRESHOLD;
+    const inside = coveredShare(normalized, item) > OVERLAP_RATIO_THRESHOLD;
+    if (
+      overlap > 0 && (itemFirst || itemLast) &&
+      (overlap <= EDGE_OVERLAP_MAX_SEC || (!replaces && !inside)) &&
+      hasTimedWords(item) && hasTimedWords(normalized)
+    ) {
+      const joined = itemFirst ? joinCues(item, normalized) : joinCues(normalized, item).reverse();
+      if (!joined[1]) return { updated: false, cue: null, cues: kept }; // it only repeated what is there
+      normalized = joined[1];
+      if (joined[0]) next.push(joined[0]);
+      continue;
+    }
+    if (replaces) continue;
+    if (inside) {
       return { updated: false, cue: null, cues: kept };
     }
     next.push(item);

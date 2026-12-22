@@ -1357,6 +1357,7 @@
           state.cachedRenderKey = '';
           const seekTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
           startMseStream(seekTime, { clearProcessed: true });
+          sendMediaSync(video, true); // while paused nothing else reports the new position
           evaluateCachePlayback(video, true);
           scheduleRender();
           return;
