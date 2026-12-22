@@ -120,7 +120,7 @@ Diarization models are looked up in `~/.cache/subdat/` (`pyannote_segmentation_3
 ## What `./setup.sh` installs
 
 - **On macOS (Apple Silicon, macOS 26+ / Xcode 26+):**
-  - Clones `BradleyFarquharson/cohere-metal` into `vendor/cohere-metal` and `antirez/cohere-asr.c` into `vendor/cohere-asr.c`
+  - Clones `BradleyFarquharson/cohere-metal` into `vendor/cohere-metal` and `antirez/cohere-asr.c` into `vendor/cohere-asr.c`, at the commits pinned in `setup.sh` (an existing clone is moved to them)
   - Builds `vendor/cohere-asr.c/libcohere_asr_metal.a` for built-in optional 2B support, then builds `server/mac/.build/release/subdat-mac`
   - Exports Cohere Transcribe 2.0 Nano weights once to `~/.cache/cohere-metal/nano`
   - Installs `onnxruntime` into `vendor/cohere-metal/.venv` (if present) for neural diarization

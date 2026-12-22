@@ -157,23 +157,30 @@ mkdir -p "${VENDOR_DIR}" "${MODELS_DIR}"
 COHERE_ASR_DIR="${VENDOR_DIR}/cohere-asr.c"
 DOWNLOADED_2B=0
 
+# The engine versions SubDat is tested with. Rerun the benchmarks before changing them.
+COHERE_METAL_COMMIT=6a63cfa0d53b4153ec0430e861e3fc058f007e48
+COHERE_ASR_COMMIT=41d2e04e75ed663a369b477e06eda7d29012f14f
+
+# fetch_vendor <dir> <url> <commit>: clone, or move an existing clone, to exactly that commit.
+# Local edits are never overwritten: git refuses the checkout and setup stops.
+fetch_vendor() {
+  local dir="$1" url="$2" commit="$3"
+  [[ -d "${dir}/.git" ]] || git init -q "${dir}"
+  if [[ "$(git -C "${dir}" rev-parse -q --verify HEAD || true)" == "${commit}" ]]; then
+    echo "==> ${dir##*/} already at ${commit:0:7}"
+    return
+  fi
+  echo "==> Fetching ${dir##*/} at ${commit:0:7}..."
+  git -C "${dir}" fetch -q --depth 1 "${url}" "${commit}"
+  git -C "${dir}" checkout -q --detach "${commit}"
+}
+
 if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
   echo "==> Detected macOS Apple Silicon — setting up cohere-metal + cohere-asr.c Metal (optional 2B)"
 
   COHERE_METAL_DIR="${VENDOR_DIR}/cohere-metal"
-  if [[ ! -d "${COHERE_METAL_DIR}/.git" ]]; then
-    echo "==> Cloning BradleyFarquharson/cohere-metal..."
-    git clone --depth 1 https://github.com/BradleyFarquharson/cohere-metal.git "${COHERE_METAL_DIR}"
-  else
-    echo "==> vendor/cohere-metal already present"
-  fi
-
-  if [[ ! -d "${COHERE_ASR_DIR}/.git" ]]; then
-    echo "==> Cloning antirez/cohere-asr.c (for built-in optional 2B support)..."
-    git clone --depth 1 https://github.com/antirez/cohere-asr.c.git "${COHERE_ASR_DIR}"
-  else
-    echo "==> vendor/cohere-asr.c already present"
-  fi
+  fetch_vendor "${COHERE_METAL_DIR}" https://github.com/BradleyFarquharson/cohere-metal.git "${COHERE_METAL_COMMIT}"
+  fetch_vendor "${COHERE_ASR_DIR}" https://github.com/antirez/cohere-asr.c.git "${COHERE_ASR_COMMIT}"
 
   echo "==> Building vendor/cohere-asr.c libcohere_asr_metal.a..."
   make -C "${COHERE_ASR_DIR}" -j4 libcohere_asr_metal.a
@@ -199,12 +206,7 @@ if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
 else
   echo "==> Detected ${OS} (${ARCH}) — setting up antirez/cohere-asr.c"
 
-  if [[ ! -d "${COHERE_ASR_DIR}/.git" ]]; then
-    echo "==> Cloning antirez/cohere-asr.c..."
-    git clone --depth 1 https://github.com/antirez/cohere-asr.c.git "${COHERE_ASR_DIR}"
-  else
-    echo "==> vendor/cohere-asr.c already present"
-  fi
+  fetch_vendor "${COHERE_ASR_DIR}" https://github.com/antirez/cohere-asr.c.git "${COHERE_ASR_COMMIT}"
 
   if [[ -z "${BACKEND}" ]]; then
     if command -v nvcc >/dev/null 2>&1; then
