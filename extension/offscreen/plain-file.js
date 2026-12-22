@@ -5,7 +5,7 @@
 // of 30-180 s), far faster than the ASR it feeds, so parallel decode would gain nothing.
 
 export const MIN_SLICE_SEC = 8; // at the playhead: words must appear soon even on a slow machine
-export const MAX_SLICE_SEC = 180; // far ahead (or behind): fewer round trips; bounds the decoded buffer
+export const MAX_SLICE_SEC = 24; // far ahead (or behind): about one ASR chunk. A slice cannot be interrupted, so a seek waits for it
 export const RUN_GAP_SEC = 0.3; // audio starting this close to where the last piece ended continues it
 const GAP_EPS = 0.1; // frame alignment leaves < 1 frame (26 ms) between neighbouring slices
 
