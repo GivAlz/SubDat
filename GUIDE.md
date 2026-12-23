@@ -27,7 +27,7 @@ The **Engine** setting lets you choose:
 Everything runs on your own computer:
 
 - **Minimum:** 8 GB of RAM and a recent computer with a GPU (an Apple Silicon Mac, or a PC with a dedicated or modern integrated GPU). The Nano model needs about 1 GB on disk.
-- **Optional 2B model:** 16 GB of RAM or more, and about 4.3 GB of disk.
+- **Optional 2B model:** 16 GB of RAM or more, and about 2.2 GB of disk on a Mac, 4.3 GB on other systems.
 - **Without a usable GPU:** The browser engine falls back to the CPU, which is much slower and subtitles may lag behind the audio. Check the **Stats** tab to see if your machine is keeping up.
 
 ### Native engine install options (`./setup.sh`)
@@ -39,7 +39,7 @@ You need macOS 26+ with Xcode 26+ on Apple Silicon, or Linux / WSL2 with a C too
 ```
 
 Useful flags:
-- `--with-2b` — also download the ~4.3 GB Cohere Transcribe 2.0 2B model (`models/cohere-transcribe-2.0`) for **Balanced** and **Max Live** qualities.
+- `--with-2b` — also download the Cohere Transcribe 2.0 2B model (~2.2 GB on a Mac, ~4.3 GB on other systems) for **Balanced** and **Max Live** qualities.
 - `--skip-model` — build only, skip model downloads.
 - `--backend cuda|rocm|blas|metal` — force a `cohere-asr.c` backend (non-macOS).
 - `--model 2b` — use the 2B model as the primary model for `cohere-asr.c`.

@@ -49,10 +49,10 @@ When run interactively without model flags, setup.sh detects your hardware and l
 choose which model(s) to download.
 
 Options:
-  --skip-model               Build the server binary only without downloading/exporting weights
-  --with-2b                  Also download the ~4.3 GB Cohere Transcribe 2.0 2B model into
-                             models/cohere-transcribe-2.0 for Hybrid / Definitive 2B modes
-                             (macOS: also converts it for the faster Swift engine, 2.2 GB more)
+  --skip-model               Build the server binary only without downloading weights
+  --with-2b                  Also download the Cohere Transcribe 2.0 2B model for Hybrid / Definitive
+                             2B modes (macOS: ~2.2 GB into ~/.cache/cohere-metal/full-q8,
+                             other systems: ~4.3 GB into models/cohere-transcribe-2.0)
   --backend blas|cuda|rocm   Force a specific cohere-asr.c backend on non-macOS systems
   --model nano|2b            Primary model variant to download for cohere-asr.c (default: nano)
   -y, --yes                  Non-interactive mode (accept defaults without prompting)
@@ -108,14 +108,18 @@ if [[ "${MODEL_EXPLICIT}" -eq 0 && -t 0 ]]; then
   fi
 
   NANO_TAG=""
+  TWO_B_TAG=""
+  BOTH_SIZE="5.2"
   if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
     CACHE_CHECK="${COHERE_METAL_DIR_OVERRIDE:-${HOME}/.cache/cohere-metal/nano}"
     [[ -f "${CACHE_CHECK}/weights.bin" && -f "${CACHE_CHECK}/index.json" ]] && NANO_TAG=" [installed]"
+    CACHE_CHECK="${HOME}/.cache/cohere-metal/full-q8"
+    [[ -f "${CACHE_CHECK}/weights.bin" && -f "${CACHE_CHECK}/index.json" ]] && TWO_B_TAG=" [installed]"
+    BOTH_SIZE="3.1"
   else
     [[ -f "${MODELS_DIR}/cohere-transcribe-2.0-nano/config.json" ]] && NANO_TAG=" [installed]"
+    [[ -f "${MODELS_DIR}/cohere-transcribe-2.0/config.json" ]] && TWO_B_TAG=" [installed]"
   fi
-  TWO_B_TAG=""
-  [[ -f "${MODELS_DIR}/cohere-transcribe-2.0/config.json" ]] && TWO_B_TAG=" [installed]"
 
   REC1=""; REC2=""
   [[ "${RECOMMENDED}" -eq 1 ]] && REC1=" [recommended]"
@@ -129,7 +133,7 @@ if [[ "${MODEL_EXPLICIT}" -eq 0 && -t 0 ]]; then
   fi
   echo "Choose which transcription model(s) to download:"
   echo "  1) Nano only (~0.9 GB) — fast, lightweight (8 GB+ RAM)${NANO_TAG}${REC1}"
-  echo "  2) Both Nano and 2B (~5.2 GB) — fast live + higher-accuracy Balanced & Max Live modes (16 GB+ RAM)${TWO_B_TAG}${REC2}"
+  echo "  2) Both Nano and 2B (~${BOTH_SIZE} GB) — fast live + higher-accuracy Balanced & Max Live modes (16 GB+ RAM)${TWO_B_TAG}${REC2}"
   if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
     MAX_CHOICE=2
   else
@@ -176,12 +180,36 @@ fetch_vendor() {
   git -C "${dir}" checkout -q --detach "${commit}"
 }
 
-# The Python packages that convert weights for cohere-metal
-install_export_tools() {
-  if [[ ! -d "${COHERE_METAL_DIR}/.venv" ]]; then
-    python3 -m venv "${COHERE_METAL_DIR}/.venv" || return
+checksum_ok() {
+  [[ -f "$1/$2" ]] && (cd "$1" && grep "  $2\$" SHA256SUMS | shasum -a 256 -c --status 2>/dev/null)
+}
+
+# download_converted <dir> <repo> <commit>: a model converted for cohere-metal, from Hugging Face.
+# Files collect in <dir>.part (a rerun resumes there); <dir> appears only once every checksum matches.
+download_converted() {
+  local dir="${1%/}" url="https://huggingface.co/$2/resolve/$3" file
+  local part="${dir}.part"
+  if [[ -f "${dir}/weights.bin" && -f "${dir}/index.json" ]]; then
+    echo "==> Model already installed at ${dir}"
+    return
   fi
-  "${COHERE_METAL_DIR}/.venv/bin/pip" install -r "${COHERE_METAL_DIR}/tools/requirements.txt"
+  if [[ -e "${dir}" ]] && ! rmdir "${dir}" 2>/dev/null; then
+    echo "${dir} exists but is not a complete model. Move it away first." >&2
+    return 1
+  fi
+  echo "==> Downloading $2 to ${dir}..."
+  mkdir -p "${part}" || return 1
+  curl -fsSL --retry 3 -o "${part}/SHA256SUMS" "${url}/SHA256SUMS" || return 1
+  for file in index.json vocab.json alignment.json weights.bin; do
+    checksum_ok "${part}" "${file}" && continue
+    curl -fL --progress-bar --retry 3 -C - -o "${part}/${file}" "${url}/${file}" || return 1
+    if ! checksum_ok "${part}" "${file}"; then
+      echo "${file}: wrong checksum" >&2
+      rm -f "${part}/${file}"
+      return 1
+    fi
+  done
+  mv "${part}" "${dir}"
 }
 
 if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
@@ -199,15 +227,12 @@ if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
 
   CACHE_DIR="${COHERE_METAL_DIR_OVERRIDE:-${HOME}/.cache/cohere-metal/nano}"
   if [[ "${SKIP_MODEL}" -eq 0 ]]; then
-    if [[ -f "${CACHE_DIR}/weights.bin" && -f "${CACHE_DIR}/index.json" ]]; then
-      echo "==> Model weights already exported at ${CACHE_DIR}"
-    else
-      echo "==> Exporting Cohere Transcribe 2.0 Nano weights to ${CACHE_DIR} (one-time ~0.9 GB download)..."
-      install_export_tools
-      (cd "${COHERE_METAL_DIR}" && HF_HUB_DISABLE_XET=1 .venv/bin/python tools/export.py)
-    fi
+    download_converted "${CACHE_DIR}" GivAlz/cohere-transcribe-2.0-nano-cohere-metal f8c3072b4758567437b01254c68c96f7e96e936f || {
+      echo "Could not download the Nano model. Run ./setup.sh again to continue." >&2
+      exit 1
+    }
   else
-    echo "==> Skipping model export (--skip-model)"
+    echo "==> Skipping model download (--skip-model)"
   fi
 else
   echo "==> Detected ${OS} (${ARCH}) — setting up antirez/cohere-asr.c"
@@ -244,30 +269,28 @@ else
 fi
 
 if [[ "${SKIP_MODEL}" -eq 0 && "${WITH_2B}" -eq 1 && "${DOWNLOADED_2B}" -eq 0 ]]; then
-  MODEL_2B_DIR="${MODELS_DIR}/cohere-transcribe-2.0"
-  echo "==> Downloading Cohere Transcribe 2.0 (2B, ~4.3 GB) weights into ${MODEL_2B_DIR}..."
-  python3 "${COHERE_ASR_DIR}/download_model.py" 2b -d "${MODEL_2B_DIR}"
-
   if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
-    CONVERTED_2B_DIR="${HOME}/.cache/cohere-metal/full-q8"
-    if [[ -f "${CONVERTED_2B_DIR}/weights.bin" && -f "${CONVERTED_2B_DIR}/index.json" ]]; then
-      echo "==> 2B already converted at ${CONVERTED_2B_DIR}"
-    else
-      echo "==> Converting 2B for the faster Swift engine (one time, 2.2 GB more disk)..."
-      { "${COHERE_METAL_DIR}/.venv/bin/python" -c "import transformers, torch" 2>/dev/null || install_export_tools; } &&
-        "${COHERE_METAL_DIR}/.venv/bin/python" "${ROOT_DIR}/scripts/export_2b.py" ||
-        echo "    (conversion failed: 2B still works, about 3x slower. Run ./setup.sh --with-2b to try again)"
-    fi
+    download_converted "${HOME}/.cache/cohere-metal/full-q8" GivAlz/cohere-transcribe-2.0-cohere-metal-q8q4 43af42bba65ec3b0d77de7cb1ea81bdbb5ff8d87 ||
+      echo "    (could not download 2B, Nano works without it. Run ./setup.sh --with-2b again to continue)" >&2
+  else
+    MODEL_2B_DIR="${MODELS_DIR}/cohere-transcribe-2.0"
+    echo "==> Downloading Cohere Transcribe 2.0 (2B, ~4.3 GB) weights into ${MODEL_2B_DIR}..."
+    python3 "${COHERE_ASR_DIR}/download_model.py" 2b -d "${MODEL_2B_DIR}"
   fi
 fi
 
 if [[ "${SKIP_MODEL}" -eq 0 ]]; then
   echo "==> Fetching neural speaker diarization bundle: Pyannote Segmentation 3.0 + WeSpeaker ResNet34-LM (~31 MB)..."
   python3 "${ROOT_DIR}/scripts/download_diarization.py"
-  if [[ -x "${VENDOR_DIR}/cohere-metal/.venv/bin/pip" ]]; then
-    if ! "${VENDOR_DIR}/cohere-metal/.venv/bin/python" -c "import onnxruntime" >/dev/null 2>&1; then
+  if [[ "${IS_APPLE_SILICON}" -eq 1 ]]; then
+    # The server only loads the .dylib in this package, from this folder. The Python version is fixed because the
+    # newest package for macOS's own Python 3.9 has no .dylib.
+    ORT_VENV_LIB="${COHERE_METAL_DIR}/.venv/lib"
+    if ! compgen -G "${ORT_VENV_LIB}/python*/site-packages/onnxruntime/capi/libonnxruntime*.dylib" >/dev/null; then
       echo "==> Installing onnxruntime into vendor/cohere-metal/.venv for neural speaker diarization..."
-      "${VENDOR_DIR}/cohere-metal/.venv/bin/pip" install -q onnxruntime || true
+      python3 -m pip install -q --upgrade --no-deps --only-binary=:all: --platform macosx_14_0_arm64 \
+        --python-version 3.12 --ignore-requires-python --target "${ORT_VENV_LIB}/python3.12/site-packages" onnxruntime==1.32.0 ||
+        echo "    (failed: speaker colors will be less accurate. Run ./setup.sh again to retry)" >&2
     fi
   fi
 fi

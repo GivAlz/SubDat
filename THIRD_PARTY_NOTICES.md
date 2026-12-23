@@ -30,12 +30,13 @@ modified file stays under Apache-2.0. Details: `extension/vendor/README.md`.
 | Model | Used for | License |
 |---|---|---|
 | [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | native engines (default model) | Apache-2.0 |
+| [Cohere Transcribe 2.0 Nano for cohere-metal](https://huggingface.co/GivAlz/cohere-transcribe-2.0-nano-cohere-metal) (converted from Cohere's) | macOS server | Apache-2.0 |
 | [Cohere Transcribe 2.0 Nano ONNX](https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX) | browser engine | Apache-2.0 |
 | [Cohere Transcribe 2.0 (2B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | optional Hybrid / Definitive modes | Apache-2.0 |
+| [Cohere Transcribe 2.0 (2B) for cohere-metal](https://huggingface.co/GivAlz/cohere-transcribe-2.0-cohere-metal-q8q4) (converted from Cohere's, 8-bit encoder, 4-bit decoder) | optional Hybrid / Definitive modes on macOS | Apache-2.0 |
 | [Pyannote Segmentation 3.0](https://huggingface.co/pyannote/segmentation-3.0) (ONNX export from [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models)) | speaker diarization | MIT |
 | [WeSpeaker ResNet34-LM](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM) (ONNX from [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)) | speaker embeddings (default) | CC-BY-4.0 |
 | [WeSpeaker CAM++](https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus) (ONNX from [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)) | speaker embeddings (optional) | Apache-2.0 |
 
-The licenses above are the ones stated on each project's model card or repository. The Python
-tooling `setup.sh` installs into `vendor/cohere-metal/.venv` (from cohere-metal's
-`tools/requirements.txt`, plus `onnxruntime`) keeps its own licenses as well.
+The licenses above are the ones stated on each project's model card or repository. `onnxruntime`,
+which `setup.sh` installs into `vendor/cohere-metal/.venv` on macOS, keeps its own license (MIT) as well.
