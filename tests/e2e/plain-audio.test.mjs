@@ -633,3 +633,149 @@ test('(i) podcast transcript mode: button appears once done, scrolls cues, doubl
     await browser.close();
   }
 });
+
+for (const play of [false, true]) {
+  test(`(o) podcast with idle video embed placed first, ${play ? 'playing' : 'paused'} -> detects podcast and offers Buffer Transcribe`, async () => {
+    const { browser, worker } = await launchWithExtension(extDir);
+    try {
+      await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+      const page = await browser.newPage();
+      await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?withvideo&mp3&lazy`);
+      const idleFrame = await waitFor(() => page.frames().find((f) => f.url().includes('/idle-embed')), 'idle video iframe');
+      const podcastFrame = await waitFor(() => page.frames().find((f) => f.url().includes('/podcast-player')), 'podcast iframe');
+      await waitFor(() => idleFrame.evaluate(() => Boolean(document.querySelector('video'))), 'idle video element');
+      await page.bringToFront();
+
+      // Open the popup while /idle-embed is the only frame with media, so it locks remoteVideo.
+      const popup = await openPopup(browser, worker);
+      await waitFor(
+        () => popup.evaluate(async () => {
+          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+          const info = await chrome.tabs.sendMessage(tab.id, { type: 'PROBE_MEDIA_INFO' }).catch(() => null);
+          return Boolean(info && info.hasVideo === true && info.isAudioOnly === false);
+        }),
+        'idle video embed to lock remoteVideo'
+      );
+
+      // Load the podcast <audio> src asynchronously (like Podigee's postMessage config).
+      await podcastFrame.evaluate(() => window.__loadAudio());
+      await waitFor(() => podcastFrame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'podcast audio metadata');
+      if (play) {
+        await podcastFrame.evaluate(() => document.querySelector('audio').play());
+        await waitFor(() => podcastFrame.evaluate(() => document.querySelector('audio').currentTime > 0.3), 'podcast audio playing');
+      }
+
+      const read = () =>
+        popup.evaluate(() => {
+          const shown = (id) => !document.getElementById(id).hidden;
+          return {
+            audioOnly: shown('download-md-btn'),
+            toggle: document.getElementById('toggle-btn').textContent.trim(),
+            enableBuffer: shown('enable-buffer-btn') ? document.getElementById('enable-buffer-btn').textContent.trim() : null
+          };
+        });
+      await waitFor(async () => {
+        const r = await read();
+        return r.audioOnly && r.toggle === 'Buffer Transcribe';
+      }, 'popup to detect podcast over idle video embed', 6000);
+      const r = await read();
+      assert.equal(r.audioOnly, true, `popup showed: ${JSON.stringify(r)}`);
+      assert.equal(r.toggle, 'Buffer Transcribe', `popup showed: ${JSON.stringify(r)}`);
+      assert.equal(r.enableBuffer, null, `popup showed: ${JSON.stringify(r)}`);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+test('(p) clicking Buffer Transcribe on podcast with idle video embed transcribes to Done', async () => {
+  asr.log.length = 0;
+  asr.heard.clear();
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?withvideo&lazy`);
+    const idleFrame = await waitFor(() => page.frames().find((f) => f.url().includes('/idle-embed')), 'idle video iframe');
+    const podcastFrame = await waitFor(() => page.frames().find((f) => f.url().includes('/podcast-player')), 'podcast iframe');
+    await waitFor(() => idleFrame.evaluate(() => Boolean(document.querySelector('video'))), 'idle video element');
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        const info = await chrome.tabs.sendMessage(tab.id, { type: 'PROBE_MEDIA_INFO' }).catch(() => null);
+        return Boolean(info && info.hasVideo === true && info.isAudioOnly === false);
+      }),
+      'idle video embed to lock remoteVideo'
+    );
+
+    await podcastFrame.evaluate(() => window.__loadAudio());
+    await waitFor(() => podcastFrame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'podcast audio metadata');
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'Buffer Transcribe offer over idle video embed',
+      6000
+    );
+    await popup.evaluate(() => document.getElementById('toggle-btn').click());
+    await waitFor(
+      () => popup.evaluate(() => document.getElementById('latency-chip').textContent.trim() === 'Done'),
+      'plain-file buffer transcription with idle video embed to reach Done',
+      20000
+    );
+    assert.ok(asr.heard.size >= 180, `expected >= 18 s of audio heard, got ${asr.heard.size * 0.1} s`);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('(q) podcast playing alongside buffered paused MSE video iframe -> offers plain-file Buffer Transcribe', async () => {
+  const { browser, worker } = await launchWithExtension(extDir);
+  try {
+    await patchSettings(worker, { serverUrl: `http://127.0.0.1:${mock.port}` });
+    const page = await browser.newPage();
+    await page.goto(`http://${SITE_HOST}:${mock.port}/podcast?withmse&mp3&lazy`);
+    const mseFrame = await waitFor(() => page.frames().find((f) => f.url().includes('/player')), 'MSE video iframe');
+    const podcastFrame = await waitFor(() => page.frames().find((f) => f.url().includes('/podcast-player')), 'podcast iframe');
+    await waitFor(
+      () => mseFrame.evaluate(() => {
+        const v = document.querySelector('video');
+        return Boolean(v && v.buffered.length > 0 && v.readyState >= 2);
+      }),
+      'MSE video iframe to buffer'
+    );
+    await mseFrame.evaluate(() => document.querySelector('video')?.pause());
+    await page.bringToFront();
+
+    const popup = await openPopup(browser, worker);
+    await waitFor(
+      () => popup.evaluate(async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        const info = await chrome.tabs.sendMessage(tab.id, { type: 'PROBE_MEDIA_INFO' }).catch(() => null);
+        return Boolean(info && info.mseAvailable === true && info.isAudioOnly === false);
+      }),
+      'MSE video iframe to be detected first'
+    );
+
+    await podcastFrame.evaluate(() => window.__loadAudio());
+    await waitFor(() => podcastFrame.evaluate(() => document.querySelector('audio')?.readyState >= 1), 'podcast audio metadata');
+    await podcastFrame.evaluate(() => document.querySelector('audio').play());
+    await waitFor(() => podcastFrame.evaluate(() => document.querySelector('audio').currentTime > 0.3), 'podcast audio playing');
+
+    await waitFor(
+      () => popup.evaluate(() => !document.getElementById('download-md-btn').hidden && document.getElementById('toggle-btn').textContent.trim() === 'Buffer Transcribe'),
+      'popup to detect playing podcast over paused MSE video iframe',
+      6000
+    );
+    const probe = await popup.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      return chrome.tabs.sendMessage(tab.id, { type: 'PROBE_MEDIA_INFO' });
+    });
+    assert.equal(probe.isAudioOnly, true, `probe: ${JSON.stringify(probe)}`);
+    assert.ok(probe.plainFileSrc && probe.plainFileSrc.includes('/episode.mp3'), `probe: ${JSON.stringify(probe)}`);
+    assert.equal(probe.mseAvailable, false, `probe: ${JSON.stringify(probe)}`);
+  } finally {
+    await browser.close();
+  }
+});

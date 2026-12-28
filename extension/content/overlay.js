@@ -154,6 +154,13 @@
   // Stand-in for a <video> inside a cross-origin player iframe, fed by REMOTE_VIDEO
   // messages from mse-hook.js in that frame. Read-only (play()/pause() do nothing):
   // embedded non-DRM players are buffered via MSE, which never drives playback.
+  function remoteRank(m) {
+    if (!m) return -1;
+    if (!m.paused) return m.readyState >= 2 ? 3 : 2;
+    if (m.readyState >= 1 || m.plainFile) return 1;
+    return 0;
+  }
+
   class RemoteVideo extends EventTarget {
     constructor() {
       super();
@@ -164,6 +171,9 @@
       this.duration = NaN;
       this.readyState = 0;
       this.mediaKeys = null;
+      this.isAudioOnly = false;
+      this.plainFile = false;
+      this.mediaSrc = '';
       this.lastSeen = -Infinity;
       this.sourceWindow = null;
       this.seekGuardUntil = 0;
@@ -187,8 +197,18 @@
     }
     pause() {}
     update(msg, sourceWindow) {
-      // Follow one player frame; switch only when it goes quiet.
-      if (this.sourceWindow && this.sourceWindow !== sourceWindow && this.isConnected) return;
+      // Follow one player frame, but let a higher-ranked or newly playing frame take over.
+      const switching = Boolean(this.sourceWindow && this.sourceWindow !== sourceWindow);
+      if (switching && this.isConnected) {
+        const incoming = remoteRank({
+          paused: Boolean(msg.paused),
+          readyState: Number(msg.readyState) || 0,
+          plainFile: Boolean(msg.plainFile)
+        });
+        const current = remoteRank(this);
+        if (!(incoming > current || (msg.event === 'play' && !msg.paused))) return;
+      }
+      if (switching) this.seekGuardUntil = 0;
       this.sourceWindow = sourceWindow;
       const now = performance.now();
       this.lastSeen = now;
@@ -296,31 +316,43 @@
     }
   }
 
-  function probeMseStatus(timeoutMs = 250) {
+  function probeMseStatus(timeoutMs = 250, pickSource = null) {
     return new Promise((resolve) => {
       mseProbeSeq += 1;
       const requestId = mseProbeSeq;
-      // Several hooks may answer (top frame + embedded player frame): resolve on the
-      // first one with audio available, else with the best answer at the timeout.
+      const defaultStatus = () => ({
+        hookInstalled: false,
+        available: false,
+        audioOnly: false,
+        encrypted: hasDrmOnPage(),
+        bufferedCount: 0,
+        mimeType: ''
+      });
+      // Several hooks may answer (top frame + embedded player frames): keep each reply
+      // keyed by source window so multi-frame probes can pick the active player's frame.
+      const bySource = new Map();
       let fallback = null;
       const timer = setTimeout(() => {
         mseProbePending.delete(requestId);
-        resolve(fallback || {
-          hookInstalled: false,
-          available: false,
-          audioOnly: false,
-          encrypted: hasDrmOnPage(),
-          bufferedCount: 0,
-          mimeType: ''
-        });
+        const preferred = typeof pickSource === 'function' ? pickSource() : null;
+        if (preferred) {
+          resolve(bySource.get(preferred) || defaultStatus());
+          return;
+        }
+        resolve(fallback || defaultStatus());
       }, timeoutMs);
 
-      mseProbePending.set(requestId, (status) => {
-        if (status.available) {
+      mseProbePending.set(requestId, (status, source) => {
+        if (source) bySource.set(source, status);
+        if (window.frames.length === 0 && status.available) {
           clearTimeout(timer);
           mseProbePending.delete(requestId);
           resolve(status);
-        } else if (!fallback || (status.hookInstalled && !fallback.hookInstalled)) {
+        } else if (
+          !fallback ||
+          (status.available && !fallback.available) ||
+          (!fallback.available && status.hookInstalled && !fallback.hookInstalled)
+        ) {
           fallback = status;
         }
       });
@@ -330,14 +362,7 @@
       } catch {
         clearTimeout(timer);
         mseProbePending.delete(requestId);
-        resolve({
-          hookInstalled: false,
-          available: false,
-          audioOnly: false,
-          encrypted: hasDrmOnPage(),
-          bufferedCount: 0,
-          mimeType: ''
-        });
+        resolve(defaultStatus());
       }
     });
   }
@@ -630,7 +655,7 @@
           audioLanguage: typeof msg.audioLanguage === 'string' ? msg.audioLanguage.slice(0, 16) : null,
           live: Boolean(msg.live),
           liveBehindSec: Number.isFinite(msg.liveBehindSec) ? msg.liveBehindSec : null
-        });
+        }, event.source);
       }
       return;
     }
@@ -794,7 +819,13 @@
       }
     }
 
-    return bestPlaying || bestVisible || bestAudio || (remoteVideo.isConnected ? remoteVideo : null);
+    const remote = remoteVideo.isConnected ? remoteVideo : null;
+    if (bestPlaying) return bestPlaying;
+    if (remote && !remote.paused && remote.readyState >= 2) return remote;
+    if (bestVisible && (bestVisible.readyState >= 1 || isPlainFileMedia(bestVisible))) return bestVisible;
+    if (bestAudio) return bestAudio;
+    if (remote && (remote.readyState >= 1 || remote.plainFile)) return remote;
+    return bestVisible || remote;
   }
 
   function isAudioOnlyMedia(media, mseStatus) {
@@ -2614,15 +2645,23 @@
 
     if (message.type === 'PROBE_MEDIA_INFO') {
       (async () => {
-        const video = boundVideo || findActiveVideo();
+        const pickMseSource = () => {
+          const active = (boundVideo && boundVideo.isConnected ? boundVideo : null) || findActiveVideo();
+          if (!active) return null;
+          if (active === remoteVideo) {
+            return remoteRank(remoteVideo) >= 1 ? remoteVideo.sourceWindow : null;
+          }
+          return active.ownerDocument?.defaultView || window;
+        };
+        const [mseStatus, audioStatus] = await Promise.all([
+          probeMseStatus(250, pickMseSource),
+          probeAudioLanguage(200)
+        ]);
+        const video = (boundVideo && boundVideo.isConnected ? boundVideo : null) || findActiveVideo();
         const hasVideo = Boolean(video);
         const mediaKey = deriveMediaKey(window.location.href, hasVideo);
         const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
         const duration = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
-        const [mseStatus, audioStatus] = await Promise.all([
-          probeMseStatus(250),
-          probeAudioLanguage(200)
-        ]);
         const hasDrm = hasDrmOnPage() || Boolean(mseStatus.encrypted);
         const isAudioOnly = isAudioOnlyMedia(video, mseStatus);
         const audioLanguage = audioStatus.language || (!hasDrm ? mseStatus.audioLanguage : null) || null;
