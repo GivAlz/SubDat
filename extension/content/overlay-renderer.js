@@ -194,8 +194,53 @@
     return cleaned ? cleaned.split(' ') : [];
   }
 
+  // One token per timed word: { text, glue, at }, `glue` = no space before it, `at` = where it starts in
+  // the text. Chinese and Japanese have no spaces to split at, so there the text is cut where its words
+  // start. null when the words are not those of the text.
+  function timedTokens(text, words) {
+    const cleaned = cleanText(text);
+    const parts = tokenizeText(cleaned);
+    if (!Array.isArray(words) || words.length === 0 || parts.length > words.length) return null;
+    let pos = 0;
+    if (parts.length === words.length) {
+      return parts.map((part) => {
+        const at = pos;
+        pos += part.length + 1;
+        return { text: part, glue: false, at };
+      });
+    }
+    const starts = [];
+    for (const w of words) {
+      const wordText = cleanText(String(w?.text ?? w?.word ?? ''));
+      const at = wordText ? cleaned.indexOf(wordText, pos) : -1;
+      if (at < 0) return null;
+      starts.push(starts.length ? at : 0);
+      pos = at + wordText.length;
+    }
+    return starts.map((at, i) => ({
+      text: cleaned.slice(at, starts[i + 1]).trim(),
+      glue: i > 0 && cleaned[at - 1] !== ' ',
+      at
+    }));
+  }
+
+  function joinTokens(tokens) {
+    return tokens.map((t, i) => (i === 0 || t.glue ? t.text : ` ${t.text}`)).join('');
+  }
+
+  // Width of a text in average Latin letters: Chinese, Japanese and Korean characters are twice as wide.
+  const WIDE_CHARS = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff01-\uff60]/g;
+  function textCols(text) {
+    return text.length + (text.match(WIDE_CHARS)?.length || 0);
+  }
+  const UNSPACED_CHAR = /[\u3001-\u30ff\u3400-\u9fff\uf900-\ufaff\uff01-\uff60]/;
+
   function isSentenceEnd(tokenText) {
-    return /[.!?]["')\]]*$/.test(tokenText);
+    return /[.!?。！？]["')\]」』）】]*$/.test(tokenText);
+  }
+
+  function isClauseEnd(tokenText) {
+    return /[,;:、，；：]["')\]」』）】]*$/.test(tokenText);
   }
 
   function segmentFullText(seg) {
@@ -205,7 +250,7 @@
     if (seg.confirmedText) return seg.confirmedText;
     if (seg.liveText) return seg.liveText;
     if (seg.words && seg.words.length > 0) {
-      return seg.words.map((w) => w.text).join(' ');
+      return joinTokens(seg.words);
     }
     return '';
   }
@@ -257,27 +302,28 @@
           const w = seg.words[i];
           appendToken(w.speakerId, {
             text: w.text,
+            glue: Boolean(w.glue),
             isLive: seg.isFinal ? false : w.isLive,
             isActive: i === activeIdx
           });
         }
       } else {
-        const confirmedTokens = tokenizeText(seg.confirmedText);
-        const timed = highlightOn && seg.isFinal && Array.isArray(seg.timedWords) && seg.timedWords.length === confirmedTokens.length
-          ? seg.timedWords
-          : null;
-        const activeIdx = timed ? findActiveWordIndex(timed, activeTime) : -1;
+        const timed = seg.isFinal ? timedTokens(seg.confirmedText, seg.timedWords) : null;
+        const confirmedTokens = timed || tokenizeText(seg.confirmedText).map((text) => ({ text, glue: false }));
+        const activeIdx = timed && highlightOn ? findActiveWordIndex(seg.timedWords, activeTime) : -1;
         for (let i = 0; i < confirmedTokens.length; i += 1) {
           appendToken(seg.speakerId, {
-            text: confirmedTokens[i],
+            text: confirmedTokens[i].text,
+            glue: confirmedTokens[i].glue,
             isLive: false,
             isActive: i === activeIdx
           });
         }
         if (!seg.isFinal) {
           const liveTokens = tokenizeText(seg.liveText);
-          for (const text of liveTokens) {
-            appendToken(seg.speakerId, { text, isLive: true, isActive: false });
+          for (let i = 0; i < liveTokens.length; i += 1) {
+            const glue = i === 0 && UNSPACED_CHAR.test(liveTokens[0][0]) && UNSPACED_CHAR.test((seg.confirmedText || '').slice(-1));
+            appendToken(seg.speakerId, { text: liveTokens[i], glue, isLive: true, isActive: false });
           }
         }
       }
@@ -290,17 +336,24 @@
     const limit = Math.max(8, maxChars);
     const out = [];
     for (const tok of tokens) {
-      if (tok.text.length <= limit) {
+      if (textCols(tok.text) <= limit) {
         out.push(tok);
-      } else {
-        for (let i = 0; i < tok.text.length; i += limit) {
-          out.push({
-            text: tok.text.slice(i, i + limit),
-            isLive: tok.isLive,
-            isActive: Boolean(tok.isActive)
-          });
-        }
+        continue;
       }
+      let piece = '';
+      let first = true;
+      const push = () => {
+        out.push({ text: piece, glue: first ? Boolean(tok.glue) : true, isLive: tok.isLive, isActive: Boolean(tok.isActive) });
+        first = false;
+      };
+      for (const c of tok.text) {
+        if (piece && textCols(piece + c) > limit) {
+          push();
+          piece = '';
+        }
+        piece += c;
+      }
+      push();
     }
     return out;
   }
@@ -311,18 +364,14 @@
     let hasActive = false;
     for (const tok of tokensSlice) {
       if (tok.isLive) {
-        liveTokens.push(tok.text);
+        liveTokens.push(tok);
       } else {
         confirmedTokens.push(tok);
         if (tok.isActive) hasActive = true;
       }
     }
-    const confirmedPart = confirmedTokens.map((t) => t.text).join(' ');
-    const livePart = liveTokens.join(' ');
-    const fullText =
-      confirmedPart && livePart
-        ? `${confirmedPart} ${livePart}`
-        : confirmedPart || livePart;
+    const confirmedPart = joinTokens(confirmedTokens);
+    const livePart = joinTokens(liveTokens);
 
     return {
       speakerId,
@@ -330,13 +379,17 @@
       isRunStart,
       confirmedPart,
       activeConfirmedTokens: hasActive
-        ? confirmedTokens.map((t) => ({ text: t.text, isActive: Boolean(t.isActive) }))
+        ? confirmedTokens.map((t) => ({ text: t.text, glue: Boolean(t.glue), isActive: Boolean(t.isActive) }))
         : null,
       livePart,
-      charCount: fullText.length,
+      liveGlue: Boolean(liveTokens[0]?.glue),
+      charCount: textCols(joinTokens(tokensSlice)),
       showDash: false
     };
   }
+
+  // A token's width on a line, with the space before it
+  const tokenCols = (tok) => textCols(tok.text) + (tok.glue ? 0 : 1);
 
   function wrapSpeakerRun(run, runIndex, maxChars, firstLineMaxChars) {
     const tokens = splitOversizedTokens(run.tokens, Math.min(maxChars, firstLineMaxChars));
@@ -358,7 +411,7 @@
 
       while (end < tokens.length) {
         const nextLen =
-          end === cursor ? tokens[end].text.length : lineLen + 1 + tokens[end].text.length;
+          end === cursor ? textCols(tokens[end].text) : lineLen + tokenCols(tokens[end]);
         if (nextLen > budget && end > cursor) {
           const balanced = (b) => b && b.len >= budget * 0.6;
           end = balanced(sentenceEnd) ? sentenceEnd.end : balanced(clauseEnd) ? clauseEnd.end : end;
@@ -367,7 +420,7 @@
         lineLen = nextLen;
         end += 1;
         if (isSentenceEnd(tokens[end - 1].text)) sentenceEnd = clauseEnd = { end, len: lineLen };
-        else if (/[,;:]["')\]]*$/.test(tokens[end - 1].text)) clauseEnd = { end, len: lineLen };
+        else if (isClauseEnd(tokens[end - 1].text)) clauseEnd = { end, len: lineLen };
       }
 
       const chosenEnd = Math.max(cursor + 1, end);
@@ -392,8 +445,8 @@
     const n = tokens.length;
     if (n === 0) return [];
     const pre = [0];
-    for (const tok of tokens) pre.push(pre[pre.length - 1] + tok.text.length + 1);
-    const width = (i, j) => pre[j] - pre[i] - 1;
+    for (const tok of tokens) pre.push(pre[pre.length - 1] + tokenCols(tok));
+    const width = (i, j) => pre[j] - pre[i] - (tokens[i].glue ? 0 : 1);
     const fits = (i, j) => j - i === 1 || width(i, j) <= maxChars;
 
     let lineCount = 1;
@@ -405,7 +458,7 @@
       if (j >= n) return 0;
       const text = tokens[j - 1].text;
       if (isSentenceEnd(text)) return 0.3 * maxChars * maxChars;
-      return /[,;:]["')\]]*$/.test(text) ? 0.15 * maxChars * maxChars : 0;
+      return isClauseEnd(text) ? 0.15 * maxChars * maxChars : 0;
     };
     // cost[k][j]: best split of tokens[0, j) into k lines (sum of squared widths, which is
     // smallest when the widths are even, minus the break bonuses).
@@ -450,7 +503,7 @@
     const groups = splitSentences(tokens);
     const wrapped = groups.map((g) => balanceTokens(g, maxChars));
     const total = () => wrapped.reduce((a, w) => a + w.length, 0);
-    const chars = (g) => g.reduce((a, tok) => a + tok.text.length + 1, 0);
+    const chars = (g) => g.reduce((a, tok) => a + tokenCols(tok), 0);
     while (groups.length > 1 && total() > lineBudget) {
       let best = 0;
       for (let i = 1; i < groups.length - 1; i += 1) {
@@ -587,18 +640,18 @@
   // enough to be read: by at most PAGE_MAX_LAG_SEC, and only while the page itself keeps
   // its own reading time before the next page's first word (the last page: the cue's end).
   function cuePageAt(cue, t, settings, measure = measureTextWidth) {
-    const tokens = tokenizeText(cue.text);
     const words = cue.words;
-    if (!Array.isArray(words) || words.length !== tokens.length || !words.every((w) => Number.isFinite(w.start))) {
+    const tokens = timedTokens(cue.text, words);
+    if (!tokens || !words.every((w) => Number.isFinite(w.start))) {
       return cue;
     }
     const maxLines = clampMaxLines(settings.maxLines);
     // 2 chars of slack for the dialogue dashes the renderer may add.
     const maxChars = Math.max(16, effectiveMaxCharsPerLine(settings, measure) - 2);
-    const pages = pageRanges(tokens.map((text, i) => ({ text, isLive: false, speakerId: words[i].speakerId })), maxChars, maxLines);
+    const pages = pageRanges(tokens.map((tok, i) => ({ ...tok, isLive: false, speakerId: words[i].speakerId })), maxChars, maxLines);
     if (pages.length <= 1) return cue;
 
-    const readSec = ([a, b]) => Math.max(PAGE_MIN_SEC, tokens.slice(a, b).join(' ').length / PAGE_READ_CPS);
+    const readSec = ([a, b]) => Math.max(PAGE_MIN_SEC, textCols(joinTokens(tokens.slice(a, b))) / PAGE_READ_CPS);
     const cueEnd = Number.isFinite(words[words.length - 1].end) ? words[words.length - 1].end : words[words.length - 1].start;
     let current = pages[0];
     let shownAt = words[0].start;
@@ -615,7 +668,7 @@
       shownAt = showAt;
     }
     const [from, to] = current;
-    const text = tokens.slice(from, to).join(' ');
+    const text = joinTokens(tokens.slice(from, to));
     return { ...cue, text, confirmedText: text, words: words.slice(from, to) };
   }
 
@@ -724,6 +777,7 @@
     speakerColor,
     cleanText,
     tokenizeText,
+    timedTokens,
     isSentenceEnd,
     segmentFullText,
     buildSpeakerRuns,
@@ -1832,8 +1886,8 @@
         const cue = cues[activeIdx];
         const isSrt = typeof cue?.id === 'string' && cue.id.startsWith('srt-');
         const rawText = transcriptRowTexts[activeIdx] || '';
-        const toks = tokenizeText(rawText);
-        if (!isSrt && Array.isArray(cue?.words) && cue.words.length === toks.length && cue.words.every((w) => typeof w?.start === 'number' && Number.isFinite(w.start))) {
+        const toks = isSrt ? null : timedTokens(rawText, cue?.words);
+        if (toks && cue.words.every((w) => typeof w?.start === 'number' && Number.isFinite(w.start))) {
           activeWordIdx = findActiveWordIndex(cue.words, wordHighlightTime);
           if (activeWordIdx >= 0) tokens = toks;
         }
@@ -1861,9 +1915,9 @@
         const frag = document.createDocumentFragment();
         const spans = [];
         for (let i = 0; i < tokens.length; i += 1) {
-          if (i > 0) frag.appendChild(document.createTextNode(' '));
+          if (i > 0 && !tokens[i].glue) frag.appendChild(document.createTextNode(' '));
           const span = document.createElement('span');
-          span.textContent = tokens[i];
+          span.textContent = tokens[i].text;
           frag.appendChild(span);
           spans.push(span);
         }
@@ -2317,8 +2371,8 @@
           confirmedSpan.className = 'part-confirmed';
           if (line.activeConfirmedTokens) {
             for (let ti = 0; ti < line.activeConfirmedTokens.length; ti += 1) {
-              if (ti > 0) confirmedSpan.appendChild(document.createTextNode(' '));
               const tok = line.activeConfirmedTokens[ti];
+              if (ti > 0 && !tok.glue) confirmedSpan.appendChild(document.createTextNode(' '));
               if (tok.isActive) {
                 const wSpan = document.createElement('span');
                 wSpan.className = 'word-active';
@@ -2335,7 +2389,7 @@
         }
 
         if (line.confirmedPart && line.livePart) {
-          const needsSpace = !/^[,.;:!?]/.test(line.livePart);
+          const needsSpace = !line.liveGlue && !/^[,.;:!?]/.test(line.livePart);
           if (needsSpace) {
             lineDiv.appendChild(document.createTextNode(' '));
           }

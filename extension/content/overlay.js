@@ -106,6 +106,7 @@
     normalizeSpeakerId,
     cleanText,
     tokenizeText,
+    timedTokens,
     segmentFullText,
     cuePageAt,
     findActiveTranscriptIndex,
@@ -991,8 +992,7 @@
     ) {
       return false;
     }
-    const textTokens = tokenizeText(cleanText(cue.text || ''));
-    return textTokens.length === 0 || cue.words.length === textTokens.length;
+    return !cleanText(cue.text || '') || timedTokens(cue.text, cue.words) !== null;
   }
 
   function setCachedCues(cues) {
@@ -1689,28 +1689,6 @@
       : { fontSize: s.fontSize, captionWidth: s.captionWidth };
   }
 
-  // Chinese and Japanese words are pieces of a text without spaces, and the renderer puts a space between
-  // words: join each speaker's run into one, as it is in the text. Other languages: unchanged.
-  function joinUnspacedWords(words, text, confirmedLength) {
-    if (tokenizeText(text).length >= words.length) return words;
-    const out = [];
-    let pos = 0;
-    for (const w of words) {
-      const at = text.indexOf(w.text, pos);
-      if (at < 0) return words;
-      const isLive = at >= confirmedLength;
-      const last = out[out.length - 1];
-      if (last && last.speakerId === w.speakerId && last.isLive === isLive) {
-        last.text += text.slice(pos, at) + w.text;
-        if (w.end != null) last.end = w.end;
-      } else {
-        out.push({ ...w, isLive });
-      }
-      pos = at + w.text.length;
-    }
-    return out;
-  }
-
   function normalizeSegment(sub) {
     const isFinal = Boolean(sub.isFinal);
     const hasExplicitSplit = sub.confirmedText != null || sub.liveText != null;
@@ -1786,7 +1764,11 @@
         );
         // Preserve exact confirmedText/liveText punctuation unless word-level speaker switches exist
         if (hasMultipleSpeakersInWords || (!confirmedText && !liveText)) {
-          normalizedWords = joinUnspacedWords(parsed, rawFallbackText, isFinal ? Infinity : confirmedText.length);
+          // Chinese and Japanese: no space between words, and the confirmed ones can't be counted by spaces
+          const tokens = timedTokens(rawFallbackText, parsed);
+          normalizedWords = tokens?.some((t) => t.glue)
+            ? parsed.map((w, i) => ({ ...w, text: tokens[i].text, glue: tokens[i].glue, isLive: !isFinal && tokens[i].at >= confirmedText.length }))
+            : parsed;
         }
       }
     }
