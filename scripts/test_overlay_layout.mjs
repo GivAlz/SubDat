@@ -19,6 +19,14 @@ const text = 'The quick brown fox jumps over the lazy dog and keeps running thro
 const seg = (id, speakerId, t) => ({ id, speakerId, confirmedText: t, liveText: '', words: null, isFinal: true });
 const lay = (segs, s) => L.computeDisplayLines(segs, { ...base, ...s }, null, measure);
 const maxChars = (r) => Math.max(...r.visibleLines.map((l) => l.charCount));
+// overlay.js only runs in a page: lift functions out of its source.
+const src = fs.readFileSync(new URL('../extension/content/overlay.js', import.meta.url), 'utf8');
+const grab = (name) => {
+  const i = src.indexOf(`  function ${name}(`);
+  let j = src.indexOf('{', i);
+  for (let d = 0; j < src.length; j += 1) if (src[j] === '{') d += 1; else if (src[j] === '}' && --d === 0) break;
+  return src.slice(i, j + 1);
+};
 const checks = {
   'lines never exceed max chars'() {
     const r = lay([seg('a', 0, text)], { maxLines: 4 });
@@ -125,14 +133,6 @@ const checks = {
     assert.equal(pages.map((p) => p.text).join(' '), cue.text, 'every word on some page, in order');
   },
   'buffered session in a resized box: every word reaches the screen'() {
-    // overlay.js only runs in a page: lift the cue picker out of its source.
-    const src = fs.readFileSync(new URL('../extension/content/overlay.js', import.meta.url), 'utf8');
-    const grab = (name) => {
-      const i = src.indexOf(`  function ${name}(`);
-      let j = src.indexOf('{', i);
-      for (let d = 0; j < src.length; j += 1) if (src[j] === '{') d += 1; else if (src[j] === '}' && --d === 0) break;
-      return src.slice(i, j + 1);
-    };
     // Glyph widths vary, so maxChars depends on the text measured (as with the real canvas).
     const W = (c) => ("iljtf.,;:!' ".includes(c) ? 0.28 : 'mwMW'.includes(c) ? 0.85 : c >= 'A' && c <= 'Z' ? 0.68 : 0.52);
     const glyphs = (t, fs) => [...t].reduce((a, c) => a + W(c), 0) * fs;
@@ -384,6 +384,16 @@ const checks = {
     assert.equal(tick2.showDialogueDashes, true);
     assert.equal(tick1.visibleLines[0].activeConfirmedTokens[0].isActive, true);
     assert.equal(tick2.visibleLines[1].activeConfirmedTokens[0].isActive, true);
+  },
+  'Chinese and Japanese words of two speakers keep the text without spaces'() {
+    const join = new Function('L', `const { tokenizeText } = L; ${grab('joinUnspacedWords')} return joinUnspacedWords;`)(L);
+    const words = (...list) => list.map(([text, speakerId], i) => ({ text, speakerId, isLive: false, start: i, end: i + 1 }));
+    const show = (list) => list.map((w) => `${w.speakerId}${w.isLive ? '~' : ''}:${w.text}@${w.start}-${w.end}`);
+    const zh = words(['你', 0], ['好。', 0], ['用', 1], ['i', 1], ['Phone', 1], ['吗?', 1]);
+    assert.deepEqual(show(join(zh, '你好。用 iPhone吗?', Infinity)), ['0:你好。@0-2', '1:用 iPhone吗?@2-6']);
+    assert.deepEqual(show(join(zh, '你好。用 iPhone吗?', 4)), ['0:你好。@0-2', '1:用@2-3', '1~:iPhone吗?@3-6']);
+    const en = words(['Hi', 0], ['there.', 0], ['Hey!', 1]);
+    assert.equal(join(en, 'Hi there. Hey!', Infinity), en, 'spaced languages are left alone');
   },
 };
 

@@ -163,7 +163,7 @@ COHERE_ASR_DIR="${VENDOR_DIR}/cohere-asr.c"
 DOWNLOADED_2B=0
 
 # The engine versions SubDat is tested with. Rerun the benchmarks before changing them.
-COHERE_METAL_COMMIT=6a63cfa0d53b4153ec0430e861e3fc058f007e48
+COHERE_METAL_COMMIT=7751b76f18fb2db27aea3417a72740ee1e74e704
 COHERE_ASR_COMMIT=41d2e04e75ed663a369b477e06eda7d29012f14f
 
 # fetch_vendor <dir> <url> <commit>: clone, or move an existing clone, to exactly that commit.

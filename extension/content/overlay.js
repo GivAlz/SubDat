@@ -1689,6 +1689,28 @@
       : { fontSize: s.fontSize, captionWidth: s.captionWidth };
   }
 
+  // Chinese and Japanese words are pieces of a text without spaces, and the renderer puts a space between
+  // words: join each speaker's run into one, as it is in the text. Other languages: unchanged.
+  function joinUnspacedWords(words, text, confirmedLength) {
+    if (tokenizeText(text).length >= words.length) return words;
+    const out = [];
+    let pos = 0;
+    for (const w of words) {
+      const at = text.indexOf(w.text, pos);
+      if (at < 0) return words;
+      const isLive = at >= confirmedLength;
+      const last = out[out.length - 1];
+      if (last && last.speakerId === w.speakerId && last.isLive === isLive) {
+        last.text += text.slice(pos, at) + w.text;
+        if (w.end != null) last.end = w.end;
+      } else {
+        out.push({ ...w, isLive });
+      }
+      pos = at + w.text.length;
+    }
+    return out;
+  }
+
   function normalizeSegment(sub) {
     const isFinal = Boolean(sub.isFinal);
     const hasExplicitSplit = sub.confirmedText != null || sub.liveText != null;
@@ -1764,7 +1786,7 @@
         );
         // Preserve exact confirmedText/liveText punctuation unless word-level speaker switches exist
         if (hasMultipleSpeakersInWords || (!confirmedText && !liveText)) {
-          normalizedWords = parsed;
+          normalizedWords = joinUnspacedWords(parsed, rawFallbackText, isFinal ? Infinity : confirmedText.length);
         }
       }
     }
