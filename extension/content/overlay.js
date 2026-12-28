@@ -107,6 +107,7 @@
     cleanText,
     tokenizeText,
     timedTokens,
+    layoutTokens,
     segmentFullText,
     cuePageAt,
     findActiveTranscriptIndex,
@@ -1765,9 +1766,9 @@
         // Preserve exact confirmedText/liveText punctuation unless word-level speaker switches exist
         if (hasMultipleSpeakersInWords || (!confirmedText && !liveText)) {
           // Chinese and Japanese: no space between words, and the confirmed ones can't be counted by spaces
-          const tokens = timedTokens(rawFallbackText, parsed);
+          const tokens = layoutTokens(rawFallbackText, parsed);
           normalizedWords = tokens?.some((t) => t.glue)
-            ? parsed.map((w, i) => ({ ...w, text: tokens[i].text, glue: tokens[i].glue, isLive: !isFinal && tokens[i].at >= confirmedText.length }))
+            ? parsed.map((w, i) => ({ ...w, text: tokens[i].text, glue: tokens[i].glue, noBreak: tokens[i].noBreak, isLive: !isFinal && tokens[i].at >= confirmedText.length }))
             : parsed;
         }
       }

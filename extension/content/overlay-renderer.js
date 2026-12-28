@@ -224,6 +224,30 @@
     }));
   }
 
+  // timedTokens for laying out lines: `noBreak` = the token continues the word before it (勉|強, 15|,000),
+  // so no line may start with it.
+  const wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+  function layoutTokens(text, words) {
+    const tokens = timedTokens(text, words);
+    if (!tokens?.some((t) => t.glue)) return tokens;
+    const wordStarts = new Set(Array.from(wordSegmenter.segment(cleanText(text)), (w) => w.index));
+    return tokens.map((t) => ({ ...t, noBreak: t.glue && !wordStarts.has(t.at) }));
+  }
+
+  // Tokens in groups that stay on one line, each as one token: { text, glue, tokens }. A word wider than
+  // the line is left in pieces. Most languages have none: their tokens come back as they are.
+  function unbreakable(tokens, maxChars) {
+    if (!tokens.some((t) => t.noBreak)) return tokens;
+    const groups = [];
+    for (const tok of tokens) {
+      if (tok.noBreak && groups.length > 0) groups[groups.length - 1].push(tok);
+      else groups.push([tok]);
+    }
+    return groups
+      .flatMap((g) => (g.length > 1 && textCols(joinTokens(g)) > maxChars ? g.map((tok) => [tok]) : [g]))
+      .map((g) => ({ text: joinTokens(g), glue: g[0].glue, tokens: g }));
+  }
+
   function joinTokens(tokens) {
     return tokens.map((t, i) => (i === 0 || t.glue ? t.text : ` ${t.text}`)).join('');
   }
@@ -303,18 +327,20 @@
           appendToken(w.speakerId, {
             text: w.text,
             glue: Boolean(w.glue),
+            noBreak: w.noBreak,
             isLive: seg.isFinal ? false : w.isLive,
             isActive: i === activeIdx
           });
         }
       } else {
-        const timed = seg.isFinal ? timedTokens(seg.confirmedText, seg.timedWords) : null;
+        const timed = seg.isFinal ? layoutTokens(seg.confirmedText, seg.timedWords) : null;
         const confirmedTokens = timed || tokenizeText(seg.confirmedText).map((text) => ({ text, glue: false }));
         const activeIdx = timed && highlightOn ? findActiveWordIndex(seg.timedWords, activeTime) : -1;
         for (let i = 0; i < confirmedTokens.length; i += 1) {
           appendToken(seg.speakerId, {
             text: confirmedTokens[i].text,
             glue: confirmedTokens[i].glue,
+            noBreak: confirmedTokens[i].noBreak,
             isLive: false,
             isActive: i === activeIdx
           });
@@ -392,7 +418,8 @@
   const tokenCols = (tok) => textCols(tok.text) + (tok.glue ? 0 : 1);
 
   function wrapSpeakerRun(run, runIndex, maxChars, firstLineMaxChars) {
-    const tokens = splitOversizedTokens(run.tokens, Math.min(maxChars, firstLineMaxChars));
+    const limit = Math.min(maxChars, firstLineMaxChars);
+    const tokens = unbreakable(splitOversizedTokens(run.tokens, limit), limit);
     const lines = [];
     let cursor = 0;
 
@@ -426,7 +453,7 @@
       const chosenEnd = Math.max(cursor + 1, end);
       lines.push(
         tokensToLineObject(
-          tokens.slice(cursor, chosenEnd),
+          tokens.slice(cursor, chosenEnd).flatMap((t) => t.tokens || t),
           run.speakerId,
           runIndex,
           isFirstLine
@@ -441,7 +468,8 @@
   // Buffered (cached) cues are known whole, so their lines are balanced instead of
   // filled: as few lines as greedy wrapping needs, as even as possible, breaking after
   // sentence / clause punctuation when that keeps them close to even.
-  function balanceTokens(tokens, maxChars) {
+  function balanceTokens(allTokens, maxChars) {
+    const tokens = unbreakable(allTokens, maxChars);
     const n = tokens.length;
     if (n === 0) return [];
     const pre = [0];
@@ -480,7 +508,7 @@
     const lines = [];
     for (let k = lineCount - 1, j = n; k >= 0; k -= 1) {
       const i = from[k][j];
-      lines.unshift(tokens.slice(i, j));
+      lines.unshift(tokens.slice(i, j).flatMap((t) => t.tokens || t));
       j = i;
     }
     return lines;
@@ -489,9 +517,9 @@
   function splitSentences(tokens) {
     const groups = [];
     let current = [];
-    for (const tok of tokens) {
-      current.push(tok);
-      if (isSentenceEnd(tok.text)) { groups.push(current); current = []; }
+    for (let i = 0; i < tokens.length; i += 1) {
+      current.push(tokens[i]);
+      if (isSentenceEnd(tokens[i].text) && !tokens[i + 1]?.noBreak) { groups.push(current); current = []; }
     }
     if (current.length > 0) groups.push(current);
     return groups;
@@ -641,7 +669,7 @@
   // its own reading time before the next page's first word (the last page: the cue's end).
   function cuePageAt(cue, t, settings, measure = measureTextWidth) {
     const words = cue.words;
-    const tokens = timedTokens(cue.text, words);
+    const tokens = layoutTokens(cue.text, words);
     if (!tokens || !words.every((w) => Number.isFinite(w.start))) {
       return cue;
     }
@@ -778,6 +806,7 @@
     cleanText,
     tokenizeText,
     timedTokens,
+    layoutTokens,
     isSentenceEnd,
     segmentFullText,
     buildSpeakerRuns,
