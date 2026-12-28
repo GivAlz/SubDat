@@ -356,9 +356,9 @@ const checks = {
     assert.deepEqual(
       JSON.parse(JSON.stringify(on.visibleLines[0].activeConfirmedTokens)),
       [
-        { text: 'Hello', isActive: false },
-        { text: 'world', isActive: true },
-        { text: 'today.', isActive: false }
+        { text: 'Hello', glue: false, isActive: false },
+        { text: 'world', glue: false, isActive: true },
+        { text: 'today.', glue: false, isActive: false }
       ],
       'marks word 1 active'
     );
@@ -385,15 +385,79 @@ const checks = {
     assert.equal(tick1.visibleLines[0].activeConfirmedTokens[0].isActive, true);
     assert.equal(tick2.visibleLines[1].activeConfirmedTokens[0].isActive, true);
   },
-  'Chinese and Japanese words of two speakers keep the text without spaces'() {
-    const join = new Function('L', `const { tokenizeText } = L; ${grab('joinUnspacedWords')} return joinUnspacedWords;`)(L);
-    const words = (...list) => list.map(([text, speakerId], i) => ({ text, speakerId, isLive: false, start: i, end: i + 1 }));
-    const show = (list) => list.map((w) => `${w.speakerId}${w.isLive ? '~' : ''}:${w.text}@${w.start}-${w.end}`);
-    const zh = words(['你', 0], ['好。', 0], ['用', 1], ['i', 1], ['Phone', 1], ['吗?', 1]);
-    assert.deepEqual(show(join(zh, '你好。用 iPhone吗?', Infinity)), ['0:你好。@0-2', '1:用 iPhone吗?@2-6']);
-    assert.deepEqual(show(join(zh, '你好。用 iPhone吗?', 4)), ['0:你好。@0-2', '1:用@2-3', '1~:iPhone吗?@3-6']);
-    const en = words(['Hi', 0], ['there.', 0], ['Hey!', 1]);
-    assert.equal(join(en, 'Hi there. Hey!', Infinity), en, 'spaced languages are left alone');
+  'Chinese and Japanese: the highlight moves by timed word, the text keeps its form'() {
+    // Words as the server sends them (scripts/test_server_parity.mjs)
+    const text = '昨日、新しいMacBookを買いました。プログラミングの勉強を始めようと思っています。';
+    const pieces = ['昨日、', '新しい', 'Mac', 'Book', 'を', '買', 'いました。', 'プ', 'ロ', 'グラ', 'ミング', 'の', '勉', '強', 'を', '始め', 'よう', 'と思', 'っています。'];
+    const words = pieces.map((t, i) => ({ text: t, start: i, end: i + 1, speakerId: 0 }));
+    const at = (time, s = {}) => lay([{ ...seg('a', 0, text), timedWords: words }], { balanced: true, maxCharsPerLine: 42, captionWidth: 1000, wordHighlightTime: time, ...s }).visibleLines;
+    pieces.forEach((piece, i) => {
+      const active = [...at(i + 0.5)].flatMap((l) => [...(l.activeConfirmedTokens || [])]).filter((t) => t.isActive).map((t) => t.text);
+      assert.deepEqual(active, [piece], `at word ${i}`);
+    });
+    const shown = (lines) => [...lines].map((l) => l.confirmedPart);
+    assert.equal(shown(at(3.5)).join(''), text, 'no spaces added, nothing lost');
+    assert.deepEqual(shown(at(3.5)), shown(at(undefined)), 'turning the highlight on does not move the lines');
+
+    // A space of the text stays, and other words are not taken for these
+    const zh = L.timedTokens('用 iPhone 拍。', [{ text: '用' }, { text: 'i' }, { text: 'Phone' }, { text: '拍。' }]);
+    assert.deepEqual([...zh].map((t) => `${t.glue ? '' : ' '}${t.text}`), [' 用', ' i', 'Phone', ' 拍。']);
+    assert.equal(L.timedTokens('今天早上', [{ text: '今天' }, { text: '晚上' }]), null);
+  },
+  'Chinese and Japanese: lines break between words, not inside them'() {
+    const text = 'プログラミングの勉強を始めようと思っていますがMacBookは15,000円でした。';
+    const pieces = ['プ', 'ロ', 'グラ', 'ミング', 'の', '勉', '強', 'を', '始め', 'よう', 'と思', 'っています', 'が', 'Mac', 'Book', 'は', '15', ',000', '円', 'でした。'];
+    const timedWords = pieces.map((t, i) => ({ text: t, start: i, end: i + 1 }));
+    for (const balanced of [true, false]) {
+      for (let maxCharsPerLine = 20; maxCharsPerLine <= 60; maxCharsPerLine += 1) {
+        const lines = [...lay([{ ...seg('a', 0, text), timedWords }], { balanced, maxCharsPerLine, maxLines: 5, wordHighlightTime: 6.5 }).visibleLines];
+        const parts = lines.map((l) => l.confirmedPart);
+        assert.equal(parts.join(''), text);
+        for (const word of ['プログラミング', '勉強', 'MacBook', '15,000']) {
+          assert.ok(parts.some((p) => p.includes(word)), `${word} is split at ${maxCharsPerLine}: ${parts.join(' / ')}`);
+        }
+        assert.ok(lines.every((l) => l.charCount <= maxCharsPerLine), `too long at ${maxCharsPerLine}: ${parts.join(' / ')}`);
+        const active = lines.flatMap((l) => [...(l.activeConfirmedTokens || [])]).filter((t) => t.isActive).map((t) => t.text);
+        assert.deepEqual(active, ['強'], 'the highlight still moves by piece');
+      }
+    }
+    // A word wider than the line still breaks.
+    const long = ['ア', 'イ', 'ウ', 'エ', 'オ'].flatMap((c) => Array(6).fill(c));
+    const tokens = long.map((t, i) => ({ text: t, glue: i > 0, noBreak: i > 0 }));
+    assert.deepEqual([...L.balanceTokens(tokens, 20)].flat().length, 30);
+    assert.ok([...L.balanceTokens(tokens, 20)].every((l) => l.length <= 10));
+  },
+  'Chinese and Japanese: long cues are paged, in lines that fit the box'() {
+    const text = '今日は朝から雨が降っていたので、家で本を読みながらコーヒーを飲みました。午後になると友達が遊びに来てくれました。毎年たくさんの観光客が訪れます。プログラミングの勉強を始めようと思っています。どうぞよろしくお願いします。';
+    const words = [...text.matchAll(/[^、。][、。]?/g)].map((m, i) => ({ text: m[0], start: i * 0.2, end: i * 0.2 + 0.2, speakerId: 0 }));
+    const cue = { id: 'c', text, words, startSec: 0, endSec: words.length * 0.2 };
+    const s = { ...base, maxCharsPerLine: 42 };
+    // Latin letters half an em wide, the others a whole one
+    const real = (t, fs) => [...t].reduce((a, c) => a + (c > '\u2e80' ? 1 : 0.5), 0) * fs;
+    const pages = new Set();
+    for (let t = 0; t < cue.endSec; t += 0.1) {
+      const page = L.cuePageAt(cue, t, s, real);
+      pages.add(page.text);
+      const lines = L.computeDisplayLines([{ ...seg('c', 0, page.text), timedWords: page.words }], { ...s, balanced: true, wordHighlightTime: t }, null, real).visibleLines;
+      assert.equal(lines.map((l) => l.confirmedPart).join(''), page.text, 'the whole page is on screen');
+      for (const l of lines) assert.ok(real(l.confirmedPart, s.fontSize) <= 680 - 36, `too wide: ${l.confirmedPart}`);
+    }
+    assert.ok(pages.size > 1, `${pages.size} pages`);
+    assert.equal([...pages].join(''), text, 'every word on some page, in order');
+  },
+  'Chinese and Japanese: two speakers, and live text'() {
+    const normalizeSegment = new Function('L', `const { cleanText, tokenizeText, layoutTokens, normalizeSpeakerId } = L; ${grab('normalizeSegment')} return normalizeSegment;`)(L);
+    const words = [['你', 0], ['好。', 0], ['用', 1], ['i', 1], ['Phone', 1], ['吗?', 1]].map(([text, speakerId], i) => ({ text, speakerId, start: i, end: i + 1 }));
+    const parts = (sub, s) => [...lay([normalizeSegment({ id: 1, words, ...sub })], { maxLines: 4, ...s }).visibleLines];
+    const lines = parts({ text: '你好。用 iPhone吗?', isFinal: true }, { wordHighlightTime: 4.5 });
+    assert.deepEqual(lines.map((l) => l.confirmedPart), ['你好。', '用 iPhone吗?']);
+    assert.deepEqual([...lines[1].activeConfirmedTokens].filter((t) => t.isActive).map((t) => t.text), ['Phone']);
+    const live = parts({ text: '你好。用 iPhone吗?', confirmedText: '你好。用', liveText: 'iPhone吗?', isFinal: false });
+    assert.deepEqual(live.map((l) => [l.confirmedPart, l.livePart]), [['你好。', ''], ['用', 'iPhone吗?']]);
+    const [one] = lay([{ ...seg('l', 0, '今日は'), liveText: '朝から', isFinal: false }], {}).visibleLines;
+    assert.equal(one.liveGlue, true, 'no space where live text continues the confirmed text');
+    const [en] = lay([{ ...seg('l', 0, 'Hi'), liveText: 'there', isFinal: false }], {}).visibleLines;
+    assert.equal(en.liveGlue, false);
   },
 };
 
