@@ -900,7 +900,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         await startMseSession(message);
         sendResponse({ ok: true });
       } else if (message.type === 'OFFSCREEN_MSE_SEGMENT') {
-        if (!mseMode || intentionalStop) {
+        if (!mseMode || intentionalStop || plainFileUrl) {
           sendResponse({ ok: false, error: 'MSE pre-load session is not active.' });
         } else {
           const startSec = Number(message.startSec);

@@ -215,13 +215,26 @@ const embedPage = (port) => `<!doctype html><html><head><meta charset="utf-8"><t
 <iframe src="http://${PLAYER_HOST}:${port}/player" width="960" height="540" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
 </body></html>`;
 
+// Visible unstarted video iframe (no src, paused, readyState 0), like an unclicked YouTube embed.
+const idleEmbedPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>Mock idle embed</title></head>
+<body style="margin:0;background:#111"><video width="615" height="345" style="width:615px;height:345px"></video></body></html>`;
+
 // Like a podcast page embedding a hosted podcast player (cross-origin iframe, checked 2026-12-15):
 // a plain <audio preload="metadata" src="…mp3"> fed straight from a file URL, no MediaSource.
-const podcastPage = (port, cdn) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast episode</title></head>
-<body><iframe src="http://${PLAYER_HOST}:${port}/podcast-player${cdn ? `?${cdn}` : ''}" width="700" height="250" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
+// withvideo: idle video embed placed first (heartbeats first, like YouTube + Podigee on derStandard.at).
+// withmse: buffered MSE video iframe alongside the podcast player.
+const podcastPage = (port, cdn, { withvideo = false, withmse = false } = {}) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast episode</title></head>
+<body>${withvideo ? `<iframe src="http://${PLAYER_HOST}:${port}/idle-embed" width="615" height="345" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>\n` : ''}${withmse ? `<iframe src="http://${PLAYER_HOST}:${port}/player" width="615" height="345" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>\n` : ''}<iframe src="http://${PLAYER_HOST}:${port}/podcast-player${cdn ? `?${cdn}` : ''}" width="700" height="250" allow="autoplay; fullscreen" allowfullscreen style="border:0"></iframe>
 </body></html>`;
-const podcastPlayerPage = (cdnPort, mp3) => `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast player</title></head>
-<body><audio controls preload="metadata" src="${cdnPort ? '/episode-redirect' : mp3?.startsWith('slow.') ? `/episode-${mp3}` : mp3 === 'long' ? '/episode-long.mp3' : mp3 ? '/episode.mp3' : '/episode.wav'}"></audio></body></html>`;
+const podcastPlayerPage = (cdnPort, mp3, { lazy = false } = {}) => {
+  const src = cdnPort ? '/episode-redirect' : mp3?.startsWith('slow.') ? `/episode-${mp3}` : mp3 === 'long' ? '/episode-long.mp3' : mp3 ? '/episode.mp3' : '/episode.wav';
+  return lazy
+    ? `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast player</title></head>
+<body><audio controls preload="metadata"></audio>
+<script>window.__loadAudio = () => { const a = document.querySelector('audio'); a.src = ${JSON.stringify(src)}; };</script></body></html>`
+    : `<!doctype html><html><head><meta charset="utf-8"><title>Mock podcast player</title></head>
+<body><audio controls preload="metadata" src="${src}"></audio></body></html>`;
+};
 
 // 20 s of a 440 Hz tone, 16 kHz mono 16-bit WAV: the plain audio file behind /podcast-player.
 function toneWav(sec = 20, rate = 16000) {
@@ -268,8 +281,20 @@ export async function startMockServer() {
     if (url.pathname === '/live') return send(200, 'text/html', playerPage('Mock Mediathek live', liveSetup(url)));
     if (url.pathname === '/lazy') return send(200, 'text/html', lazyPlayerPage());
     if (url.pathname === '/embed') return send(200, 'text/html', embedPage(server.address().port));
-    if (url.pathname === '/podcast') return send(200, 'text/html', podcastPage(server.address().port, url.searchParams.has('cdn') ? 'cdn' : url.searchParams.has('mp3') ? 'mp3' : url.searchParams.has('mp3long') ? 'mp3long' : url.searchParams.has('slow') ? `slow=${url.searchParams.get('slow')}` : ''));
-    if (url.pathname === '/podcast-player') return send(200, 'text/html', podcastPlayerPage(url.searchParams.has('cdn') ? server.address().port : 0, url.searchParams.has('mp3') ? 'short' : url.searchParams.has('mp3long') ? 'long' : url.searchParams.has('slow') ? `slow.${url.searchParams.get('slow')}` : ''));
+    if (url.pathname === '/idle-embed') return send(200, 'text/html', idleEmbedPage());
+    if (url.pathname === '/podcast') {
+      const p = [];
+      if (url.searchParams.has('cdn')) p.push('cdn');
+      else if (url.searchParams.has('mp3')) p.push('mp3');
+      else if (url.searchParams.has('mp3long')) p.push('mp3long');
+      else if (url.searchParams.has('slow')) p.push(`slow=${url.searchParams.get('slow')}`);
+      if (url.searchParams.has('lazy')) p.push('lazy');
+      return send(200, 'text/html', podcastPage(server.address().port, p.join('&'), {
+        withvideo: url.searchParams.has('withvideo'),
+        withmse: url.searchParams.has('withmse')
+      }));
+    }
+    if (url.pathname === '/podcast-player') return send(200, 'text/html', podcastPlayerPage(url.searchParams.has('cdn') ? server.address().port : 0, url.searchParams.has('mp3') ? 'short' : url.searchParams.has('mp3long') ? 'long' : url.searchParams.has('slow') ? `slow.${url.searchParams.get('slow')}` : '', { lazy: url.searchParams.has('lazy') }));
     if (url.pathname === '/episode-redirect') {
       res.writeHead(302, { location: `http://${AUDIO_HOST}:${server.address().port}/episode-nocors.wav` });
       return res.end();

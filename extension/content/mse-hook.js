@@ -1050,6 +1050,8 @@
   window.addEventListener('yt-navigate-start', checkUrlChange);
   window.addEventListener('yt-navigate-finish', checkUrlChange);
 
+  let postRemoteVideo = null;
+
   window.addEventListener('message', (event) => {
     if ((event.source !== window && event.source !== window.top) || !event.data || event.data.source !== 'subdat-ext') return;
 
@@ -1065,6 +1067,7 @@
         state.ringBytes = 0;
       }
       const live = liveNow();
+      postRemoteVideo?.('heartbeat');
       event.source.postMessage(
         {
           source: 'subdat-mse',
@@ -1157,7 +1160,7 @@
         // Ignore seek errors on unready media
       }
     });
-    setInterval(() => {
+    const syncRelayed = (event = 'heartbeat') => {
       let best = null;
       let bestArea = 0;
       let bestAudio = null;
@@ -1168,7 +1171,7 @@
           bestArea = r.width * r.height;
         }
         if (
-          (v.tagName === 'AUDIO' && (v.readyState >= 1 || v.currentSrc || v.getAttribute('src'))) ||
+          (v.tagName === 'AUDIO' && (v.readyState >= 1 || v.currentSrc || v.getAttribute('src') || v.querySelector?.('source[src]'))) ||
           (v.tagName === 'VIDEO' && v.readyState >= 1 && v.videoWidth === 0 && v.videoHeight === 0)
         ) {
           if (!bestAudio || (!v.paused && bestAudio.paused) || v.readyState > bestAudio.readyState) {
@@ -1182,7 +1185,9 @@
         relayed = best;
         if (relayed) RELAY_EVENTS.forEach((t) => relayed.addEventListener(t, onMediaEvent));
       }
-      post('heartbeat');
-    }, 1000);
+      post(event);
+    };
+    postRemoteVideo = syncRelayed;
+    setInterval(() => syncRelayed('heartbeat'), 1000);
   }
 })();
