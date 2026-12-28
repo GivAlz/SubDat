@@ -694,6 +694,70 @@ static bool words_mostly_cjk(const word_list *a, const word_list *b) {
     return total > 0 && cjk * 2 >= total;
 }
 
+static bool text_is_unspaced(const char *language, const char *text) {
+    if (strcmp(language, "zh") == 0 || strcmp(language, "ja") == 0) return true;
+    timed_word whole = {.text = (char *)text};
+    word_list one = {.items = &whole, .len = 1};
+    return strcmp(language, "auto") == 0 && words_mostly_cjk(&one, NULL);
+}
+
+static bool is_opening_punct(uint32_t cp) {
+    switch (cp) {
+    case '(': case '[': case '{': case 0x2018: case 0x201C: case 0x3008: case 0x300A: case 0x300C:
+    case 0x300E: case 0x3010: case 0x3014: case 0x3016: case 0xFF08: case 0xFF3B: case 0xFF5B:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Chinese and Japanese words are pieces of `text`, and the engine leaves out those it has no time for:
+ * punctuation, and characters outside its vocabulary. Give every word the text around it, so that joined
+ * they are the whole text again: spaces and opening brackets go to the word after them, the rest to the
+ * word before. Characters without a time lie between their neighbors: the word before lasts until the
+ * next one starts, so that a cut after it does not leave their audio to be heard again.
+ * Same as restorePunctuation() in server/mac (whose engine times every character). */
+static void restore_untimed_text(word_list *words, const char *text, double end_sec) {
+    const char *pos = text;
+    for (size_t i = 0; i < words->len; i++) { /* all or nothing */
+        const char *at = strstr(pos, words->items[i].text);
+        if (!at) return;
+        pos = at + strlen(words->items[i].text);
+    }
+    pos = text;
+    const char *from = text; /* where the current word's piece starts */
+    for (size_t i = 0; i < words->len; i++) {
+        timed_word *w = &words->items[i];
+        const char *word_end = strstr(pos, w->text) + strlen(w->text);
+        const char *next = i + 1 < words->len ? strstr(word_end, words->items[i + 1].text)
+                                              : text + strlen(text);
+        const char *to = word_end; /* end of the last character that belongs to this word */
+        size_t untimed = 0;
+        for (const char *p = word_end; p < next;) {
+            uint32_t cp = 0;
+            size_t n = utf8_decode_valid((const unsigned char *)p, (size_t)(next - p), &cp);
+            if (n == 0) n = 1;
+            p += n;
+            if (cp == ' ' || is_opening_punct(cp)) continue;
+            to = p;
+            if (cp >= 0x80 ? !is_unicode_punct(cp) : isalnum((int)cp)) untimed++;
+        }
+        if (i + 1 == words->len) to = next;
+        char *piece = strndup(from, (size_t)(to - from));
+        if (!piece) return;
+        free(w->text);
+        w->text = piece;
+        if (untimed > 0) {
+            /* the last word: about a quarter of a second per character */
+            double until = i + 1 < words->len ? words->items[i + 1].start
+                                              : fmin(end_sec, w->end + 0.25 * (double)untimed);
+            if (until > w->end) w->end = round_ms(until);
+        }
+        pos = next;
+        from = to;
+    }
+}
+
 static bool is_sentence_boundary(const char *text) {
     size_t len = strlen(text);
     if (len == 0) return false;
@@ -1489,11 +1553,13 @@ static size_t find_quietest_split(const float *samples, size_t count) {
 }
 
 static size_t choose_slide_commit_count(const word_list *words, size_t confirmed_count,
-                                        double window_end_sec, double rate) {
+                                        double window_end_sec, double rate, bool unspaced) {
     if (words->len <= 1) return 0;
     size_t cap = confirmed_count < words->len - 1 ? confirmed_count : words->len - 1;
     if (cap > 0) {
-        size_t lower = cap > 10 ? cap - 10 : 0;
+        /* Chinese and Japanese words are only a character or a few, so look further back */
+        size_t lookback = unspaced ? 30 : 10;
+        size_t lower = cap > lookback ? cap - lookback : 0;
         for (size_t i = cap; i-- > lower;) {
             if (is_sentence_boundary(words->items[i].text)) {
                 return i + 1;
@@ -1508,6 +1574,11 @@ static size_t choose_slide_commit_count(const word_list *words, size_t confirmed
         count++;
     }
     return count;
+}
+
+static bool words_unspaced(const ws_session *s, const word_list *a, const word_list *b) {
+    return strcmp(s->language, "zh") == 0 || strcmp(s->language, "ja") == 0 ||
+           (strcmp(s->language, "auto") == 0 && words_mostly_cjk(a, b));
 }
 
 /* ---------- UTF-8 script & noise filter ---------- */
@@ -1870,6 +1941,8 @@ static bool session_transcribe_long(ws_session *s, const float *samples, size_t 
     if (out_words->len == 0) {
         synthesize_timed_words_from_text(trimmed, start_sec, start_sec + duration,
                                          s->live_speaker_id, out_words);
+    } else if (text_is_unspaced(s->language, trimmed)) {
+        restore_untimed_text(out_words, trimmed, start_sec + duration);
     }
 
     free(raw);
@@ -2200,7 +2273,7 @@ static void session_log_verbose(const ws_session *s, const char *tag, const char
     if (s->drm) {
         sb_append(&preview, "[redacted:drm]");
     } else if (words && words->len > 0) {
-        bool cjk = strcmp(s->language, "zh") == 0 || strcmp(s->language, "ja") == 0;
+        bool cjk = words_unspaced(s, words, NULL);
         join_word_list(words, cjk ? "" : " ", &preview);
         if (preview.len > 96) {
             size_t cut = 96;
@@ -2224,8 +2297,7 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
                                   const char *model_tier, bool is_final,
                                   double latency_ms, double audio_sec) {
     const char *m_tier = (model_tier && model_tier[0]) ? model_tier : "nano";
-    bool cjk = strcmp(s->language, "zh") == 0 || strcmp(s->language, "ja") == 0 ||
-               (strcmp(s->language, "auto") == 0 && words_mostly_cjk(confirmed_words, live_words));
+    bool cjk = words_unspaced(s, confirmed_words, live_words);
     const char *sep = cjk ? "" : " ";
 
     strbuf confirmed_sb, live_sb, full_sb, sig_sb, msg;
@@ -2326,7 +2398,7 @@ static void session_emit_subtitle(ws_session *s, const word_list *confirmed_word
                 first = false;
                 const timed_word *w = &parts[p]->items[i];
                 sb_append(&msg, "{\"text\":");
-                sb_append_json_str(&msg, w->text);
+                sb_append_json_str(&msg, w->text + strspn(w->text, " "));
                 sb_appendf(&msg, ",\"start\":%.3f,\"end\":%.3f,\"speakerId\":%d}",
                            round_ms(w->start), round_ms(w->end), w->speaker_id);
             }
@@ -2402,7 +2474,7 @@ static void session_run_long_pass(ws_session *s, bool force_slide) {
 
     bool should_slide = force_slide || (audio_sec >= s->slide_trigger_sec && new_confirmed >= 4);
     if (should_slide) {
-        size_t commit_count = choose_slide_commit_count(&words, new_confirmed, end_sec, rate);
+        size_t commit_count = choose_slide_commit_count(&words, new_confirmed, end_sec, rate, words_unspaced(s, &words, NULL));
         if (commit_count > 0 && commit_count < words.len && s->audio_len > 2 * SAMPLE_RATE) {
             word_list committed, remaining, empty;
             wl_init(&committed);
