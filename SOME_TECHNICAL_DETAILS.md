@@ -141,7 +141,7 @@ Redo this when Cohere updates a model or cohere-metal changes its file format. B
 ```bash
 # Nano, 16-bit
 python tools/export.py --out DIR
-# 2B, 8-bit encoder and 4-bit decoder (peaked at 11.6 GB of memory)
+# 2B, 8-bit encoder and 4-bit decoder
 python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0 --encoder-quant q8 --decoder-quant q4 --out DIR
 ```
 
@@ -149,6 +149,8 @@ python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0 --encoder-qu
 |---|---|---|
 | [Nano](https://huggingface.co/GivAlz/cohere-transcribe-2.0-nano-cohere-metal) | `CohereLabs/cohere-transcribe-2.0-nano` @ `d99838e261282b5198596c33d7a106ca66230ff0` | `ead755f7718898bfd6a6388af70f7735ef488d49cb5c84e52cf73eab29169e7c` |
 | [2B](https://huggingface.co/GivAlz/cohere-transcribe-2.0-cohere-metal-q8q4) | `CohereLabs/cohere-transcribe-2.0` @ `e7a14c47621a0b2f905fe22e42f601ac0e218201` | `c2833247322e2fd0c3d2b5e3390596ca7b9d0911a5eab475a598579740e04af2` |
+
+The cohere-metal version pinned in `setup.sh` writes the same files with much less memory: 3.3 GB at the peak instead of 11.6 GB for 2B, 1.6 GB instead of 3.2 GB for Nano.
 
 `export.py` takes the latest version of a Hugging Face model. For an exact one, download it with `hf download REPO --revision COMMIT --local-dir SOURCE` and pass `--model-dir SOURCE`.
 

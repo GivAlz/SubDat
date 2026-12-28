@@ -710,10 +710,6 @@ final class TranscriberSession {
         return min(Self.studioMaxChunkSec, max(Self.studioMinChunkSec, aheadSec - Self.studioLeadMarginSec))
     }
 
-    private var supportsWordTimestamps: Bool {
-        config.language != "zh" && config.language != "ja"
-    }
-
     private var useDefinitive2BForFinal: Bool {
         config.qualityMode == .hybrid || config.qualityMode == .full2b
     }
@@ -731,23 +727,11 @@ final class TranscriberSession {
                 samples,
                 mode: config.mode,
                 language: config.language,
-                timestamps: supportsWordTimestamps
+                timestamps: true
             ) {
                 let trimmed = res2B.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty && !Engine.hasLoop(trimmed) {
-                    let words: [TimedWord]
-                    if !res2B.words.isEmpty {
-                        words = res2B.words.map {
-                            TimedWord(
-                                text: $0.0,
-                                start: roundMs(startSec + $0.1 * rate),
-                                end: roundMs(startSec + $0.2 * rate),
-                                speakerId: 0
-                            )
-                        }
-                    } else {
-                        words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
-                    }
+                    let words = timedWords(res2B.words, of: trimmed, startSec: startSec, duration: duration)
                     return (trimmed, words, res2B.wallMs, "2b")
                 }
                 return ("", [], res2B.wallMs, "2b")
@@ -757,31 +741,15 @@ final class TranscriberSession {
         }
 
         let t0 = DispatchTime.now().uptimeNanoseconds
-        if supportsWordTimestamps {
-            do {
-                let res = try engine.transcribe(samples, mode: config.mode, language: config.language, timestamps: true)
-                let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
-                let trimmed = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty && !Engine.hasLoop(trimmed) {
-                    let words: [TimedWord]
-                    if !res.words.isEmpty {
-                        words = res.words.map {
-                            TimedWord(
-                                text: $0.text,
-                                start: roundMs(startSec + $0.start * rate),
-                                end: roundMs(startSec + $0.end * rate),
-                                speakerId: 0
-                            )
-                        }
-                    } else {
-                        words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
-                    }
-                    return (trimmed, words, wallMs, "nano")
-                }
-                return ("", [], wallMs, "nano")
-            } catch {
-                // Fall back to untimed transcription if alignment heads aren't available in bundle
-            }
+        do {
+            let res = try engine.transcribe(samples, mode: config.mode, language: config.language, timestamps: true)
+            let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+            let trimmed = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return ("", [], wallMs, "nano") }
+            let words = timedWords(res.words.map { ($0.text, $0.start, $0.end) }, of: trimmed, startSec: startSec, duration: duration)
+            return (trimmed, words, wallMs, "nano")
+        } catch {
+            // Fall back to untimed transcription if alignment heads aren't available in bundle
         }
 
         let (rawText, _) = try engine.transcribe(samples, mode: config.mode, language: config.language)
@@ -790,6 +758,28 @@ final class TranscriberSession {
         guard !trimmed.isEmpty, !Engine.hasLoop(trimmed) else { return ("", [], wallMs, "nano") }
         let words = Self.synthesizeTimedWords(from: trimmed, startSec: startSec, endSec: startSec + duration)
         return (trimmed, words, wallMs, "nano")
+    }
+
+    /// The engine's words (seconds into the audio) on the timeline. Chinese and Japanese come token by token,
+    /// without punctuation: that is put back from `text`.
+    private func timedWords(
+        _ words: [(text: String, start: Double, end: Double)], of text: String, startSec: Double, duration: Double
+    ) -> [TimedWord] {
+        let texts = isUnspaced(text, language: config.language)
+            ? restorePunctuation(words.map(\.text), in: text)
+            : words.map(\.text)
+        guard let texts, !texts.isEmpty else {
+            return Self.synthesizeTimedWords(from: text, startSec: startSec, endSec: startSec + duration)
+        }
+        let rate = effectivePlaybackRate
+        return zip(texts, words).map {
+            TimedWord(text: $0, start: roundMs(startSec + $1.start * rate), end: roundMs(startSec + $1.end * rate), speakerId: 0)
+        }
+    }
+
+    /// What goes between words: nothing in Chinese and Japanese, whose words bring their own spaces.
+    private func separator(for words: [TimedWord]) -> String {
+        isUnspaced(words.map(\.text).joined(), language: config.language) ? "" : " "
     }
 
     private func runLongPass(forceSlide: Bool) {
@@ -1003,7 +993,7 @@ final class TranscriberSession {
             lastLongBufferCount = longBuffer.count
 
             if verbose {
-                let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+                let sep = separator(for: words)
                 let filteredTag = wasFiltered ? " [filtered]" : ""
                 let preview = config.drm ? "[redacted:drm]" : words.map(\.text).joined(separator: sep)
                 stderrPrint(String(format: "[subdat-mac] [long] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
@@ -1063,7 +1053,7 @@ final class TranscriberSession {
             }
 
             if verbose {
-                let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+                let sep = separator(for: tail)
                 let filteredTag = wasFiltered ? " [filtered]" : ""
                 let preview = config.drm ? "[redacted:drm]" : tail.map(\.text).joined(separator: sep)
                 stderrPrint(String(format: "[subdat-mac] [fast] [%@] %.1fms audio=%.1fs rms_floor=%.3f%@ text=\"%@\"",
@@ -1325,7 +1315,7 @@ final class TranscriberSession {
         modelTier: String
     ) {
         guard verbose, !words.isEmpty else { return }
-        let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+        let sep = separator(for: words)
         let fullText = config.drm ? "[redacted:drm]" : words.map(\.text).joined(separator: sep)
         let spk = words.last?.speakerId ?? 0
         let simStr = sim.map { String(format: "%.2f", $0) } ?? "n/a"
@@ -1757,9 +1747,11 @@ final class TranscriberSession {
     private func chooseSlideCommitCount(words: [TimedWord], confirmedCount: Int, windowEndSec: Double) -> Int {
         let cap = min(words.count - 1, max(confirmedCount, 0))
         if cap > 0 {
-            // Prefer committing right at a sentence boundary (.?!) among confirmed words
-            for i in stride(from: cap - 1, through: max(0, cap - 10), by: -1) {
-                if let last = words[i].text.last, ".?!".contains(last) {
+            // Prefer committing right at a sentence boundary (.?!。？！) among confirmed words
+            // (Chinese and Japanese words are only a character or a few, so look further back)
+            let lookback = separator(for: words).isEmpty ? 30 : 10
+            for i in stride(from: cap - 1, through: max(0, cap - lookback), by: -1) {
+                if let last = words[i].text.last, ".?!。？！".contains(last) {
                     return i + 1
                 }
             }
@@ -1851,7 +1843,7 @@ final class TranscriberSession {
         latencyMs: Double,
         audioSec: Double
     ) {
-        let sep = (config.language == "zh" || config.language == "ja") ? "" : " "
+        let sep = separator(for: confirmedWords + liveWords)
         let confirmedText = confirmedWords.map(\.text).joined(separator: sep)
         let liveText = liveWords.map(\.text).joined(separator: sep)
         let allWords = confirmedWords + liveWords
@@ -1886,7 +1878,7 @@ final class TranscriberSession {
         if isFinal || tier == "long" {
             payload["words"] = allWords.map { w -> [String: Any] in
                 [
-                    "text": w.text,
+                    "text": w.text.trimmingCharacters(in: .whitespaces),
                     "start": roundMs(w.start),
                     "end": roundMs(w.end),
                     "speakerId": w.speakerId,
